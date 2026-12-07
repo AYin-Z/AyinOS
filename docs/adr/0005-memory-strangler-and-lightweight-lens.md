@@ -1,7 +1,7 @@
 # ADR 0005: 记忆底座混合绞杀演进与 `ayin-lens` 轻量溯源方案
 
-- **状态**：`Proposed`（待用户批注拍板）
-- **起草日期**：2026-12-07
+- **状态**：`Accepted`（核心方向与验收底线已拍板；底层工程细则进入 GPTAstra 对抗复审）
+- **决策日期**：2026-12-07
 - **关联决策与依据**：收口 `OD-02`；依据 [Audit-2](../audits/audit-2-memory-multimodal-and-observability.md) 与 [2026 前沿记忆与轻量可观测性调研](../architecture/memory-and-observability-frontier-2026.md)
 
 ## 1. 背景与问题
@@ -9,7 +9,7 @@
 1. **MemOS 现实错配**：现役 MemOS 四容器占 `10.46 GiB` RAM+Swap（Neo4j 100% 单标签 `:Memory`、91.5% 内部 `MERGED_TO`、无 `id`/`status` 索引、`file_ids=0`，与 Qdrant 漂移 `+6,616` 幽灵向量），且因本地 27+ 补丁陷入 L3 分叉并导致微信同步中断 13 天、`memreranker-proxy` 外发云端。与此同时，直接手写简陋记忆库存在召回质量逊于成熟开源方案的真实风险。
 2. **Langfuse 资源失衡**：Langfuse 六容器已核销从未真正投产，优雅停机前占 ~8.3 GiB RAM，停机后仍占 `36.1 GB` NVMe（ClickHouse 单卷 27.05 GB）；但**可解释性与可溯源性**是 AyinOS 的核心刚需。
 
-## 2. 拟拍板决策内容（请逐条批注）
+## 2. 决策内容（已拍板）
 
 1. **记忆底座采纳 Option C（混合绞杀演进）——先收数据主权层，再以评测门禁替换语义层**：
    - **不可变数据主权层（AyinOS 自持）**：建立模态无关的 **Universal Sensory Envelope（“感知用户的感知”）** 不可变事件湖（`env.user.*` 与 `env.system.*` 物理分域）、多模态资产与时空索引（`media_assets` / `media_spans`，原生兼容图文、长录音时间戳与未来智能眼镜连续关键帧）、版本绑定用户纠错账本（物理优先于模型摘要）以及 `privacy_tier` 硬边界。

@@ -1,14 +1,14 @@
-# ADR 0007: 自研微内核技术栈、参谋交互层飞书落地与演进分诊台确立
+# ADR 0007: 自研微内核技术栈、飞书混合多身份与「演进分诊台 + 重大变更对抗复审」
 
-- **状态**：`Proposed`（待用户批注拍板）
-- **起草日期**：2026-12-07
+- **状态**：`Accepted`（飞书混合多身份与 L2 混合治理已拍板；微内核语言栈、存储与 `ayin-forge` 底层工程细则进入 GPTAstra 对抗复审）
+- **决策日期**：2026-12-07
 - **关联决策与依据**：承接 [ADR-0003](0003-control-plane-consolidation-and-hermes-decoupling.md) 与 `OD-05`；依据 [feishu-platform-capabilities-2026.md](../architecture/feishu-platform-capabilities-2026.md)、[overview.md](../architecture/overview.md) 与 [work-domains-and-scaffolding.md](../engineering/work-domains-and-scaffolding.md)
 
 ## 1. 背景与问题
 
 确定“大刀阔斧自研/定制 AyinOS 统一控制面与单入口”后，需在进入 `Checkpoint v0.1` 施工前锁定四项基础工程决策：① 微内核、跨机 `ayin-node` 与 `ayin-forge` 的语言与存储栈；② 参谋交互层（`Envoy Council`）在主 IM 飞书上的工程落地形态；③ 将原概念阶段随手命名的“代表大会”做去伪存真收敛；④ 统一开发脚手架与带外蜂群编排引擎。
 
-## 2. 拟拍板决策内容（请逐条批注）
+## 2. 决策内容（已拍板）
 
 1. **核心技术栈与存储选型（面向 45 GiB RAM 减熵 + Linux/Windows 零依赖分发）**：
    - **Go（单一静态二进制层）**：承载不可变微内核守护进程（`ayin-gate` / `ayin-axis` / `ayin-chronos` / `ayin-vessel` / `ayin-lens`）、跨机轻量节点代理 **`ayin-node`**（无缝编译 Linux + Windows 双端，彻底告别 Windows Python venv/文件锁痛点）、带外 **`Ops Surface` CLI** 与统一编排引擎 **`ayin-forge`**。目标常驻内存 **30–60 MiB**；
@@ -22,9 +22,10 @@
    - **混合多身份方案**：3–4 个常驻核心身份用独立自建应用（独立头像与 `@`），长尾身份走动态卡片 Header；**严禁使用飞书 Bot-to-Bot 事件驱动编排**，所有参谋轮次与预算锁均在 `ayin-axis` 服务端完成；外派团队群强制使用经实名认证开启「对外共享」的独立最小权限 App；
    - **主动日程与协作面**：以应用身份创建专用共享辅助日历 **`[Ayin 拟定]`** 承载 L1 排期（冲突检测强制合并主日历 `freebusy/list` + 辅助日历增量事件），配合飞书任务 v2（碎片待办）、多维表格（仅作可视化投影，写并发=1）与云文档（长报告/Diff 溢出，剥离表格 `merge_info`）。
 
-3. **L2 治理抽象升级：取消“代表大会”，确立「演进分诊台 / 变更裁决队列（Evolution Triage & RFC Arbiter）」**：
-   - 经 Deletion Test 审视，节点与采集器不是政治代表，不应拟人化地分配 LLM 席位辩论投票；
-   - 保留原“多源提案、集中裁决、统一执行、人类拍板”的工程内核，重构为四类客观信号源（人类直提 > `ayin-lens` 报错/痛点聚类 > 上游供应链变更 > 前沿情报雷达）进入统一 `Pain & Proposal Ledger`，经确定性权重排序 + 单一冷静归并器产出限额 Top-N 唯一 RFC；低风险外环修补自动进队列，涉及内核契约/权限/重大架构的由人类审批后执行。
+3. **L2 治理抽象升级：取消“代表大会”，确立「演进分诊台 + 重大变更精简双角色对抗复审（Hybrid Triage & Adversarial Review）」**：
+   - **取消拟人化“全员代表投票”**：节点与采集器是信号源而非政治代表，日常不做多 LLM 模拟开会；
+   - **常规路径（演进分诊台 / Evolution Triage）**：四类客观信号源（人类直提最高权 > `ayin-lens` 报错/痛点聚类 > 上游供应链变更 > 前沿情报雷达）汇入统一 `Pain & Proposal Ledger`，经确定性权重去重排序 + 单一归并器产出限额 Top-N 唯一 RFC；低风险外环修补直接入工蜂队列；
+   - **高风险路径（重大变更精简双角色对抗复审）**：凡涉及不可变内核契约、权限/隐私边界、重大架构改版或跨模块破坏性变更的 RFC，在提交人类拍板前**强制触发一次精简双角色对抗复审（提案方 vs 独立红队/架构审查模型，如 GPTAstra）**，将致命盲区、正反争议与回滚代价压缩为一页 ELI5 摘要呈报人类定夺，确保日常省钱不废话、大事零盲区。
 
 4. **统一编排基座 `ayin-forge`（开发脚手架 = 带外蜂群基座）**：
    - 借鉴 ARTEX 的双图意图链、无状态事件驱动 Planner、共享依赖 Todolist、单意图 Worktree Worker 与跨 Worker Trace 检索，自建极简纯核 **`ayin-forge`**（不整仓 Fork AGPL-3.0 渗透测试仓库），同一套引擎在开发期接入 Antigravity MCP App 作为并行施工指挥台（AGY = Planner，本机 `codex`/`dsh` = Workers），上线后直接成为 AyinOS 物理隔离的带外维护蜂群底座。

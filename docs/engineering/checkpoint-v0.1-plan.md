@@ -1,6 +1,6 @@
 # 第一期施工计划：Checkpoint v0.1 自治交付蓝图
 
-- **状态**：`Proposed`（待用户批注拍板 + GPTAstra 架构复审后正式启动）
+- **状态**：`Direction Approved · Pending GPTAstra Audit`（大方向已拍板，工程方案正交由 GPTAstra 复审）
 - **起草日期**：2026-12-07
 - **施工原则**：**全程隔离构建、离线/合成/影子验证，零触碰现役生产服务**；所有需要用户手工操作或确认的事项（飞书后台建应用/填凭据、Wave 0 生产清理停服）统一留到检查点收尾，附完整傻瓜式操作手册交付。
 
@@ -62,6 +62,6 @@ flowchart LR
 
 ## 4. 启动前唯一前置清单（今日收口）
 
-1. 用户批注并拍板 `ADR-0005`、`ADR-0006`、`ADR-0007` 及本施工计划；
-2. 修订定稿后，调用 **GPTAstra** 对整套方案（`overview.md` + `ADR-0001~0007` + `checkpoint-v0.1-plan.md` + `work-domains-and-scaffolding.md`）执行一轮**“前期遗漏致后期灾难”专项对抗式架构复审**，吸收修复所有高危设计盲区；
+1. ~~用户拍板 `ADR-0005`、`ADR-0006`、`ADR-0007` 核心方向~~（✅ 已完成，同步确立 `Human View` vs `Agent View` 双视图文档拓扑）；
+2. 调用 **GPTAstra** 对整套底层工程方案（`overview.md` + `ADR-0001~0007` + `checkpoint-v0.1-plan.md` + `work-domains-and-scaffolding.md` + `feishu-platform-capabilities-2026.md` + `audit-1~3`）执行**“前期遗漏致后期灾难”专项对抗式架构复审**，吸收修复所有高危工程盲区；
 3. 正式进入 `M1`，搭通 `ayin-forge` 插件后进入全自动并行施工直至 `Checkpoint v0.1`。

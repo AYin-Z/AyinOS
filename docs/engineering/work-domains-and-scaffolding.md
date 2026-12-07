@@ -25,7 +25,7 @@
 
 ## 2. 借鉴 ARTEX 的统一编排基座：`ayin-forge`（开发脚手架 = 带外蜂群基座）
 
-> **Canonical Implementation 收敛裁决**：**“开发期的检查点自治施工脚手架”与“运行期的带外维护蜂群 Agent（Worker Bee Swarm）”本质上是同一个工程问题**（输入分别是 `Version Checkpoint` 与 `代表大会 RFC`，执行过程完全一致：按依赖拆原子 Intent → 独立 Worktree 并发执行 → 跨 Worker Trace 互查 → 真实测试门禁 → 写回 Verified Fact → 灰度/合入）。因此两者统一复用同一套极简编排引擎 **`ayin-forge`**（归口 `ops/`，物理隔离于主运行面），绝不造两套平行编排器。
+> **Canonical Implementation 收敛裁决**：**“开发期的检查点自治施工脚手架”与“运行期的带外维护蜂群 Agent（Worker Bee Swarm）”本质上是同一个工程问题**（输入分别是 `Version Checkpoint` 与 `演进分诊台 RFC`，执行过程完全一致：按依赖拆原子 Intent → 独立 Worktree 并发执行 → 跨 Worker Trace 互查 → 真实测试门禁 → 写回 Verified Fact → 灰度/合入）。因此两者统一复用同一套极简编排引擎 **`ayin-forge`**（归口 `ops/`，物理隔离于主运行面），绝不造两套平行编排器。
 
 ### 2.1 对 ARTEX 意图链编排的源码借鉴与取舍（借架构，不 Fork 整仓）
 

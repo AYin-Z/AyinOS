@@ -1,14 +1,14 @@
 # ADR 0006: 全域个人资产图（Personal Asset Graph）与三源分治治理
 
-- **状态**：`Proposed`（待用户批注拍板）
-- **起草日期**：2026-12-07
+- **状态**：`Accepted`（核心资产边界与治理方向已拍板；三源分治 Schema 与编译器细则进入 GPTAstra 对抗复审）
+- **决策日期**：2026-12-07
 - **关联决策与依据**：承接 [ADR-0004](0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md)；依据 [Audit-3](../audits/audit-3-asset-inventory-and-graph.md) 与 [strategic-horizons.md](../architecture/strategic-horizons.md)
 
 ## 1. 背景与问题
 
 AyinOS 横跨多台物理主机、便携终端、手机、云中继节点、异地备份与外部平台，且当前存在 `/srv/ops/inventory/`、`AyinLink` 配置、项目目录与实时运行态之间的漂移（如未登记服务、归档未同步、非个人/项目/社区资产混杂）。必须确立统一的资产建模边界，既能驱动调度器与多维拓扑视图，又绝不制造平行双写账本。
 
-## 2. 拟拍板决策内容（请逐条批注）
+## 2. 决策内容（已拍板）
 
 1. **确立“三源分治、外键引用、确定性编译投影”原则（零双写）**：
    - `/srv/ops/inventory/`：唯一权威管辖 `ayin-server` 本机路径、服务单元、兼容软链、Worktree 与备份恢复证据（脱离 AyinOS 独立可用）；

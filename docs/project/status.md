@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`Phase 0.5 草案收口 → 等待用户批注拍板 ADR-0005/0006/0007 与 Checkpoint v0.1 施工计划，经 GPTAstra 复审后进入 Phase 1`
+- **当前阶段**：`ADR-0001 ~ 0007 用户方向拍板完成 → 正在执行 GPTAstra 对抗式工程复审，完成后进入 Phase 1（M1 ayin-forge）`
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -30,10 +30,10 @@
 | 编号 | 决策主题 | 当前结论 / 审计建议 | 状态 / 落盘 |
 |---|---|---|---|
 | **OD-01** | 现役四套控制面收口与单入口路线 | 复用可用部件，大刀阔斧定制二开/自研 AyinOS 统一控制面与单入口；Audit-1 已完成 Hermes 解耦盘点与复用模块清单。 | `已拍板` → [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md)（待补交互模型与微内核语言栈拍板） |
-| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **Audit-2（修订版）+ 2026 前沿调研已收敛为 Proposed 草案**：采纳 **Option C（混合绞杀演进）**（先收数据主权层，保留 Qdrant，C2 起步 + 预留 C1 插槽 + 黄金评测硬门禁），主链路自建极轻 OTel `ayin-lens`，Wave 0 退役未投产 Langfuse。 | `Proposed 草案待批注` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md) |
+| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **已拍板**：新建轻量原始记录仓并跑，用 50 条真实黄金题考赢现役 MemOS 才下线旧的（保留随时外插开源记忆引擎口子）；清理未投产 Langfuse（释放 36.1 GB NVMe），内置极轻 OTel `ayin-lens`。 | `已拍板` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md)（工程细则送 Astra 审） |
 | **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
-| **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已按用户批注核销 4 项归属，三源分治零双写、7 实体 × 8 有向边 Schema 与脱敏门禁已成文。 | `Proposed 草案待批注` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md) |
-| **OD-05** | 自研微内核技术栈、飞书落地与演进分诊台 | 建议 **Go 单二进制微内核/`ayin-node`/`ayin-forge` + TS/React 可视化与 AGY MCP App + Python 外环 + SQLite WAL**；飞书走长连接 + 话题群 + CardKit v1 + 混合多身份 + `[Ayin 拟定]` 辅助日历；L2 将“代表大会”重构为「演进分诊台 / RFC Arbiter」。 | `Proposed 草案待批注` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
+| **OD-04** | V1 节点拓扑与 Personal Asset Graph | **已拍板**：个人 5 节点核心与非个人/代维资产边界已核销；三源分治零双写、7 实体 × 8 有向边 Schema 与脱敏门禁细节交 GPTAstra 复审。 | `已拍板` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md)（工程细则送 Astra 审） |
+| **OD-05** | 自研微内核栈、飞书落地与 L2 混合治理 | **已拍板**：飞书采用混合式多身份（3–4 核心独立 App + 外派独立最小权限 App + 其余卡片头衔）；L2 采用**「演进分诊台 + 重大变更精简双角色对抗复审」**混合模式；并确立 **Human View（`docs/guide/`）vs Agent View** 双视图文档拓扑；Go/TS/Python/SQLite WAL 与 `ayin-forge` 底层栈交 GPTAstra 复审。 | `已拍板` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md)（工程细则送 Astra 审） |
 
 ---
 
@@ -55,9 +55,8 @@
 
 ## 4. 下一阶段路线（Phase 1）
 
-1. 用户逐一批注并拍板 [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md)、[ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md)、[ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) 与 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md)；
-2. 修订定稿后由 **GPTAstra** 对全套设计执行一轮对抗式架构复审，排查前期遗漏会导致后期灾难的隐性缺陷并吸收修正；
-3. 按 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 进入 `M1`（搭通 `ayin-forge` + Antigravity MCP App 双图可视化插件）→ `M2`（履行 `AGENTS.md 1.1` 散落组件归拢台账 + 冻结 `docs/specs/` + 自动化门禁）→ `M3~M5`（`D1~D5` 隔离 Worktree 并行自治施工与人类交付包生成）。
+1. **当前执行中**：由 **GPTAstra** 对全套底层设计方案执行“前期遗漏致后期灾难”专项对抗式架构复审，归档审查报告并把关键隐患翻译为 ELI5 摘要确认；
+2. 吸收复审补丁后冻结 V3 工程基线，按 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 进入 `M1`（搭通 `ayin-forge` + Antigravity MCP App 双图可视化插件）→ `M2`（履行 `AGENTS.md 1.1` 散落组件归拢台账 + 冻结 `docs/specs/` + 自动化门禁）→ `M3~M5`（`D1~D5` 隔离 Worktree 并行自治施工与人类交付包生成）。
 
 ## 5. 远期专题候选（明确不纳入 Phase 1）
 
@@ -67,4 +66,4 @@
 - 从用户态向不可变定制 Linux 镜像 / AI-Native OS 的三阶下沉演进；
 - 家人/朋友共享生活域、受托代维域与跨 AyinOS 实例联邦协作；
 - 基于单一数据源的多维图谱 / 多层透视图交互式架构可视化看板；
-- 前沿领域研究定期吸收雷达（Frontier Research Radar → L2 代表大会 → RSI）。
+- 前沿领域研究定期吸收雷达（Frontier Research Radar → L2 演进分诊台/对抗复审 → RSI）。

@@ -191,7 +191,7 @@ flowchart TB
         AXIS["ayin-axis 规范会话与多参谋编排器"]
         CHRONOS["ayin-chronos 时间流 (L0–L2)"]
         STRATA["ayin-strata 本地权威账本 (SQLite/Git)"]
-        OOB["L2 迭代代表大会 / 前沿雷达"]
+        OOB["L2 演进分诊台与对抗复审 / 前沿雷达"]
     end
 
     APP_MAIN <-->|"WS 事件 + card.action.trigger"| WS

@@ -1,6 +1,6 @@
 # ADR 0002: 核心架构分层原则与不可违背工程底线
 
-- **状态**：Accepted
+- **状态**：Accepted（其中第 3 条 L2 治理机制由 [ADR-0007](0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) 细化升级为「演进分诊台 + 重大变更精简双角色对抗复审」，原文保留不覆写）
 - **决策日期**：2026-12-07
 - **适用基线**：AyinOS V2.1 概念基线 + `ayin-server` 现实校准
 
