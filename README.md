@@ -14,6 +14,7 @@
 - **现役资产收敛矩阵**：[docs/architecture/consolidation-map.md](docs/architecture/consolidation-map.md)
 - **2026 社区与商业竞品调研**：[docs/architecture/market-research-2026.md](docs/architecture/market-research-2026.md)
 - **架构决策记录（ADR）**：[docs/adr/README.md](docs/adr/README.md)
+- **Phase 0.5 只读实证审计报告**：[docs/audits/README.md](docs/audits/README.md)
 
 ## 仓库目录归属
 
@@ -21,6 +22,7 @@
 |---|---|---|
 | `docs/project/` | 立项章程、唯一进度交接表（`status.md`）、真实环境基线 | 现役维护 |
 | `docs/architecture/` | 全局架构总纲、现役系统收敛路线图、竞品与技术调研 | 现役维护 |
+| `docs/audits/` | 严格只读、脱敏的宿主机与存量系统实证审计归档 | 已完成 Phase 0.5 |
 | `docs/adr/` | 不可推翻或需显式替代的编号架构决策记录（ADR） | 现役维护 |
 | `docs/specs/` | 四份核心协议契约、Feature Card 规范与 Ops Surface 接口定义 | 规范起草区 |
 | `docs/rfc/` | 迭代代表大会的痛点提案与集中决议档案（RFC） | 治理归档区 |
