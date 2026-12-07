@@ -2,14 +2,14 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-07 18:47:09 +0800
-- **当前阶段**：v0.1 / M5-1 人类交付包已落盘，基线脱敏门禁阻塞合入；真实租户联调和生产变更待独立确认。
+- **最后更新**：2026-12-07 18:48:54 +08:00
+- **当前阶段**：v0.1 / M5-1 人类交付包已落盘，工作树验收通过，待合入；真实租户联调和生产变更待独立确认。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
 
-## M5-1 独立代码与安全终审（RUN-92906db4）
+## M5-1 独立代码与安全终审（初审 RUN-92906db4，复验 RUN-3af694b9）
 
 复核范围为施工前冻结点 `d77ac82` 至 `72b86d3`（95 个变更文件），涵盖 Forge、资产归拢、四组契约、业务实现、安全和恢复测试。以下结论限于隔离检查点。交付入口为[飞书测试租户配置](../guide/feishu-setup-guide.md)和[三张独立维护确认单](../guide/wave0-confirmations.md)。
 
@@ -19,7 +19,7 @@
 | 契约与账本 | [契约门禁](../../ops/scripts/check_repo.py)核验四个 schema 与 Go/Python 样例；[行为基线](../../packages/axis/baseline_test.go)与[离线业务测试](../../packages/web/offline_test.go)覆盖记账、动作回执、独立人工身份验收。 |
 | 数据披露与身份 | [安全回归](../../packages/web/security_test.go)覆盖分空间检索和输出过滤。入站应用、租户和群绑定依赖可信传输；现有收件函数处理离线输入，测试身份由夹具注入。真实传输认证、真人身份和发送回执待联调。 |
 | 故障恢复 | [M4-2 演练](../../tests/resilience/README.md)覆盖进程强杀、数据库页上限和合成副本空目录恢复。物理断电、独立介质恢复与宿主机全盘耗尽仍待验证。 |
-| 工作树复验 | 仓库根运行 `python3 ops/scripts/check_repo.py`，退出码 1。schema、conformance、links、docs 通过；redaction 命中基线已有的 [security_test.go](../../packages/web/security_test.go) 第 26 行。该常量是披露回归测试的合成私密文本标记；建议由所属域按用途重命名常量并保留全部断言，重跑原门禁。在此之前 M5-1 保持待合入。`GOPROXY=off python3 ops/scripts/run_go_tests.py` 七模块 vet 与 race 门禁通过。`python3 -m unittest discover -s ops/ayin-forge/tests -v` 十项通过。Forge UI 在临时副本用锁文件离线安装（跳过安装脚本），typecheck 和 build 通过。 |
+| 工作树复验 | 初审脱敏命中 [security_test.go](../../packages/web/security_test.go) 第 26 行。追溯至 M4-1 提交 `2affeab`，该字面量仅用作临时归档中的合成私密文本。复验改用可读测试标记，保留披露与错误回显断言。仓库根运行 `python3 ops/scripts/check_repo.py`，schema、conformance、redaction、links、docs 五项通过，退出码 0。`GOPROXY=off python3 ops/scripts/run_go_tests.py` 七模块 vet 与 race 门禁通过。`python3 -m unittest discover -s ops/ayin-forge/tests -v` 十项通过。Forge UI 在临时副本用锁文件离线安装（跳过安装脚本），typecheck 和 build 通过。 |
 | 双视图 | 人工对照指南首页、配置回执、三单与本交接：离线通过，真实租户待联调，三单待签。自动 docs 项仅检查索引及必备文档；links 项检查相对文件目标。 |
 
 以下两条施工交接保留为当时失败记录，当前模块状态以上述基线及复跑为准。

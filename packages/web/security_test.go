@@ -23,7 +23,7 @@ func TestProjectAndCloudDisclosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.Close()
-	const secret = "SYNTHETIC_PRIVATE_019"
+	const privateMarker = "test-only note"
 	const personalID = "018f0000-0000-7000-8000-000000000011"
 	const projectID = "018f0000-0000-7000-8000-000000000012"
 	const mislabeledID = "018f0000-0000-7000-8000-000000000013"
@@ -39,9 +39,9 @@ func TestProjectAndCloudDisclosure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put("personal", personalID, "private", "personal-source", "1", "", "Alex Atlas "+secret)
+	put("personal", personalID, "private", "personal-source", "1", "", "Alex Atlas "+privateMarker)
 	put("project-atlas", projectID, "project", "project-source", "1", "", "Alex Atlas project schedule")
-	put("personal", mislabeledID, "public", "personal-source", "2", "1", "Alex Atlas "+secret)
+	put("personal", mislabeledID, "public", "personal-source", "2", "1", "Alex Atlas "+privateMarker)
 	put("personal", publicID, "public", "public-source", "1", "", "public schedule")
 	group := feishu.GroupBinding{App: "project-app", Tenant: "tenant", Chat: "atlas-chat", Space: "project-atlas"}
 	path := filepath.Join(dir, "inbox")
@@ -71,7 +71,7 @@ func TestProjectAndCloudDisclosure(t *testing.T) {
 		t.Fatalf("search escaped project: %v %v", ids, err)
 	}
 	body, err := web.ProjectReply(ctx, inbox, ack, archive, ids)
-	if err != nil || !bytes.Contains(body, []byte("project schedule")) || bytes.Contains(body, []byte(secret)) {
+	if err != nil || !bytes.Contains(body, []byte("project schedule")) || bytes.Contains(body, []byte(privateMarker)) {
 		t.Fatalf("invalid project card: %s %v", body, err)
 	}
 	if body, err := web.ProjectReply(ctx, inbox, ack, archive, []string{projectID, personalID}); body != nil || !errors.Is(err, strata.ErrProjection) {
@@ -85,7 +85,7 @@ func TestProjectAndCloudDisclosure(t *testing.T) {
 	if body, err := vessel.CloudRequest(ctx, archive, "personal", []string{publicID}); err != nil || !bytes.Contains(body, []byte("public schedule")) {
 		t.Fatalf("public request rejected: %s %v", body, err)
 	}
-	if _, err := archive.ProjectProjection(group.Space).Search(ctx, secret+` "`); !errors.Is(err, strata.ErrProjection) || strings.Contains(err.Error(), secret) {
+	if _, err := archive.ProjectProjection(group.Space).Search(ctx, privateMarker+` "`); !errors.Is(err, strata.ErrProjection) || strings.Contains(err.Error(), privateMarker) {
 		t.Fatalf("search error was not reduced to a fixed diagnostic: %v", err)
 	}
 }
