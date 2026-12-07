@@ -740,3 +740,76 @@ html, body, #root {
   box-shadow: var(--card-shadow);
   z-index: 95;
 }
+
+:root {
+  --decomposed: #a5b4fc;
+  --superseded: #a8b4c5;
+}
+
+[data-theme="light"] {
+  --bg-1: var(--color-background-primary, #ffffff);
+  --bg-2: var(--color-background-secondary, #f8fafc);
+  --bg-3: var(--color-background-tertiary, #eef2f7);
+  --fg-1: var(--color-text-primary, #172033);
+  --fg-2: var(--color-text-secondary, #475569);
+  --fg-3: var(--color-text-tertiary, #526177);
+  --bd-1: var(--color-border-primary, #cbd5e1);
+  --bd-2: var(--color-border-secondary, #e2e8f0);
+  --accent: var(--color-text-info, #1d4ed8);
+  --ok: var(--color-text-success, #047857);
+  --warn: var(--color-text-warning, #92400e);
+  --err: var(--color-text-danger, #be123c);
+  --decomposed: #4338ca;
+  --superseded: #475569;
+}
+
+.status-chip.st-decomposed {
+  color: var(--decomposed);
+  background: rgba(99, 102, 241, 0.18);
+}
+
+.status-chip.st-superseded {
+  color: var(--superseded);
+  background: rgba(100, 116, 139, 0.18);
+}
+
+.forge-card.is-superseded:not(.is-dimmed) { opacity: 0.78; }
+.forge-card.is-superseded .forge-card-title { text-decoration: line-through; }
+.status-chip.st-awaiting_approval { color: var(--warn); background: var(--warn-bg); }
+
+@keyframes approval-pulse {
+  50% { opacity: 0.45; box-shadow: 0 0 0 4px var(--warn-bg); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .st-awaiting_approval .status-chip-dot { animation: approval-pulse 1.8s ease-in-out infinite; }
+}
+
+.intent-meta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 4px 0;
+  font-size: 12px;
+}
+
+.intent-meta dt, .evidence-body { color: var(--fg-2); }
+.intent-meta dd { margin: 0; }
+.drawer code, .intent-meta dd { overflow-wrap: anywhere; }
+.drawer code { font-family: var(--mono); }
+.evidence-active.evidence-blocker { border-inline-start: 3px solid #f43f5e; }
+.evidence-active.evidence-hint { border-inline-start: 3px solid #a855f7; }
+.evidence-resolved { color: var(--fg-2); }
+
+.icon-btn:disabled { cursor: default; opacity: 0.55; }
+.modal-card { max-height: 100%; overflow: auto; }
+.goal-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.goal-picker { min-width: 0; }
+.goal-picker .icon-btn { white-space: normal; text-align: left; }
+.goal-picker .dropdown-menu {
+  inset: auto auto calc(100% + 6px) 0;
+  max-width: min(330px, 78vw);
+  max-height: min(245px, 40vh);
+  overflow: auto;
+}
+.goal-scope { display: grid; gap: 4px; color: var(--fg-2); }

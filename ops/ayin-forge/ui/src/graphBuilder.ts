@@ -1,16 +1,7 @@
 import { MarkerType, type Edge, type Node } from '@xyflow/react';
 import type { CurvedEdgeData } from './edges';
 import { EDGE_PALETTE, NODE_PALETTE } from './palette';
-import {
-  MILESTONE_TITLES,
-  type CardKind,
-  type DigestItem,
-  type EdgeSemantic,
-  type FactItem,
-  type ForgeNodeData,
-  type ForgeSnapshot,
-  type IntentItem,
-} from './types';
+import type { EdgeSemantic, ForgeNodeData, ForgeSnapshot, IntentItem } from './types';
 
 function makeEdge(
   id: string,
@@ -29,6 +20,8 @@ function makeEdge(
     animated,
     data: {
       label: spec.label,
+      kind: semantic,
+      count: 1,
       color: spec.color,
       animated,
       dimmed,
@@ -44,38 +37,50 @@ function makeEdge(
   };
 }
 
-/** Assign siblingIndex/siblingCount per source node sorted by target Y so curves & labels fan smoothly. */
+/** Sort outgoing lanes by target Y and separate labels entering the same handle. */
 function assignEdgeLanes(
   nodes: Node<ForgeNodeData>[],
   edges: Edge<CurvedEdgeData>[],
 ): Edge<CurvedEdgeData>[] {
-  const yByNode = new Map(nodes.map((n) => [n.id, n.position.y + (n.height ?? 116) / 2]));
-  const bySource = new Map<string, Edge<CurvedEdgeData>[]>();
-  for (const e of edges) {
-    const list = bySource.get(e.source) ?? [];
-    list.push(e);
-    bySource.set(e.source, list);
+  const centers = new Map(nodes.map((n) => [n.id, {
+    x: n.position.x + (n.width ?? 264) / 2,
+    y: n.position.y + (n.height ?? 116) / 2,
+  }]));
+  const outgoing = new Map<string, Edge<CurvedEdgeData>[]>();
+  const incoming = new Map<string, Edge<CurvedEdgeData>[]>();
+  for (const edge of edges) {
+    const source = centers.get(edge.source);
+    const target = centers.get(edge.target);
+    const dx = (target?.x ?? 0) - (source?.x ?? 0);
+    edge.sourceHandle = dx < -64 ? 'left' : 'right';
+    edge.targetHandle = dx > 64 ? 'left' : 'right';
+    const groupKey = JSON.stringify([edge.target, edge.targetHandle]);
+    const siblings = outgoing.get(edge.source) ?? [];
+    siblings.push(edge);
+    outgoing.set(edge.source, siblings);
+    if (!edge.data?.dimmed) {
+      const arrivals = incoming.get(groupKey) ?? [];
+      arrivals.push(edge);
+      incoming.set(groupKey, arrivals);
+    }
   }
-  const laneMeta = new Map<string, { idx: number; cnt: number }>();
-  for (const group of bySource.values()) {
-    group.sort((a, b) => (yByNode.get(a.target) ?? 0) - (yByNode.get(b.target) ?? 0));
-    group.forEach((e, idx) => laneMeta.set(e.id, { idx, cnt: group.length }));
+  for (const group of outgoing.values()) {
+    group.sort((a, b) => (centers.get(a.target)?.y ?? 0) - (centers.get(b.target)?.y ?? 0)
+      || a.id.localeCompare(b.id));
+    group.forEach((edge, index) => {
+      if (!edge.data) return;
+      edge.data.siblingIndex = index;
+      edge.data.siblingCount = group.length;
+    });
   }
-  return edges.map((e) => {
-    const m = laneMeta.get(e.id);
-    if (!m || !e.data) return e;
-    return {
-      ...e,
-      data: { ...e.data, siblingIndex: m.idx, siblingCount: m.cnt },
-    };
-  });
-}
-
-function factToKind(fact: FactItem): { nodeKind: CardKind; edgeKind: EdgeSemantic } {
-  if (fact.fact_type === 'test_proof') return { nodeKind: 'proof', edgeKind: 'proves' };
-  if (fact.fact_type === 'blocker') return { nodeKind: 'blocker', edgeKind: 'blocks' };
-  if (fact.fact_type === 'hint') return { nodeKind: 'hint', edgeKind: 'produces' };
-  return { nodeKind: 'fact', edgeKind: 'produces' };
+  for (const group of incoming.values()) {
+    group.sort((a, b) => (centers.get(a.source)?.y ?? 0) - (centers.get(b.source)?.y ?? 0)
+      || a.id.localeCompare(b.id));
+    group.forEach((edge, index) => {
+      if (edge.data) edge.data.targetOffset = (index - (group.length - 1) / 2) * 24;
+    });
+  }
+  return edges;
 }
 
 function makeNode(id: string, data: ForgeNodeData): Node<ForgeNodeData> {
@@ -209,260 +214,161 @@ function layoutLayeredDag(
 
 export interface ExplorationBuildOptions {
   filterDomain: string | null;
-  focusMode: boolean; // true = self-organizing progressive view (fold completed digests & future horizons)
-  expandedMilestones: Set<string>;
+  focusMode: boolean;
+  expandedStages: Set<string>;
   prevPositions: Map<string, { x: number; y: number }>;
   preserveDrag: boolean;
 }
 
-/**
- * Self-organizing ARTEX Exploration Chain Graph:
- * - Completed milestones auto-collapse into crisp Emerald Digest cards (click to expand in-place).
- * - Active frontier milestone(s) bloom open left-to-right: Goal -> Intents -> Sub-Intents -> Facts/Hints/Proofs/Blockers.
- * - Future locked milestones fold into compact Horizon cards until unlocked (or clicked to peek).
- */
 export function buildExplorationGraph(
   snap: ForgeSnapshot,
   opts: ExplorationBuildOptions,
 ): { nodes: Node<ForgeNodeData>[]; edges: Edge<CurvedEdgeData>[] } {
-  const nodes: Node<ForgeNodeData>[] = [];
-  const edges: Edge<CurvedEdgeData>[] = [];
-
-  const milestones = Array.from(new Set(snap.intents.map((i) => i.milestone))).sort();
-  const byMilestone = new Map<string, IntentItem[]>();
-  for (const m of milestones) byMilestone.set(m, []);
+  const stages = [...snap.stages].sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id));
+  const members = new Map<string | null, IntentItem[]>();
   for (const intent of snap.intents) {
-    byMilestone.get(intent.milestone)?.push(intent);
+    const group = members.get(intent.stage_id) ?? [];
+    group.push(intent);
+    members.set(intent.stage_id, group);
   }
 
-  const digestMap = new Map<string, DigestItem>();
-  for (const d of snap.digests ?? []) {
-    if (d.active) digestMap.set(d.milestone, d);
-  }
+  // Materialize the logical graph independently of its visible projection.
+  const logicalNodes = new Map<string, Node<ForgeNodeData>>();
+  const stageByNode = new Map<string, string>();
+  const folded = new Set<string>();
+  const logicalEdges = [...snap.typed_edges];
+  const evidenceByIntent = new Map<string, Node<ForgeNodeData>[]>();
+  const facts = new Map(snap.facts.map((fact) => [fact.id, fact]));
+  for (const fact of snap.active_blockers) facts.set(fact.id, fact);
+  const typedEvidence = new Set(logicalEdges.map(({ kind, from, to }) => JSON.stringify([kind, from, to])));
 
-  const factsByIntent = new Map<string, FactItem[]>();
-  for (const f of snap.recent_facts) {
-    if (!f.intent_id) continue;
-    const list = factsByIntent.get(f.intent_id) ?? [];
-    list.push(f);
-    factsByIntent.set(f.intent_id, list);
-  }
-
-  // Root node
-  nodes.push(
-    makeNode('root:v0.1', {
-      kind: 'root',
-      code: '#v0.1',
-      badge: `${snap.summary.verified}/${snap.summary.total_intents}`,
-      title: 'AyinOS Checkpoint v0.1',
-      subtitle: `${snap.repo.branch}@${snap.repo.head_short} · 先建业务闭环，M4 统一加固`,
-      status: snap.summary.running > 0 ? 'running' : 'active',
-    }),
-  );
-
-  // Determine which milestones are completed, active frontier, or future horizon
-  const milestoneMeta = milestones.map((m) => {
-    const items = byMilestone.get(m) ?? [];
-    const allVerified = items.length > 0 && items.every((i) => i.status === 'verified');
-    const isFrontier = items.some((i) =>
-      ['running', 'verifying', 'ready', 'blocked', 'failed'].includes(i.status),
-    );
-    const verifiedCount = items.filter((i) => i.status === 'verified').length;
-    return { m, items, allVerified, isFrontier, verifiedCount };
-  });
-
-  // Fan out milestones/digests cleanly from Root into Column 1 (matching ARTEX's compact 3-4 column silhouette!)
-  let futureCollapsedShown = 0;
-  const visibleIntentIds = new Set<string>();
-
-  for (const info of milestoneMeta) {
-    const { m, items, allVerified, isFrontier, verifiedCount } = info;
-    const matchedItems = opts.filterDomain ? items.filter((i) => i.domain_id === opts.filterDomain) : items;
-    const domainMatches = !opts.filterDomain || matchedItems.length > 0;
-    const userExpanded = opts.expandedMilestones.has(m);
-
-    // Case 1: Completed milestone folded into a Digest card in focusMode (respects focusMode even under domain filter!)
-    if (allVerified && opts.focusMode && !userExpanded) {
-      const dg = digestMap.get(m);
-      const id = `digest:${m}`;
-      const badgeText = opts.filterDomain
-        ? `${opts.filterDomain} · ${matchedItems.length}/${items.length}`
-        : `${verifiedCount}/${items.length}`;
-      nodes.push(
-        makeNode(id, {
-          kind: 'digest',
-          code: `#${m} 摘要`,
-          badge: badgeText,
-          title: dg?.title ?? `${m} · ${MILESTONE_TITLES[m] ?? m}`,
-          subtitle: dg?.summary ?? `已完成 ${verifiedCount} 项意图（点击展开明细）`,
-          status: 'done',
-          dimmed: !domainMatches,
-          collapsible: true,
-          expanded: false,
-          milestoneId: m,
-        }),
-      );
-      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, !domainMatches));
-      continue;
+  const addEvidence = (id: string, intentId: string, data: ForgeNodeData, kind: 'blocks' | 'proves') => {
+    const node = makeNode(`evidence:${id}`, data);
+    logicalNodes.set(node.id, node);
+    const group = evidenceByIntent.get(intentId) ?? [];
+    group.push(node);
+    evidenceByIntent.set(intentId, group);
+    if (!typedEvidence.has(JSON.stringify([kind, id, intentId]))) {
+      logicalEdges.push({ id: JSON.stringify([kind, id, intentId]), from: id, to: intentId, kind });
     }
+  };
 
-    // Case 2: Future locked milestone folded into Horizon card in focusMode (respects focusMode even under domain filter!)
-    if (!allVerified && !isFrontier && opts.focusMode && !userExpanded) {
-      futureCollapsedShown += 1;
-      // Without domain filter show next 1 horizon cleanly; with domain filter keep any horizon that matches the domain
-      if (!opts.filterDomain && futureCollapsedShown > 1) continue;
-      if (opts.filterDomain && !domainMatches && futureCollapsedShown > 1) continue;
-      const id = `milestone:${m}`;
-      const badgeText = opts.filterDomain
-        ? `${opts.filterDomain} · ${matchedItems.length} 意图`
-        : `${items.length} 意图`;
-      nodes.push(
-        makeNode(id, {
-          kind: 'milestone',
-          code: `#${m}`,
-          badge: badgeText,
-          title: MILESTONE_TITLES[m] ?? m,
-          subtitle: `待前序完成后自动展开（点击预览）`,
-          status: 'horizon',
-          dimmed: !domainMatches,
-          collapsible: true,
-          expanded: false,
-          milestoneId: m,
-        }),
-      );
-      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, !domainMatches));
-      continue;
+  const proofs = new Map<string, { id: string; time: string; title: string; subtitle: string }>();
+  for (const fact of facts.values()) {
+    if (!fact.intent_id || fact.lifecycle !== 'active') continue;
+    if (fact.fact_type === 'blocker' || fact.fact_type === 'hint') {
+      addEvidence(fact.id, fact.intent_id, {
+        kind: fact.fact_type, code: fact.id, title: fact.title, subtitle: fact.body,
+        intentId: fact.intent_id, factId: fact.id, evidenceRef: fact.evidence_ref,
+      }, 'blocks');
+    } else if (fact.fact_type === 'test_proof' && !proofs.has(fact.intent_id)) {
+      // Facts arrive newest first, including ties within the same second.
+      proofs.set(fact.intent_id, { id: fact.id, time: fact.created_at, title: fact.title, subtitle: fact.body });
     }
+  }
+  for (const receipt of snap.gate_receipts) {
+    const previous = proofs.get(receipt.intent_id);
+    if (previous && previous.time > receipt.created_at) continue;
+    proofs.set(receipt.intent_id, {
+      id: receipt.id, time: receipt.created_at, title: receipt.gate_id,
+      subtitle: `${receipt.result} · ${receipt.integrated_sha.slice(0, 12)}`,
+    });
+  }
+  for (const [intentId, proof] of proofs) {
+    addEvidence(proof.id, intentId, {
+      kind: 'proof', code: proof.id, title: proof.title, subtitle: proof.subtitle, intentId,
+    }, 'proves');
+  }
 
-    // Case 3: Expanded Milestone (Active Frontier, user-expanded, or Full Graph mode)
-    const mNodeId = `milestone:${m}`;
-    nodes.push(
-      makeNode(mNodeId, {
-        kind: 'milestone',
-        code: `#${m}`,
-        badge: `${verifiedCount}/${items.length}`,
-        title: MILESTONE_TITLES[m] ?? m,
-        subtitle: allVerified ? '点击收起为阶段摘要' : isFrontier ? '当前活跃推进前沿' : '点击收起',
-        status: allVerified ? 'done' : isFrontier ? 'active' : 'queued',
-        dimmed: !domainMatches,
-        collapsible: opts.focusMode && !isFrontier,
-        expanded: true,
-        milestoneId: m,
-      }),
-    );
-    edges.push(
-      makeEdge(
-        `e:root->${mNodeId}`,
-        'root:v0.1',
-        mNodeId,
-        'goal',
-        isFrontier,
-        !domainMatches,
-      ),
-    );
+  // Stage columns preserve sort_order even when orthogonal relations form cycles.
+  let x = 24;
+  for (const stage of stages) {
+    const id = `stage:${stage.id}`;
+    const items = members.get(stage.id) ?? [];
+    const collapsible = opts.focusMode && stage.status !== 'active' && stage.counts.total > 0;
+    const expanded = !collapsible || opts.expandedStages.has(stage.id);
+    if (!expanded) folded.add(id);
+    const activeEvidence = items.reduce((count, intent) => count +
+      (evidenceByIntent.get(intent.id) ?? []).filter((node) => node.data.kind !== 'proof').length, 0);
+    const digest = snap.digests?.find((item) => item.active && item.milestone === stage.id);
+    const stageNode = makeNode(id, {
+      kind: !expanded && stage.status === 'verified' ? 'digest' : 'stage',
+      code: stage.id,
+      title: stage.title,
+      badge: stage.counts.total ? `${stage.counts.verified}/${stage.counts.total}` : undefined,
+      subtitle: stage.counts.total === 0 ? '空阶段 · 0 意图'
+        : expanded ? undefined
+        : activeEvidence ? `${activeEvidence} 条活跃阻塞或提示 · 点击展开`
+        : stage.status === 'verified' ? digest?.summary ?? '点击展开已完成意图'
+        : '后续阶段 · 点击预览',
+      status: stage.status === 'pending' ? 'horizon' : stage.status,
+      dimmed: Boolean(opts.filterDomain && !items.some((item) => item.domain_id === opts.filterDomain)),
+      stageId: stage.id, collapsible, expanded,
+    });
+    stageNode.position = { x, y: 24 };
+    logicalNodes.set(id, stageNode);
 
-    // Add all intents belonging to this expanded milestone
+    let y = 178;
     for (const intent of items) {
-      const dimmed = Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain);
-      const iNodeId = `intent:${intent.id}`;
-      visibleIntentIds.add(intent.id);
-
-      nodes.push(
-        makeNode(iNodeId, {
-          kind: 'intent',
-          code: `#${intent.id}`,
-          badge: intent.domain_id,
-          priority: `P${intent.priority ?? 6}`,
-          title: intent.title,
-          subtitle:
-            intent.summary_fact ||
-            (intent.last_error
-              ? `错误: ${intent.last_error.slice(0, 64)}`
-              : `${intent.worker_kind}${intent.head_commit ? ` · ${intent.head_commit}` : ''}`),
-          status: intent.status,
-          metaRight: intent.origin && intent.origin !== 'seed' ? intent.origin : intent.worker_kind,
-          dimmed,
-          intentId: intent.id,
-          domainId: intent.domain_id,
-        }),
-      );
-
-      // Connect from parent sub-intent if dynamically spawned, else from milestone if no in-milestone dependency
-      const hasParentInView = Boolean(
-        intent.parent_intent_id && items.some((x) => x.id === intent.parent_intent_id),
-      );
-      const sameMilestoneDeps = intent.depends_on.filter((d) => items.some((x) => x.id === d));
-
-      if (hasParentInView && intent.parent_intent_id) {
-        edges.push(
-          makeEdge(
-            `e:sub:${intent.parent_intent_id}->${intent.id}`,
-            `intent:${intent.parent_intent_id}`,
-            iNodeId,
-            'spawn',
-            intent.status === 'running' || intent.status === 'ready',
-            dimmed,
-          ),
-        );
-      } else if (sameMilestoneDeps.length === 0) {
-        edges.push(
-          makeEdge(
-            `e:m:${m}->${intent.id}`,
-            mNodeId,
-            iNodeId,
-            'spawn',
-            intent.status === 'running' || intent.status === 'ready',
-            dimmed,
-          ),
-        );
+      const node = makeNode(`intent:${intent.id}`, {
+        kind: 'intent', code: intent.id, title: intent.title, badge: intent.domain_id,
+        priority: `P${intent.priority ?? 6}`,
+        subtitle: intent.summary_fact || intent.last_error || intent.worker_kind,
+        status: intent.status, intentId: intent.id, domainId: intent.domain_id,
+        dimmed: Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain),
+      });
+      node.position = { x: x + 310, y };
+      logicalNodes.set(node.id, node);
+      stageByNode.set(node.id, id);
+      const evidence = evidenceByIntent.get(intent.id) ?? [];
+      for (const [index, item] of evidence.entries()) {
+        item.position = { x, y: y + index * 132 };
+        item.data.dimmed = node.data.dimmed;
+        stageByNode.set(item.id, id);
       }
-
-      // Attach distilled Facts / Hints / Proofs / Blockers branching out to the right
-      const iFacts = (factsByIntent.get(intent.id) ?? []).slice(0, 3);
-      for (const fact of iFacts) {
-        const { nodeKind, edgeKind } = factToKind(fact);
-        const fNodeId = `fact:${fact.id}`;
-        nodes.push(
-          makeNode(fNodeId, {
-            kind: nodeKind,
-            code: `#${fact.id}`,
-            badge: fact.fact_type,
-            title: fact.title,
-            subtitle: fact.body,
-            metaRight: fact.domain_id || intent.domain_id,
-            dimmed,
-            intentId: intent.id,
-            factId: fact.id,
-            evidenceRef: fact.evidence_ref,
-          }),
-        );
-        edges.push(makeEdge(`e:f:${intent.id}->${fact.id}`, iNodeId, fNodeId, edgeKind, false, dimmed));
-      }
+      y += Math.max(156, evidence.length * 132);
     }
+    x += expanded && items.length ? 760 : 390;
   }
 
-  // Add real dependency edges ONLY between visible intents in the SAME milestone (cross-milestone deps are carried cleanly by the Milestone spine!)
-  const intentById = new Map(snap.intents.map((i) => [i.id, i]));
-  for (const e of snap.edges) {
-    if (!visibleIntentIds.has(e.from) || !visibleIntentIds.has(e.to)) continue;
-    const src = intentById.get(e.from);
-    const dst = intentById.get(e.to);
-    if (!src || !dst || src.milestone !== dst.milestone) continue;
-    const dimmed = Boolean(opts.filterDomain && src.domain_id !== opts.filterDomain && dst.domain_id !== opts.filterDomain);
-    edges.push(
-      makeEdge(
-        `e:dep:${e.from}->${e.to}`,
-        `intent:${e.from}`,
-        `intent:${e.to}`,
-        'depends',
-        dst.status === 'running' || dst.status === 'ready',
-        dimmed,
-      ),
-    );
-  }
+  // Project hidden endpoints onto stage cards and omit relations internal to a folded card.
+  const visibleId = (id: string) => {
+    if (!logicalNodes.has(id)) return undefined;
+    const stage = stageByNode.get(id);
+    return stage && folded.has(stage) ? stage : id;
+  };
+  const nodes = [...logicalNodes.values()]
+    .filter((node) => visibleId(node.id) === node.id)
+    .filter((node) => node.data.kind === 'stage' || node.data.kind === 'digest' || stageByNode.has(node.id))
+    .map((node) => ({ ...node, position: (opts.preserveDrag && opts.prevPositions.get(node.id)) || node.position }));
+  const visibleNodes = new Map(nodes.map((node) => [node.id, node]));
+  const projected = new Map<string, Edge<CurvedEdgeData>>();
+  for (const relation of logicalEdges) {
+    const { kind, from, to } = relation;
+    const originalSource = kind === 'contains' ? `stage:${from}`
+      : kind === 'blocks' || kind === 'proves' ? `evidence:${from}` : `intent:${from}`;
+    const originalTarget = `intent:${to}`;
+    const source = visibleId(originalSource);
+    const target = visibleId(originalTarget);
+    if (!source || !target || source === target || !visibleNodes.has(source) || !visibleNodes.has(target)) continue;
 
-  const laidOut = layoutLayeredDag(nodes, edges, opts.prevPositions, opts.preserveDrag);
-  return { nodes: laidOut, edges: assignEdgeLanes(laidOut, edges) };
+    const changed = source !== originalSource || target !== originalTarget;
+    const key = changed ? JSON.stringify([source, target, kind]) : relation.id;
+    const dimmed = Boolean(logicalNodes.get(originalSource)?.data.dimmed && logicalNodes.get(originalTarget)?.data.dimmed);
+    const existing = projected.get(key);
+    if (existing?.data) {
+      existing.data.count += 1;
+      existing.data.dimmed &&= dimmed;
+      continue;
+    }
+    const targetStatus = visibleNodes.get(target)?.data.status;
+    const edge = makeEdge(key, source, target, kind, kind === 'depends' && targetStatus === 'running', dimmed);
+    if (edge.data && kind === 'depends' && folded.has(source) && folded.has(target)) {
+      edge.data.label = '阶段推进';
+    }
+    projected.set(key, edge);
+  }
+  return { nodes, edges: assignEdgeLanes(nodes, [...projected.values()]) };
 }
 
 export function buildDomainCoverageGraph(

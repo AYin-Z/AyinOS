@@ -25,6 +25,16 @@ export interface DomainSummary {
 
 export interface IntentItem {
   id: string;
+  stage_id: string | null;
+  relation_kind: 'root' | 'subtask' | 'repair';
+  revision: number;
+  active_run_id: string | null;
+  superseded_by: string | null;
+  gate_id: string;
+  candidate_sha: string;
+  pending_approval: number;
+  verification_source: '' | 'legacy' | 'gate';
+  scopes: string[];
   domain_id: string;
   milestone: string;
   title: string;
@@ -73,7 +83,39 @@ export interface WorkerRun {
   pid_alive?: boolean;
 }
 
+export interface StageItem {
+  id: string;
+  title: string;
+  sort_order: number;
+  status: 'verified' | 'active' | 'pending';
+  counts: Record<string, number> & { total: number; verified: number };
+  member_intent_ids: string[];
+}
+
+export interface TypedEdgeItem {
+  id: string;
+  from: string;
+  to: string;
+  kind: 'contains' | 'decomposes' | 'repairs' | 'depends' | 'supersedes' | 'blocks' | 'proves';
+}
+
+export interface GateReceiptItem {
+  id: string;
+  intent_id: string;
+  intent_revision: number;
+  candidate_sha: string;
+  target_base_sha: string;
+  gate_id: string;
+  result: string;
+  evidence_ref: string;
+  integrated_sha: string;
+  created_at: string;
+}
+
 export interface FactItem {
+  lifecycle: 'active' | 'resolved';
+  resolved_at: string | null;
+  resolved_by_ref: string | null;
   id: string;
   intent_id: string;
   domain_id: string;
@@ -85,6 +127,7 @@ export interface FactItem {
 }
 
 export interface IntentDetail extends IntentItem {
+  receipts: GateReceiptItem[];
   dependents: string[];
   runs: WorkerRun[];
   facts: FactItem[];
@@ -122,10 +165,17 @@ export interface ForgeSnapshot {
     blocked: number;
     total_facts: number;
   };
+  filters: { domain_id: string; milestone: string };
   domains: DomainSummary[];
   intents: IntentItem[];
   edges: Array<{ from: string; to: string }>;
   digests?: DigestItem[];
+  stages: StageItem[];
+  typed_edges: TypedEdgeItem[];
+  facts: FactItem[];
+  active_blockers: FactItem[];
+  gate_receipts: GateReceiptItem[];
+  graph_revision: number;
   recent_facts: FactItem[];
   recent_runs: WorkerRun[];
   autopilot?: AutopilotState;
@@ -142,17 +192,15 @@ export interface SearchHit {
 }
 
 export type CardKind =
-  | 'root'
   | 'digest'
-  | 'milestone'
+  | 'stage'
   | 'intent'
   | 'hint'
-  | 'fact'
   | 'proof'
   | 'blocker'
   | 'domain';
 
-export type EdgeSemantic = 'goal' | 'spawn' | 'depends' | 'produces' | 'proves' | 'blocks' | 'domain';
+export type EdgeSemantic = TypedEdgeItem['kind'] | 'domain';
 
 export interface ForgeNodeData extends Record<string, unknown> {
   kind: CardKind;
@@ -168,7 +216,7 @@ export interface ForgeNodeData extends Record<string, unknown> {
   collapsible?: boolean;
   expanded?: boolean;
   intentId?: string;
-  milestoneId?: string;
+  stageId?: string;
   domainId?: string;
   factId?: string;
   evidenceRef?: string;
@@ -176,23 +224,17 @@ export interface ForgeNodeData extends Record<string, unknown> {
 }
 
 export const STATUS_LABELS: Record<string, string> = {
-  verified: '已验收',
+  verified: '已验',
+  decomposed: '已拆解',
+  superseded: '已替代',
+  awaiting_approval: '待审批',
   running: '施工中',
   verifying: '校验中',
   ready: '就绪',
   queued: '待解锁',
-  blocked: '已阻塞',
+  blocked: '阻塞',
   failed: '失败',
   active: '推进中',
   done: '已达成',
   horizon: '后续阶段',
-};
-
-export const MILESTONE_TITLES: Record<string, string> = {
-  M0: '施工插件与带外操作面原型',
-  M1: '散落资产归拢与行为基线',
-  M2: '冻结 4 组最小跨域结构契约',
-  M3: '打通断电可恢复业务核心闭环',
-  M4: '独立上下文统一安全与容灾加固',
-  M5: '终审审计与人类交付包',
 };

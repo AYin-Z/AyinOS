@@ -1,12 +1,17 @@
+import type { EdgeSemantic } from './types';
 import {
   BaseEdge,
+  Position,
   EdgeLabelRenderer,
   type Edge,
   type EdgeProps,
 } from '@xyflow/react';
 
 export interface CurvedEdgeData extends Record<string, unknown> {
-  label?: string;
+  label: string;
+  kind: EdgeSemantic;
+  count: number;
+  targetOffset?: number;
   color: string;
   dimmed?: boolean;
   animated?: boolean;
@@ -43,6 +48,8 @@ export function CurvedEdge({
   sourceY,
   targetX,
   targetY,
+  sourcePosition,
+  targetPosition,
   markerEnd,
   data,
 }: EdgeProps<Edge<CurvedEdgeData>>) {
@@ -52,20 +59,22 @@ export function CurvedEdge({
   const sibIdx = data?.siblingIndex ?? 0;
   const sibCnt = data?.siblingCount ?? 1;
 
-  const dx = Math.max(56, Math.abs(targetX - sourceX));
+  const sourceDirection = sourcePosition === Position.Left ? -1 : 1;
+  const targetDirection = targetPosition === Position.Left ? -1 : 1;
+  const dx = Math.abs(targetX - sourceX);
   const dy = targetY - sourceY;
-  // Organic S-curve with gentle per-sibling vertical lane spread so curves fan smoothly without colliding
-  const spread = sibCnt > 1 ? (sibIdx - (sibCnt - 1) / 2) * 18 : 0;
-  const c1x = sourceX + dx * 0.48;
-  const c1y = sourceY + dy * 0.06 + spread * 0.55;
-  const c2x = targetX - dx * 0.42;
-  const c2y = targetY - dy * 0.04 + spread * 0.25;
+  const bend = Math.max(32, dx * 0.48, Math.min(100, Math.abs(dy) * 0.20));
+  const spread = (sibIdx - (sibCnt - 1) / 2) * 18;
+  const c1x = sourceX + sourceDirection * bend;
+  const c1y = sourceY + spread * 0.55;
+  const c2x = targetX + targetDirection * bend;
+  const c2y = targetY + (data?.targetOffset ?? 0) * 0.85;
 
   const path = `M ${sourceX} ${sourceY} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${targetX} ${targetY}`;
-
-  // Place labels on the wide, target-separated half of the Bezier curve and alternate t so dense fan-outs never overlap
-  const t = sibCnt <= 1 ? 0.52 : sibIdx % 2 === 0 ? 0.62 : 0.76;
-  const pt = cubicPoint(t, sourceX, sourceY, c1x, c1y, c2x, c2y, targetX, targetY);
+  const pt = cubicPoint(0.72, sourceX, sourceY, c1x, c1y, c2x, c2y, targetX, targetY);
+  const stagger = sibCnt > 1 && sibIdx % 2 === 0 ? 14 : 0;
+  const labelX = targetX + targetDirection * Math.max(44, (pt.x - targetX) * targetDirection + stagger);
+  const labelY = targetY + (pt.y - targetY) * 0.32 + (data?.targetOffset ?? 0);
 
   return (
     <>
@@ -77,7 +86,7 @@ export function CurvedEdge({
           stroke: color,
           strokeWidth: animated ? 2.1 : 1.65,
           opacity: dimmed ? 0.14 : 0.82,
-          strokeDasharray: animated ? '6 4' : undefined,
+          strokeDasharray: animated ? '6 4' : data?.kind === 'contains' ? '3 4' : undefined,
         }}
       />
       {data?.label && !dimmed && (
@@ -85,12 +94,12 @@ export function CurvedEdge({
           <div
             className="curved-edge-label"
             style={{
-              transform: `translate(-50%, -50%) translate(${pt.x}px, ${pt.y}px)`,
-              color,
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              color: `color-mix(in srgb, ${color} 72%, var(--fg-1))`,
               borderColor: `color-mix(in srgb, ${color} 32%, transparent)`,
             }}
           >
-            {data.label}
+            {data.label}{data.count > 1 && ` ×${data.count}`}
           </div>
         </EdgeLabelRenderer>
       )}

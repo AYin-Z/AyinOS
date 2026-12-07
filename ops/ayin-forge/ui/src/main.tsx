@@ -25,8 +25,6 @@ import {
   Compass,
   Eye,
   FileCode2,
-  Flag,
-  FlaskConical,
   GitBranch,
   Layers,
   LayoutGrid,
@@ -51,6 +49,7 @@ import { minimapNodeColor, NODE_TYPES } from './nodes';
 import { EDGE_PALETTE, NODE_PALETTE } from './palette';
 import {
   STATUS_LABELS,
+  type FactItem,
   type ForgeNodeData,
   type ForgeSnapshot,
   type IntentDetail,
@@ -59,7 +58,7 @@ import {
 
 type TabId = 'explore' | 'domains' | 'feed';
 
-const app = new App({ name: 'Ayin Forge', version: '0.3.0' }, {});
+const app = new App({ name: 'Ayin Forge', version: '0.4.0' }, {});
 
 interface FlowCanvasProps {
   tab: 'explore' | 'domains';
@@ -69,7 +68,6 @@ interface FlowCanvasProps {
   focusMode: boolean;
   onToggleFocus: () => void;
   onRelayout: () => void;
-  onOpenNewGoal: () => void;
   onNodePosChange: (id: string, pos: { x: number; y: number }) => void;
   onNodeClick: (_: React.MouseEvent, node: Node<ForgeNodeData>) => void;
 }
@@ -82,7 +80,6 @@ function FlowCanvas({
   focusMode,
   onToggleFocus,
   onRelayout,
-  onOpenNewGoal,
   onNodePosChange,
   onNodeClick,
 }: FlowCanvasProps) {
@@ -115,7 +112,7 @@ function FlowCanvas({
       onNodeClick={onNodeClick}
       fitView
       fitViewOptions={{ padding: 0.14, maxZoom: 1.0 }}
-      minZoom={0.28}
+      minZoom={0.08}
       maxZoom={1.7}
       nodesDraggable
       nodesConnectable={false}
@@ -146,22 +143,16 @@ function FlowCanvas({
             <div className="legend-card">
               <div className="legend-row">
                 <span className="legend-item">
-                  <span className="legend-dot" style={{ background: NODE_PALETTE.root.color }}><Flag size={9} /></span>起点
-                </span>
-                <span className="legend-item">
                   <span className="legend-dot" style={{ background: NODE_PALETTE.digest.color }}><PackageCheck size={9} /></span>摘要
                 </span>
                 <span className="legend-item">
-                  <span className="legend-dot" style={{ background: NODE_PALETTE.milestone.color }}><Target size={9} /></span>目标
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.stage.color }}><Target size={9} /></span>阶段
                 </span>
                 <span className="legend-item">
                   <span className="legend-dot" style={{ background: NODE_PALETTE.intent.color }}><Compass size={9} /></span>意图
                 </span>
                 <span className="legend-item">
                   <span className="legend-dot" style={{ background: NODE_PALETTE.hint.color }}><Lightbulb size={9} /></span>提示
-                </span>
-                <span className="legend-item">
-                  <span className="legend-dot" style={{ background: NODE_PALETTE.fact.color }}><FlaskConical size={9} /></span>事实
                 </span>
                 <span className="legend-item">
                   <span className="legend-dot" style={{ background: NODE_PALETTE.proof.color }}><ShieldCheck size={9} /></span>证明
@@ -174,7 +165,7 @@ function FlowCanvas({
                 </button>
               </div>
               <div className="legend-row">
-                {(['goal', 'spawn', 'depends', 'produces', 'proves', 'blocks'] as const).map((k) => (
+                {(['contains', 'decomposes', 'repairs', 'depends', 'supersedes', 'blocks', 'proves'] as const).map((k) => (
                   <span key={k} className="legend-item">
                     <span className="legend-line" style={{ background: EDGE_PALETTE[k].color }} />
                     {EDGE_PALETTE[k].label}
@@ -197,6 +188,7 @@ function FlowCanvas({
               type="button"
               className={`icon-btn${focusMode ? ' active' : ''}`}
               onClick={onToggleFocus}
+              aria-pressed={focusMode}
               title="聚焦前沿会自动折叠已完成摘要和远期阶段，点击折叠卡片可原地展开"
             >
               <Eye size={12} />
@@ -207,14 +199,88 @@ function FlowCanvas({
             <LayoutGrid size={12} />
             排版
           </button>
-          <button type="button" className="icon-btn" onClick={onOpenNewGoal} title="注入新开发或自维护意图">
-            <Plus size={12} />
-            新意图
-          </button>
         </div>
       </Panel>
     </ReactFlow>
   );
+}
+
+// The App snapshot has no gate catalog. These IDs mirror store.py's GATE_REGISTRY.
+const GATE_IDS = [
+  'repo_checks', 'forge_tests', 'specs_present', 'go_all', 'go_axis',
+  'go_strata_lens', 'go_strata', 'go_web_lens', 'go_resilience_and_repo',
+];
+const MANUAL_STATUSES = ['queued', 'ready', 'blocked', 'failed'] as const;
+
+function GoalPopover({ label, value, options, onChange }: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  return (
+    <div className="dropdown-wrap goal-picker" onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }} onKeyDown={(event) => {
+      if (event.key === 'Escape' && open) {
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }}>
+      <button type="button" ref={trigger} className="icon-btn" aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}>
+        {label} · {options.find((option) => option.value === value)?.label ?? value}
+        <ChevronDown size={12} />
+      </button>
+      {open && (
+        <div className="dropdown-menu">
+          {options.map((option) => (
+            <button key={option.value} type="button"
+              className={`dropdown-item${option.value === value ? ' selected' : ''}`}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+                trigger.current?.focus();
+              }}>
+              <span>{option.label}</span>
+              {option.value === value && <Check size={13} />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EvidenceSection({ title, facts }: { title: string; facts: FactItem[] }) {
+  return (
+    <section>
+      <div className="section-label">{title} ({facts.length})</div>
+      {facts.length ? (
+        <div className="feed-grid">
+          {facts.map((fact) => (
+            <div key={fact.id} className={`info-card evidence-${fact.lifecycle} evidence-${fact.fact_type}`}>
+              <strong>{fact.title}</strong>
+              <div className="evidence-body">{fact.body}</div>
+              {fact.evidence_ref && <code>{fact.evidence_ref}</code>}
+              {fact.resolved_at && <div>解决时间 {fact.resolved_at}</div>}
+              {fact.resolved_by_ref && <div>解决依据 <code>{fact.resolved_by_ref}</code></div>}
+            </div>
+          ))}
+        </div>
+      ) : <div className="evidence-body">暂无记录</div>}
+    </section>
+  );
+}
+
+function toolContent(result: Awaited<ReturnType<typeof app.callServerTool>>): unknown {
+  if (result.isError) {
+    const message = result.content.find((item) => item.type === 'text');
+    throw new Error(message?.text || '服务端拒绝操作');
+  }
+  return result.structuredContent;
 }
 
 function AyinForgeApp() {
@@ -223,11 +289,16 @@ function AyinForgeApp() {
   const [tab, setTab] = useState<TabId>('explore');
   const [filterDomain, setFilterDomain] = useState<string | null>(null);
   const [focusMode, setFocusMode] = useState<boolean>(true);
-  const [expandedMilestones, setExpandedMilestones] = useState<Set<string>>(() => new Set());
+  const [expandedStages, setExpandedStages] = useState<Set<string>>(() => new Set());
   const [layoutVersion, setLayoutVersion] = useState<number>(1);
   const [preserveDrag, setPreserveDrag] = useState<boolean>(true);
   const prevPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
 
+  const detailRequest = useRef(0);
+  const snapshotRequest = useRef(0);
+  const selectedIntent = useRef<string | null>(null);
+  const writeInFlight = useRef(false);
+  const [writing, setWriting] = useState(false);
   const [selectedDetail, setSelectedDetail] = useState<IntentDetail | null>(null);
   const [autoPoll, setAutoPoll] = useState<boolean>(false);
   const [targetMilestone, setTargetMilestone] = useState<string>('M3');
@@ -237,6 +308,9 @@ function AyinForgeApp() {
   const [newIntentId, setNewIntentId] = useState<string>('');
   const [newIntentTitle, setNewIntentTitle] = useState<string>('');
   const [newIntentGoal, setNewIntentGoal] = useState<string>('');
+  const [newStage, setNewStage] = useState('');
+  const [newScopes, setNewScopes] = useState('');
+  const [newGate, setNewGate] = useState('');
   const [newIntentDomain, setNewIntentDomain] = useState<string>('D0');
 
   const [canMessage, setCanMessage] = useState<boolean>(false);
@@ -265,14 +339,18 @@ function AyinForgeApp() {
 
   const fetchIntentDetail = useCallback(
     async (intentId: string) => {
+      const request = ++detailRequest.current;
+      if (selectedIntent.current !== intentId) setSelectedDetail(null);
+      selectedIntent.current = intentId;
       try {
         const res = await app.callServerTool({
           name: 'forge_ui_intent_detail',
           arguments: { intent_id: intentId },
         });
-        const detail = res.structuredContent as IntentDetail | undefined;
-        if (detail?.id) setSelectedDetail(detail);
+        const detail = toolContent(res) as IntentDetail | undefined;
+        if (request === detailRequest.current && detail?.id === intentId) setSelectedDetail(detail);
       } catch (err) {
+        if (request !== detailRequest.current) return;
         notify(`加载详情失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
@@ -280,31 +358,41 @@ function AyinForgeApp() {
   );
 
   const fetchSnapshot = useCallback(async () => {
+    if (writeInFlight.current) return;
+    const request = ++snapshotRequest.current;
     try {
       const res = await app.callServerTool({
         name: 'forge_ui_snapshot',
         arguments: {},
       });
-      const sc = res.structuredContent as ForgeSnapshot | undefined;
-      if (sc && Array.isArray(sc.domains)) {
+      if (request !== snapshotRequest.current) return;
+      const sc = toolContent(res) as ForgeSnapshot | undefined;
+      if (sc && Array.isArray(sc.stages)) {
         setSnapshot(sc);
         if (sc.autopilot?.target_milestone) setTargetMilestone(sc.autopilot.target_milestone);
         if (sc.autopilot?.mode === 'static' || sc.autopilot?.mode === 'planner') {
           setAutopilotMode(sc.autopilot.mode);
         }
+        if (selectedIntent.current) void fetchIntentDetail(selectedIntent.current);
       }
     } catch (err) {
+      if (request !== snapshotRequest.current) return;
       notify(`刷新失败: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [notify]);
+  }, [fetchIntentDetail, notify]);
 
   useEffect(() => {
     let alive = true;
     app.ontoolresult = (result) => {
       if (!alive) return;
       const sc = result.structuredContent as ForgeSnapshot | undefined;
-      if (sc && Array.isArray(sc.domains)) {
-        setSnapshot(sc);
+      if (sc && Array.isArray(sc.stages)) {
+        if (sc.filters?.domain_id) setFilterDomain(sc.filters.domain_id);
+        if (sc.filters?.domain_id || sc.filters?.milestone) {
+          void fetchSnapshot();
+        } else {
+          setSnapshot(sc);
+        }
         if (sc.selected_intent_id) void fetchIntentDetail(sc.selected_intent_id);
       }
     };
@@ -381,7 +469,8 @@ function AyinForgeApp() {
     }
   }, [notify]);
 
-  const submitNewGoal = useCallback(async () => {
+  const submitNewGoal = async () => {
+    if (writeInFlight.current) return;
     const id = newIntentId.trim() || `RFC-${Date.now().toString(36).slice(-4).toUpperCase()}`;
     const title = newIntentTitle.trim();
     const goal = newIntentGoal.trim() || title;
@@ -389,6 +478,10 @@ function AyinForgeApp() {
       notify('请输入意图标题');
       return;
     }
+    const scopes = [...new Set(newScopes.split(/[,，]/).map((path) => path.trim()).filter(Boolean))];
+    ++snapshotRequest.current;
+    writeInFlight.current = true;
+    setWriting(true);
     try {
       const res = await app.callServerTool({
         name: 'forge_ui_submit_goal',
@@ -400,10 +493,17 @@ function AyinForgeApp() {
           milestone: targetMilestone,
           worker_kind: 'codex',
           priority: 8,
+          ...(newStage && { stage_id: newStage }),
+          ...(scopes.length && { scopes }),
+          ...(newGate && { gate_id: newGate }),
         },
       });
-      const sc = res.structuredContent as ForgeSnapshot | undefined;
-      if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
+      const sc = toolContent(res) as ForgeSnapshot | undefined;
+      if (!sc || !Array.isArray(sc.stages)) throw new Error('服务端未返回快照');
+      setSnapshot(sc);
+      setNewStage('');
+      setNewScopes('');
+      setNewGate('');
       setGoalModalOpen(false);
       setNewIntentId('');
       setNewIntentTitle('');
@@ -413,8 +513,11 @@ function AyinForgeApp() {
       notify(`已注入新意图 ${id}`);
     } catch (err) {
       notify(`注入失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      writeInFlight.current = false;
+      setWriting(false);
     }
-  }, [newIntentDomain, newIntentGoal, newIntentId, newIntentTitle, notify, targetMilestone]);
+  };
 
   const openWorkspaceFile = useCallback(
     async (relOrAbs: string) => {
@@ -435,25 +538,35 @@ function AyinForgeApp() {
     [notify, snapshot],
   );
 
-  const handleStatusChange = useCallback(
-    async (intentId: string, status: string) => {
-      try {
-        const res = await app.callServerTool({
-          name: 'forge_ui_set_status',
-          arguments: { intent_id: intentId, status },
-        });
-        const sc = res.structuredContent as { detail?: IntentDetail; snapshot?: ForgeSnapshot } | undefined;
-        if (sc?.snapshot) setSnapshot(sc.snapshot);
-        if (sc?.detail) setSelectedDetail(sc.detail);
-        prevPositionsRef.current.clear();
-        setLayoutVersion((v) => v + 1);
-        notify(`${intentId} → ${STATUS_LABELS[status] ?? status}`);
-      } catch (err) {
-        notify(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    },
-    [notify],
-  );
+  const updateIntent = async (
+    detail: IntentDetail,
+    operation: { status: (typeof MANUAL_STATUSES)[number] } | { candidate_sha: string },
+  ) => {
+    if (writeInFlight.current) return;
+    ++snapshotRequest.current;
+    writeInFlight.current = true;
+    setWriting(true);
+    try {
+      const approval = 'candidate_sha' in operation;
+      const result = await app.callServerTool({
+        name: approval ? 'forge_ui_approve_candidate' : 'forge_ui_set_status',
+        arguments: { intent_id: detail.id, ...operation },
+      });
+      const content = toolContent(result);
+      const next = approval
+        ? content as ForgeSnapshot | undefined
+        : (content as { snapshot?: ForgeSnapshot } | undefined)?.snapshot;
+      if (!next || !Array.isArray(next.stages)) throw new Error('服务端未返回快照');
+      setSnapshot(next);
+      if (selectedIntent.current === detail.id) await fetchIntentDetail(detail.id);
+      notify(approval ? '候选已批准，等待门禁验证' : '状态已更新');
+    } catch (err) {
+      notify(`操作失败 · ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      writeInFlight.current = false;
+      setWriting(false);
+    }
+  };
 
   const askPlannerAdvance = useCallback(
     async (detail: IntentDetail) => {
@@ -502,12 +615,12 @@ function AyinForgeApp() {
         ? buildExplorationGraph(snapshot, {
             filterDomain,
             focusMode,
-            expandedMilestones,
+            expandedStages,
             prevPositions: prevPositionsRef.current,
             preserveDrag,
           })
         : { nodes: [], edges: [] },
-    [snapshot, filterDomain, focusMode, expandedMilestones, preserveDrag, layoutVersion],
+    [snapshot, filterDomain, focusMode, expandedStages, preserveDrag, layoutVersion],
   );
 
   const domainGraph = useMemo(
@@ -534,10 +647,10 @@ function AyinForgeApp() {
   const onNodeClick = useCallback(
     (_: React.MouseEvent, node: Node<ForgeNodeData>) => {
       const data = node.data;
-      if (data.collapsible && data.milestoneId) {
-        const mid = data.milestoneId;
+      if (data.collapsible && data.stageId) {
+        const mid = data.stageId;
         prevPositionsRef.current.clear();
-        setExpandedMilestones((prev) => {
+        setExpandedStages((prev) => {
           const next = new Set(prev);
           if (next.has(mid)) next.delete(mid);
           else next.add(mid);
@@ -575,6 +688,23 @@ function AyinForgeApp() {
   }
 
   const s = snapshot.summary;
+  const currentIntent = snapshot.intents.find((intent) => intent.id === selectedDetail?.id);
+  const detailIsCurrent = currentIntent?.revision === selectedDetail?.revision
+    && currentIntent?.status === selectedDetail?.status
+    && currentIntent?.candidate_sha === selectedDetail?.candidate_sha;
+  const canSetStatus = selectedDetail && detailIsCurrent && !currentIntent?.active_run_id
+    && MANUAL_STATUSES.some((status) => status === selectedDetail.status)
+    && !snapshot.intents.some((intent) => intent.parent_intent_id === selectedDetail.id
+      && intent.relation_kind === 'repair' && !['verified', 'superseded'].includes(intent.status));
+  const detailFacts = selectedDetail ? [...new Map([
+    ...selectedDetail.facts,
+    ...snapshot.facts.filter((fact) => fact.intent_id === selectedDetail.id),
+    ...snapshot.active_blockers.filter((fact) => fact.intent_id === selectedDetail.id),
+  ].map((fact) => [fact.id, fact])).values()] : [];
+  const activeEvidence = detailFacts.filter((fact) => fact.lifecycle === 'active'
+    && (fact.fact_type === 'blocker' || fact.fact_type === 'hint'));
+  const historicalEvidence = detailFacts.filter((fact) => fact.lifecycle === 'resolved'
+    || (fact.fact_type !== 'blocker' && fact.fact_type !== 'hint'));
 
   return (
     <div className="app-shell">
@@ -679,6 +809,11 @@ function AyinForgeApp() {
             )}
           </div>
 
+          <button type="button" className="icon-btn" onClick={() => setGoalModalOpen(true)}>
+            <Plus size={12} />
+            新意图
+          </button>
+
           {isAutopilotRunning ? (
             <button type="button" className="icon-btn warn" onClick={() => void stopAutopilot()}>
               <Pause size={12} />
@@ -759,7 +894,6 @@ function AyinForgeApp() {
               focusMode={focusMode}
               onToggleFocus={handleToggleFocus}
               onRelayout={handleRelayout}
-              onOpenNewGoal={() => setGoalModalOpen(true)}
               onNodePosChange={(id, pos) => prevPositionsRef.current.set(id, pos)}
               onNodeClick={onNodeClick}
             />
@@ -782,7 +916,11 @@ function AyinForgeApp() {
                   </div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>{selectedDetail.title}</div>
                 </div>
-                <button type="button" className="icon-btn" onClick={() => setSelectedDetail(null)}>
+                <button type="button" className="icon-btn" aria-label="关闭详情" onClick={() => {
+                  ++detailRequest.current;
+                  selectedIntent.current = null;
+                  setSelectedDetail(null);
+                }}>
                   <X size={13} />
                 </button>
               </div>
@@ -807,6 +945,55 @@ function AyinForgeApp() {
                   {selectedDetail.base_commit && <span className="pill mono">base: {selectedDetail.base_commit}</span>}
                   {selectedDetail.head_commit && <span className="pill mono">head: {selectedDetail.head_commit}</span>}
                 </div>
+
+                <dl className="intent-meta">
+                  <dt>阶段</dt><dd>{selectedDetail.stage_id || '—'}</dd>
+                  <dt>关系</dt><dd>{selectedDetail.relation_kind}</dd>
+                  <dt>修订</dt><dd>{selectedDetail.revision}</dd>
+                  <dt>门禁</dt><dd>{selectedDetail.gate_id || '—'}</dd>
+                  <dt>候选 SHA</dt><dd><code>{selectedDetail.candidate_sha || '—'}</code></dd>
+                  {selectedDetail.superseded_by && <><dt>替代意图</dt><dd>{selectedDetail.superseded_by}</dd></>}
+                </dl>
+                <section>
+                  <div className="section-label">作用域路径</div>
+                  {selectedDetail.scopes.length ? (
+                    <ul className="checklist">{selectedDetail.scopes.map((path) => (
+                      <li key={path}><code>{path}</code></li>
+                    ))}</ul>
+                  ) : <div className="evidence-body">未指定</div>}
+                </section>
+
+                {selectedDetail.status === 'awaiting_approval' && Boolean(selectedDetail.pending_approval)
+                  && selectedDetail.candidate_sha && (
+                    <button type="button" className="icon-btn warn" disabled={writing || !detailIsCurrent}
+                      onClick={() => void updateIntent(selectedDetail, { candidate_sha: selectedDetail.candidate_sha })}>
+                      <ShieldCheck size={13} />
+                      批准受保护路径候选
+                    </button>
+                  )}
+
+                <section>
+                  <div className="section-label">门禁回执 ({selectedDetail.receipts.length})</div>
+                  <div className="evidence-body">验证来源 {
+                    selectedDetail.verification_source === 'legacy' ? '历史记录（legacy）'
+                      : selectedDetail.verification_source === 'gate' ? '门禁回执（gate）' : '待验证'
+                  }</div>
+                  <div className="feed-grid">
+                    {selectedDetail.receipts.map((receipt) => (
+                      <div className="info-card" key={receipt.id}>
+                        <strong>{receipt.gate_id} · {receipt.result}</strong>
+                        <dl className="intent-meta">
+                          <dt>修订</dt><dd>{receipt.intent_revision}</dd>
+                          <dt>候选</dt><dd><code>{receipt.candidate_sha}</code></dd>
+                          <dt>目标基线</dt><dd><code>{receipt.target_base_sha}</code></dd>
+                          <dt>集成提交</dt><dd><code>{receipt.integrated_sha}</code></dd>
+                          <dt>证据</dt><dd><code>{receipt.evidence_ref}</code></dd>
+                          <dt>时间</dt><dd>{receipt.created_at}</dd>
+                        </dl>
+                      </div>
+                    ))}
+                  </div>
+                </section>
 
                 {selectedDetail.summary_fact && (
                   <div className="info-card">
@@ -847,35 +1034,23 @@ function AyinForgeApp() {
                   </div>
                 )}
 
-                <div>
-                  <div className="section-label">快速状态切换</div>
-                  <div className="chip-row">
-                    {(['ready', 'running', 'verifying', 'verified', 'blocked'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        className={`icon-btn${selectedDetail.status === st ? ' active' : ''}`}
-                        onClick={() => void handleStatusChange(selectedDetail.id, st)}
-                      >
-                        {STATUS_LABELS[st]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {selectedDetail.facts.length > 0 && (
-                  <div>
-                    <div className="section-label">已沉淀事实 ({selectedDetail.facts.length})</div>
-                    <div className="feed-grid">
-                      {selectedDetail.facts.map((f) => (
-                        <div key={f.id} className="info-card">
-                          <div style={{ fontWeight: 600, fontSize: 12 }}>{f.title}</div>
-                          <div style={{ fontSize: 11.5, color: 'var(--fg-2)', marginTop: 3 }}>{f.body}</div>
-                        </div>
+                {canSetStatus && (
+                  <section>
+                    <div className="section-label">手动状态</div>
+                    <div className="chip-row">
+                      {MANUAL_STATUSES.map((status) => (
+                        <button key={status} type="button" className="icon-btn"
+                          disabled={writing || selectedDetail.status === status}
+                          onClick={() => void updateIntent(selectedDetail, { status })}>
+                          {STATUS_LABELS[status]}
+                        </button>
                       ))}
                     </div>
-                  </div>
+                  </section>
                 )}
+
+                <EvidenceSection title="当前活跃阻塞与提示" facts={activeEvidence} />
+                <EvidenceSection title="已解决／历史证据" facts={historicalEvidence} />
 
                 <div>
                   <div className="section-label">工蜂运行日志 ({selectedDetail.runs.length})</div>
@@ -999,7 +1174,7 @@ function AyinForgeApp() {
         <div className="modal-backdrop" onClick={() => setGoalModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>注入新开发 / 自维护意图（归属 {targetMilestone}）</strong>
+              <strong>注入新开发 / 自维护意图（归属 {newStage || targetMilestone}）</strong>
               <button type="button" className="icon-btn" onClick={() => setGoalModalOpen(false)}>
                 <X size={12} />
               </button>
@@ -1035,9 +1210,23 @@ function AyinForgeApp() {
               value={newIntentGoal}
               onChange={(e) => setNewIntentGoal(e.target.value)}
             />
+            <div className="goal-options">
+              <GoalPopover label="阶段" value={newStage} onChange={setNewStage}
+                options={[{ value: '', label: `默认 ${targetMilestone}` },
+                  ...[...snapshot.stages].sort((a, b) => a.sort_order - b.sort_order).map((stage) => ({
+                    value: stage.id, label: `${stage.id} · ${stage.title}`,
+                  }))]} />
+              <GoalPopover label="门禁" value={newGate} onChange={setNewGate}
+                options={[{ value: '', label: '默认' }, ...GATE_IDS.map((id) => ({ value: id, label: id }))]} />
+            </div>
+            <label className="goal-scope">
+              <span>作用域路径（可选，逗号分隔）</span>
+              <input className="field-input" placeholder="例如 ops/ayin-forge/ui/, docs/specs/"
+                value={newScopes} onChange={(event) => setNewScopes(event.target.value)} />
+            </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="icon-btn" onClick={() => setGoalModalOpen(false)}>取消</button>
-              <button type="button" className="icon-btn primary" onClick={() => void submitNewGoal()}>注入到画布</button>
+              <button type="button" className="icon-btn primary" disabled={writing} onClick={() => void submitNewGoal()}>注入到画布</button>
             </div>
           </div>
         </div>

@@ -4,32 +4,26 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
-  Flag,
-  FlaskConical,
   Layers,
   Lightbulb,
   PackageCheck,
   ShieldCheck,
   Target,
 } from 'lucide-react';
-import { NODE_PALETTE } from './palette';
+import { NODE_PALETTE, STATUS_COLORS } from './palette';
 import { STATUS_LABELS, type CardKind, type ForgeNodeData } from './types';
 
 function KindIcon({ kind }: { kind: CardKind }) {
   const size = 13;
   switch (kind) {
-    case 'root':
-      return <Flag size={size} />;
     case 'digest':
       return <PackageCheck size={size} />;
-    case 'milestone':
+    case 'stage':
       return <Target size={size} />;
     case 'intent':
       return <Compass size={size} />;
     case 'hint':
       return <Lightbulb size={size} />;
-    case 'fact':
-      return <FlaskConical size={size} />;
     case 'proof':
       return <ShieldCheck size={size} />;
     case 'blocker':
@@ -46,7 +40,7 @@ export function ForgeCardNode({ data, selected }: NodeProps<Node<ForgeNodeData>>
 
   return (
     <div
-      className={`forge-card kind-${data.kind}${selected ? ' is-selected' : ''}${data.dimmed ? ' is-dimmed' : ''}`}
+      className={`forge-card kind-${data.kind}${data.status === 'superseded' ? ' is-superseded' : ''}${selected ? ' is-selected' : ''}${data.dimmed ? ' is-dimmed' : ''}`}
       style={
         {
           '--kind-color': meta.color,
@@ -55,9 +49,10 @@ export function ForgeCardNode({ data, selected }: NodeProps<Node<ForgeNodeData>>
         } as React.CSSProperties
       }
     >
-      {data.kind !== 'root' && (
-        <Handle type="target" position={Position.Left} className="forge-handle" />
-      )}
+      <Handle type="target" id="left" position={Position.Left} className="forge-handle" />
+      <Handle type="target" id="right" position={Position.Right} className="forge-handle" />
+      <Handle type="source" id="left" position={Position.Left} className="forge-handle" />
+      <Handle type="source" id="right" position={Position.Right} className="forge-handle" />
 
       <div className="forge-card-head">
         <div className="forge-card-kind">
@@ -115,12 +110,6 @@ export function ForgeCardNode({ data, selected }: NodeProps<Node<ForgeNodeData>>
         <span className="forge-card-code">{data.code}</span>
       </div>
 
-      {data.kind !== 'fact' &&
-        data.kind !== 'hint' &&
-        data.kind !== 'proof' &&
-        data.kind !== 'blocker' && (
-          <Handle type="source" position={Position.Right} className="forge-handle" />
-        )}
     </div>
   );
 }
@@ -131,5 +120,5 @@ export const NODE_TYPES = {
 
 export function minimapNodeColor(node: Node<ForgeNodeData>): string {
   const kind = node.data?.kind ?? 'intent';
-  return NODE_PALETTE[kind]?.color ?? '#3b82f6';
+  return STATUS_COLORS[node.data.status ?? ''] ?? NODE_PALETTE[kind].color;
 }
