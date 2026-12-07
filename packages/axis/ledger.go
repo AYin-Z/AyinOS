@@ -1,0 +1,194 @@
+// Package axis implements a durable action ledger. Amounts use integer units.
+package axis
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	_ "github.com/mattn/go-sqlite3"
+)
+
+var ErrConflict = errors.New("IDEMPOTENCY_CONFLICT")
+var ErrBudget = errors.New("BUDGET_EXHAUSTED")
+var ErrTransition = errors.New("INVALID_TRANSITION")
+
+type Ledger struct{ db *sql.DB }
+type Action struct {
+	ID, Key, Hash, Principal, ActorType, Source, Authorization, Policy, Level, Decision, State, Receipt string
+	Epoch, Amount                                                                                       int64
+}
+
+// Open requires a dedicated file, and serializes transactions through one connection.
+func Open(path string) (*Ledger, error) {
+	if path == "" || path == ":memory:" {
+		return nil, errors.New("a dedicated SQLite file is required")
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, `CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, executor TEXT NOT NULL, epoch INTEGER NOT NULL, active INTEGER NOT NULL)`, `CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), old_executor TEXT NOT NULL, new_executor TEXT NOT NULL, old_epoch INTEGER NOT NULL, new_epoch INTEGER NOT NULL, phase TEXT NOT NULL, inventory TEXT NOT NULL DEFAULT '', revocation_receipt TEXT NOT NULL DEFAULT '', takeover_receipt TEXT NOT NULL DEFAULT '')`, `CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), limit_units INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, spent INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, business_key TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, principal TEXT NOT NULL, actor_type TEXT NOT NULL, source TEXT NOT NULL, authorization TEXT NOT NULL, epoch INTEGER NOT NULL, amount INTEGER NOT NULL, policy TEXT NOT NULL, level TEXT NOT NULL, decision TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '')`} {
+		if _, err = db.Exec(q); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	return &Ledger{db}, nil
+}
+func (l *Ledger) Close() error { return l.db.Close() }
+func (l *Ledger) InitBudget(ctx context.Context, limit int64) error {
+	if limit < 0 {
+		return ErrBudget
+	}
+	_, err := l.db.ExecContext(ctx, `INSERT INTO budget(id,limit_units) VALUES(1,?)`, limit)
+	return err
+}
+func id() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+func scan(row interface{ Scan(...any) error }) (Action, error) {
+	var a Action
+	err := row.Scan(&a.ID, &a.Key, &a.Hash, &a.Principal, &a.ActorType, &a.Source, &a.Authorization, &a.Epoch, &a.Amount, &a.Policy, &a.Level, &a.Decision, &a.State, &a.Receipt)
+	return a, err
+}
+
+const columns = `id,business_key,hash,principal,actor_type,source,authorization,epoch,amount,policy,level,decision,state,receipt`
+
+func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
+	return scan(l.db.QueryRowContext(ctx, `SELECT `+columns+` FROM actions WHERE business_key=?`, key))
+}
+
+// Prepare atomically creates the pending dispatch and its budget reservation.
+func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
+	if a.Key == "" || a.Hash == "" || a.Principal == "" || a.Source == "" || a.Authorization == "" || a.Policy == "" || a.Epoch < 0 || a.Amount < 0 || (a.ActorType != "human" && a.ActorType != "agent" && a.ActorType != "service") || (a.Level != "L0" && a.Level != "L1" && a.Level != "L2") {
+		return Action{}, errors.New("invalid action")
+	}
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Action{}, err
+	}
+	defer tx.Rollback()
+	old, err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM actions WHERE business_key=?`, a.Key))
+	if err == nil {
+		if old.Hash != a.Hash || old.Principal != a.Principal || old.Source != a.Source {
+			return Action{}, ErrConflict
+		}
+		return old, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Action{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved+? WHERE id=1 AND limit_units-spent-reserved>=?`, a.Amount, a.Amount)
+	if err != nil {
+		return Action{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Action{}, err
+	}
+	if n != 1 {
+		return Action{}, ErrBudget
+	}
+	a.ID, err = id()
+	if err != nil {
+		return Action{}, err
+	}
+	a.State = "pending"
+	a.Decision = "pending"
+	_, err = tx.ExecContext(ctx, `INSERT INTO actions (`+columns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, a.ID, a.Key, a.Hash, a.Principal, a.ActorType, a.Source, a.Authorization, a.Epoch, a.Amount, a.Policy, a.Level, a.Decision, a.State, "")
+	if err != nil {
+		return Action{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Action{}, err
+	}
+	return a, nil
+}
+
+// Approve accepts a decision only after the caller has applied the versioned policy.
+// For L2, verifiedHuman is a trusted identity result, not a user-supplied claim.
+func (l *Ledger) Approve(ctx context.Context, key, policy string, verifiedHuman bool) error {
+	res, err := l.db.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE business_key=? AND policy=? AND state='pending' AND decision='pending' AND (level != 'L2' OR ?=1)`, key, policy, verifiedHuman)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrTransition
+	}
+	return nil
+}
+
+// ClaimDispatch durably claims a single outbound attempt before any external call.
+func (l *Ledger) ClaimDispatch(ctx context.Context, key string, epoch int64, authorization string) (bool, error) {
+	res, err := l.db.ExecContext(ctx, `UPDATE actions SET state='dispatched' WHERE business_key=? AND state='pending' AND decision='approved' AND epoch=? AND authorization=?`, key, epoch, authorization)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Resolve records a verified provider outcome. Empty outcome marks uncertainty.
+func (l *Ledger) Resolve(ctx context.Context, key, outcome, receipt string) error {
+	if outcome == "" {
+		outcome = "unknown"
+	}
+	if outcome != "unknown" && outcome != "confirmed" && outcome != "failed" {
+		return ErrTransition
+	}
+	if outcome != "unknown" && receipt == "" {
+		return errors.New("receipt required")
+	}
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var amount int64
+	err = tx.QueryRowContext(ctx, `SELECT amount FROM actions WHERE business_key=? AND state IN ('dispatched','unknown')`, key).Scan(&amount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: resolve", ErrTransition)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE actions SET state=?,receipt=? WHERE business_key=?`, outcome, receipt, key); err != nil {
+		return err
+	}
+	if outcome != "unknown" {
+		spent := int64(0)
+		if outcome == "confirmed" {
+			spent = amount
+		}
+		res, updateErr := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved-?,spent=spent+? WHERE id=1 AND reserved>=?`, amount, spent, amount)
+		if updateErr != nil {
+			return updateErr
+		}
+		n, updateErr := res.RowsAffected()
+		if updateErr != nil {
+			return updateErr
+		}
+		if n != 1 {
+			return errors.New("inconsistent budget reservation")
+		}
+	}
+	return tx.Commit()
+}
+
+// RecoverUncertain runs during exclusive startup before any dispatch.
+func (l *Ledger) RecoverUncertain(ctx context.Context) error {
+	_, err := l.db.ExecContext(ctx, `UPDATE actions SET state='unknown' WHERE state='dispatched'`)
+	return err
+}
