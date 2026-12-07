@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`v0.1 / M0 已完成（ayin-forge ARTEX 双图施工插件已落地并被 Antigravity 识别激活）→ 就绪由 ayin-forge 驱动 M1（旧资产归拢与老控制核行为基线提取）`
+- **当前阶段**：`v0.1 / M1 全部验收完成（M1-1 归拢台账 + M1-2 旧控制核 30 条可重放行为基线已合入 main）→ Ayin Forge 已自动解锁 M2-1（冻结 4 组最小跨域结构契约）`
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -28,6 +28,9 @@
   - 面向 10–30 年超大规模个人数据的记忆存储研讨：[astra-hyperscale-memory-review-v0.1.md](../audits/astra-hyperscale-memory-review-v0.1.md)（裁决 `D 起步 → A 演进` + M2 冻结 8 条不可逆不变量）；
   - 用户拍板 `v0.1` 方案 B，全部修补已写入 `ADR-0005/0006/0007`、`checkpoint-v0.1-plan.md`、`overview.md`、`consolidation-map.md` 与 `docs/guide/README.md`，顺手清零 3 处旧文档漂移。
 - [x] **M1.0（`v0.1 / M0`）极简 ARTEX 施工插件 `ayin-forge` 落地与 AGY 插件激活**：在 [ops/ayin-forge/](../../ops/ayin-forge/README.md) 完成 SQLite WAL + FTS5 双图账本、隔离 Worktree `codex`/`dsh` 派发器、FastMCP 服务端与基于 `@modelcontextprotocol/ext-apps` 打包的单文件双图侧边栏 UI（`board.html` 525 KiB），打包安装至 `~/.gemini/config/plugins/ayin-forge/` 并通过 Antigravity `GetAllPlugins` 与 stdio MCP 端到端冒烟验收；同步确立“先建业务闭环、最后在独立上下文统一安全对抗加固（`M4`）”的防上下文污染原则。
+- [x] **M1.1（`v0.1 / M1`）并行双工蜂实战验收完成（`M1-1` `dsh` + `M1-2` `codex`）**：
+  - [m1-consolidation-ledger.md](../architecture/m1-consolidation-ledger.md)（`ffd23e8`）：清点 18 项组件、16 组孤儿/副本漂移、`~/.hermes/scripts/` 104 文件与 8 子目录、P0-6 唯一权威写者表、媒体缺口（`380,728` 引用 vs 1 服务器对象）与 48 GiB 控制盘硬预留，发现并登记 Restic 保留策略脚本与 runbook 漂移；
+  - [control-core-v0.1-baseline.json](../../tests/baselines/control-core-v0.1-baseline.json) 与 [tests/baselines/README.md](../../tests/baselines/README.md)（`e70a9d6`）：从 `ayin-control-core`（HEAD `7c7b547`）只读提取 30 条 7 大类语言无关可重放核心行为基线向量。
 
 ---
 
@@ -61,10 +64,9 @@
 
 ## 4. 下一阶段路线（Phase 1）
 
-1. **`v0.1 / M1`（`ayin-forge` 看板中 `M1-1` / `M1-2` 已自动转为就绪）**：使用 `ayin-forge` 派发隔离工蜂完成全量前项目散落组件归拢台账 + 提取旧 `ayin-control-core` 257 项核心行为基线样例；
-2. **`v0.1 / M2`**：冻结 4 组最小跨域结构契约（轻量多级审批与动作账本、会话交接、通用感知事件与 8 条超大规模不变量、四域分库与恢复清单）+ 跨语言合成样例；
-3. **`v0.1 / M3`**：专注打通第一条业务垂直核心闭环（离线飞书入站 → `axis` 记账 → 受限适配器 → `strata` + CAS 原件与纠错 → 多级审批/验收 → 可查回执动作 → 极简状态页），不边写业务边打繁琐安全补丁；
-4. **`v0.1 / M4 ~ M5`**：在独立新上下文统一完成安全对抗加固 + 全套断电/容灾恢复实战演练 → 输出独立审计证据、飞书测试租户接入手册与三张拆单确认单。详见 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md)。
+1. **`v0.1 / M2`（`ayin-forge` 看板中 `M2-1` 已自动转为就绪）**：冻结 4 组最小跨域结构契约（轻量多级审批与动作账本、会话交接、通用感知事件与 8 条超大规模不变量、四域分库与恢复清单）+ 跨语言合成样例；
+2. **`v0.1 / M3`**：专注打通第一条业务垂直核心闭环（离线飞书入站 → `axis` 记账 → 受限适配器 → `strata` + CAS 原件与纠错 → 多级审批/验收 → 可查回执动作 → 极简状态页），不边写业务边打繁琐安全补丁；
+3. **`v0.1 / M4 ~ M5`**：在独立新上下文统一完成安全对抗加固 + 全套断电/容灾恢复实战演练 → 输出独立审计证据、飞书测试租户接入手册与三张拆单确认单。详见 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md)。
 
 ## 5. 远期专题候选（明确不纳入 Phase 1）
 

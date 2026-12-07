@@ -1,7 +1,7 @@
 # 现役资产收敛矩阵（Brownfield Consolidation Map）
 
 > **核心原则**：AyinOS 在 `ayin-server`（45 GiB RAM / 16 GB VRAM）上采用**绞杀榕收敛路线**——绝不在现有 53 个用户服务与 19 个容器上直接堆砌“第五套控制面”。任何新层落地前，必须明确其对现役资产的处置归属。
-> **状态说明**：本表已完成 Phase 0.5（Audit-1 / 2 / 3）实证更新，与 [docs/project/status.md](../project/status.md) 中的 `OD-01 ~ OD-05` 保持单一口径；未经用户明确授权不得对现役生产服务执行停启、迁移或删除。
+> **状态说明**：本表已完成 Phase 0.5（Audit-1 / 2 / 3）实证更新，并与 **`v0.1 / M1` 完整清册** [m1-consolidation-ledger.md](m1-consolidation-ledger.md)（18 项组件 + 16 组孤儿/副本漂移 + `~/.hermes/scripts/` 104 文件全分类 + 唯一权威写者表 + 48 GiB 控制盘硬预留）及 [docs/project/status.md](../project/status.md) 保持单一口径；未经用户明确授权不得对现役生产服务执行停启、迁移或删除。
 
 ---
 
