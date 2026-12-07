@@ -1,0 +1,333 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "04-storage-and-recovery-manifest",
+  "$ref": "#/$defs/manifest",
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "manifest_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "domains": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "domain": {
+                "enum": [
+                  "axis",
+                  "strata_user",
+                  "strata_system",
+                  "lens",
+                  "forge"
+                ]
+              },
+              "snapshot_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "watermark": {
+                "type": "string",
+                "minLength": 1
+              },
+              "checksum": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "domain",
+              "snapshot_ref",
+              "watermark",
+              "checksum"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "segment_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "space_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "window_start": {
+                "type": "string",
+                "minLength": 1
+              },
+              "window_end": {
+                "type": "string",
+                "minLength": 1
+              },
+              "publisher": {
+                "type": "string",
+                "minLength": 1
+              },
+              "commit_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "checksum": {
+                "type": "string",
+                "minLength": 1
+              },
+              "location_ref": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "segment_id",
+              "space_id",
+              "window_start",
+              "window_end",
+              "publisher",
+              "commit_ref",
+              "checksum",
+              "location_ref"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "replicas": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "object_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "failure_domain": {
+                "type": "string",
+                "minLength": 1
+              },
+              "location_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "enum": [
+                  "verified",
+                  "offline",
+                  "corrupt",
+                  "pending_retrieval"
+                ]
+              },
+              "verified_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "object_ref",
+              "failure_domain",
+              "location_ref",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "missing_originals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "projection_coverage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "projection": {
+                "type": "string",
+                "minLength": 1
+              },
+              "window": {
+                "type": "string",
+                "minLength": 1
+              },
+              "model_generation": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "projection",
+              "window",
+              "model_generation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "key_versions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "revocation_watermark": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action_receipts_watermark": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "manifest_id",
+        "generation",
+        "created_at",
+        "domains",
+        "segments",
+        "replicas",
+        "missing_originals",
+        "projection_coverage",
+        "key_versions",
+        "revocation_watermark",
+        "action_receipts_watermark"
+      ],
+      "additionalProperties": false
+    },
+    "domain_snapshot": {
+      "type": "object",
+      "properties": {
+        "domain": {
+          "enum": [
+            "axis",
+            "strata_user",
+            "strata_system",
+            "lens",
+            "forge"
+          ]
+        },
+        "snapshot_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "watermark": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checksum": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "domain",
+        "snapshot_ref",
+        "watermark",
+        "checksum"
+      ],
+      "additionalProperties": false
+    },
+    "segment": {
+      "type": "object",
+      "properties": {
+        "segment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "space_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_start": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_end": {
+          "type": "string",
+          "minLength": 1
+        },
+        "publisher": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checksum": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "segment_id",
+        "space_id",
+        "window_start",
+        "window_end",
+        "publisher",
+        "commit_ref",
+        "checksum",
+        "location_ref"
+      ],
+      "additionalProperties": false
+    },
+    "replica": {
+      "type": "object",
+      "properties": {
+        "object_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "failure_domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "enum": [
+            "verified",
+            "offline",
+            "corrupt",
+            "pending_retrieval"
+          ]
+        },
+        "verified_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "object_ref",
+        "failure_domain",
+        "location_ref",
+        "state"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

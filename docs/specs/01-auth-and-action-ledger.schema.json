@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "01-auth-and-action-ledger",
+  "$ref": "#/$defs/action",
+  "$defs": {
+    "action": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "business_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parameter_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "principal": {
+          "type": "object",
+          "properties": {
+            "principal_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "actor_type": {
+              "enum": [
+                "human",
+                "agent",
+                "service"
+              ]
+            },
+            "source_class": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "principal_id",
+            "actor_type",
+            "source_class"
+          ],
+          "additionalProperties": false
+        },
+        "authorization_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "budget_reservation": {
+          "type": "object",
+          "properties": {
+            "amount": {
+              "type": "number",
+              "minimum": 0
+            },
+            "unit": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "amount",
+            "unit"
+          ],
+          "additionalProperties": false
+        },
+        "approval": {
+          "type": "object",
+          "properties": {
+            "level": {
+              "enum": [
+                "L0",
+                "L1",
+                "L2"
+              ]
+            },
+            "decision": {
+              "enum": [
+                "pending",
+                "approved",
+                "rejected"
+              ]
+            },
+            "decider": {
+              "type": "object",
+              "properties": {
+                "principal_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "actor_type": {
+                  "enum": [
+                    "human",
+                    "agent",
+                    "service"
+                  ]
+                },
+                "source_class": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "principal_id",
+                "actor_type",
+                "source_class"
+              ],
+              "additionalProperties": false
+            },
+            "policy_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "auth_proof": {
+              "type": "object",
+              "properties": {
+                "purpose": {
+                  "enum": [
+                    "authorize",
+                    "accept",
+                    "release"
+                  ]
+                },
+                "target": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "manifest_hash": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "nonce": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "credential_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "proof": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "purpose",
+                "target",
+                "manifest_hash",
+                "nonce",
+                "credential_id",
+                "proof"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "level",
+            "decision",
+            "policy_version"
+          ],
+          "additionalProperties": false
+        },
+        "dispatch_state": {
+          "enum": [
+            "pending",
+            "dispatched",
+            "unknown",
+            "confirmed",
+            "failed"
+          ]
+        },
+        "provider_receipt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "acceptance": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "pending",
+                "accepted",
+                "rejected"
+              ]
+            },
+            "human": {
+              "type": "object",
+              "properties": {
+                "principal_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "actor_type": {
+                  "enum": [
+                    "human",
+                    "agent",
+                    "service"
+                  ]
+                },
+                "source_class": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "principal_id",
+                "actor_type",
+                "source_class"
+              ],
+              "additionalProperties": false
+            },
+            "result_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "evidence_hash": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schema_version",
+        "action_id",
+        "business_key",
+        "parameter_hash",
+        "principal",
+        "authorization_version",
+        "task_epoch",
+        "budget_reservation",
+        "approval",
+        "dispatch_state",
+        "acceptance"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

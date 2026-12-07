@@ -1,0 +1,313 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "03-sensory-envelope-and-memory",
+  "$ref": "#/$defs/envelope",
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "space_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "event_id": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+        },
+        "event_type": {
+          "type": "string",
+          "pattern": "^env\\.(user|system)\\."
+        },
+        "source": {
+          "type": "object",
+          "properties": {
+            "source_instance": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reset_epoch": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "source_key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_version": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "source_instance",
+            "reset_epoch",
+            "source_key",
+            "source_version"
+          ],
+          "additionalProperties": false
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "received_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "committed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "privacy_tier": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modality": {
+          "type": "string",
+          "minLength": 1
+        },
+        "span": {
+          "type": "object",
+          "properties": {
+            "start": {
+              "type": "string",
+              "minLength": 1
+            },
+            "end": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        "blobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "blob_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "checksum": {
+                "type": "string",
+                "minLength": 1
+              },
+              "receipt_level": {
+                "enum": [
+                  "reference_received",
+                  "bytes_verified",
+                  "local_durable",
+                  "independent_replica_verified"
+                ]
+              },
+              "replicas": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "location_ref": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "failure_domain": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "verified_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "location_ref",
+                    "failure_domain",
+                    "verified_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "blob_id",
+              "checksum",
+              "receipt_level",
+              "replicas"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "corrects_version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "space_id",
+        "event_id",
+        "event_type",
+        "source",
+        "occurred_at",
+        "received_at",
+        "committed_at",
+        "privacy_tier",
+        "modality",
+        "blobs"
+      ],
+      "additionalProperties": false
+    },
+    "blob": {
+      "type": "object",
+      "properties": {
+        "blob_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "checksum": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receipt_level": {
+          "enum": [
+            "reference_received",
+            "bytes_verified",
+            "local_durable",
+            "independent_replica_verified"
+          ]
+        },
+        "replicas": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "location_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "failure_domain": {
+                "type": "string",
+                "minLength": 1
+              },
+              "verified_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "location_ref",
+              "failure_domain",
+              "verified_at"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "blob_id",
+        "checksum",
+        "receipt_level",
+        "replicas"
+      ],
+      "additionalProperties": false
+    },
+    "derived": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_versions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "recipe_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model_generation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resolution": {
+          "enum": [
+            "raw",
+            "bounded_segment",
+            "keyframe_transcript",
+            "episode_summary",
+            "semantic_fact"
+          ]
+        }
+      },
+      "required": [
+        "artifact_id",
+        "input_versions",
+        "recipe_version",
+        "model_generation",
+        "resolution"
+      ],
+      "additionalProperties": false
+    },
+    "query_coverage": {
+      "type": "object",
+      "properties": {
+        "coverage_start": {
+          "type": "string",
+          "minLength": 1
+        },
+        "coverage_end": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model_generation": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "coverage_start",
+        "coverage_end",
+        "model_generation"
+      ],
+      "additionalProperties": false
+    },
+    "deletion": {
+      "type": "object",
+      "properties": {
+        "subject_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "enum": [
+            "read_blocked",
+            "online_copies_cleared",
+            "keys_or_media_disposed",
+            "backups_expired"
+          ]
+        },
+        "revocation_watermark": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "subject_ref",
+        "stage",
+        "revocation_watermark"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

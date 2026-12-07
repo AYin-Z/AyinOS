@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "02-session-handoff",
+  "$ref": "#/$defs/handoff",
+  "$defs": {
+    "handoff": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "handoff_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "old_executor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new_executor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "old_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "phase": {
+          "enum": [
+            "quiescing",
+            "inventoried",
+            "revoked",
+            "taken_over"
+          ]
+        },
+        "inflight_actions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "action_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "action_id",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "subprocesses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "process_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "process_ref",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "dirty_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "content_hash": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "path",
+              "content_hash"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "revocation_receipt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "takeover_receipt": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "handoff_id",
+        "session_id",
+        "old_executor",
+        "new_executor",
+        "old_epoch",
+        "new_epoch",
+        "phase",
+        "inflight_actions",
+        "subprocesses",
+        "dirty_files"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
