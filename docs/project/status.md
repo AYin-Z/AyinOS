@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`GPTAstra 对抗式工程复审完成（7 P0 / 8 P1 / v0.1 瘦身重排建议）→ 等待用户对 v0.1 瘦身范围一键确认后吸收补丁并开工 M1`
+- **当前阶段**：`Phase 0.5 全部冻结（ADR-0001~0007 + GPTAstra 三轮复审修补已吸收）→ 正式进入 v0.1 / M1（方案 B：先打通可恢复核心闭环 + 极薄只读侧边栏视图）`
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -22,7 +22,11 @@
   - [Audit-2：记忆底座迁移成本、多模态兼容性与可观测性审计](../audits/audit-2-memory-multimodal-and-observability.md)
   - [Audit-3：全域个人资产盘点与 Personal Asset Graph 提案](../audits/audit-3-asset-inventory-and-graph.md)
 - [x] **M0.8 V3 架构与工程基线收敛 + 全仓“项目之宪”一致性清理**：完成 V3 三图总纲、施工域与统一 `ayin-forge` 编排设计、远期战略边界落盘、2026 前沿记忆/可观测调研、[飞书开放平台深度调研](../architecture/feishu-platform-capabilities-2026.md)，并完成全仓 30 份文档 0 死链 0 口径漂移统一清理。
-- [x] **M0.9 用户 ELI5 核心拍板 + GPTAstra 对抗式红队复审完成**：用户正式拍板 `ADR-0005/0006/0007` 核心方向并确立 `Human View`（[docs/guide/README.md](../guide/README.md)）vs `Agent View` 双视图拓扑；`gpt-6.2-astra` 完成全仓只读对抗复审并归档至 [astra-design-review-v0.1.md](../audits/astra-design-review-v0.1.md)（命中 7 项 P0 红线、8 项 P1 契约盲区与 `v0.1` 瘦身重排方案）。
+- [x] **M0.9 用户 ELI5 核心拍板 + GPTAstra 三轮对抗式红队复审全部完成并吸收冻结**：
+  - 首轮总审：[astra-design-review-v0.1.md](../audits/astra-design-review-v0.1.md)（7 P0 / 8 P1 / 排期修正）；
+  - 物理密钥 × 现役 `authelia 4.39.28-touch3`（~23 MiB）三档心流鉴权校准：[astra-hwkey-flow-review-v0.1.md](../audits/astra-hwkey-flow-review-v0.1.md)；
+  - 面向 10–30 年超大规模个人数据的记忆存储研讨：[astra-hyperscale-memory-review-v0.1.md](../audits/astra-hyperscale-memory-review-v0.1.md)（裁决 `D 起步 → A 演进` + M2 冻结 8 条不可逆不变量）；
+  - 用户拍板 `v0.1` 方案 B，全部修补已写入 `ADR-0005/0006/0007`、`checkpoint-v0.1-plan.md`、`overview.md`、`consolidation-map.md` 与 `docs/guide/README.md`，顺手清零 3 处旧文档漂移。
 
 ---
 
@@ -31,10 +35,10 @@
 | 编号 | 决策主题 | 当前结论 / 审计建议 | 状态 / 落盘 |
 |---|---|---|---|
 | **OD-01** | 现役四套控制面收口与单入口路线 | 复用可用部件，大刀阔斧定制二开/自研 AyinOS 统一控制面与单入口；Audit-1 已完成 Hermes 解耦盘点与复用模块清单。 | `已拍板` → [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md)（待补交互模型与微内核语言栈拍板） |
-| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **已拍板**：新建轻量原始记录仓并跑，用 50 条真实黄金题考赢现役 MemOS 才下线旧的（保留随时外插开源记忆引擎口子）；清理未投产 Langfuse（释放 36.1 GB NVMe），内置极轻 OTel `ayin-lens`。 | `已拍板` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md)（工程细则送 Astra 审） |
-| **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
-| **OD-04** | V1 节点拓扑与 Personal Asset Graph | **已拍板**：个人 5 节点核心与非个人/代维资产边界已核销；三源分治零双写、7 实体 × 8 有向边 Schema 与脱敏门禁细节交 GPTAstra 复审。 | `已拍板` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md)（工程细则送 Astra 审） |
-| **OD-05** | 自研微内核栈、飞书落地与 L2 混合治理 | **已拍板**：飞书采用混合式多身份（3–4 核心独立 App + 外派独立最小权限 App + 其余卡片头衔）；L2 采用**「演进分诊台 + 重大变更精简双角色对抗复审」**混合模式；并确立 **Human View（`docs/guide/`）vs Agent View** 双视图文档拓扑；Go/TS/Python/SQLite WAL 与 `ayin-forge` 底层栈交 GPTAstra 复审。 | `已拍板` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md)（工程细则送 Astra 审） |
+| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **已冻结（含超大规模演进）**：采纳 **Option C 绞杀 + `D 起步 → A 演进`**（分库 SQLite WAL + CAS 对象仓起步，零新增常驻 DB；历史按范围封存 Parquet + DuckDB 读；Qdrant 首选热窗向量，LanceDB/PG 留演进位；M2 冻结 8 条不可逆不变量；50 题私有黄金集考赢 + 越权/复活/纠错失效一票否决）；核销备份依赖后退役未投产 Langfuse，独立分库极轻 `ayin-lens`。 | `已冻结` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md) |
+| **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**（过期须确认旧进程退出且显存回落）。 | `已冻结` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
+| **OD-04** | V1 节点拓扑与 Personal Asset Graph | **已冻结**：个人 5 节点核心与非个人/代维资产边界核销，三源分治零双写，确立**登记 ≠ 授权**（取登记能力 ∩ 实时健康 ∩ 任务授权交集），并纳入现役 `authelia 4.39.28-touch3`（~23 MiB）。 | `已冻结` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md) |
+| **OD-05** | 微内核栈、物理密钥心流鉴权、飞书与 L2 混合治理 | **已冻结**：Go 权威写者 + SQLite 物理分 4 库（`axis/strata/lens/forge`）+ Python/DuckDB 按需计算 + TS 前端；**物理密钥 × 现役 Authelia 三档心流鉴权**（坐下解锁零弹窗 / 0.5 秒轻触签发绑定 `manifest_hash+purpose` / 后台与间接输入硬零信任）；飞书混合多身份 + 持久月配额账本；L2 演进分诊台 + 重大变更红队对抗复审；双视图文档拓扑。 | `已冻结` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
 
 ---
 
@@ -56,9 +60,9 @@
 
 ## 4. 下一阶段路线（Phase 1）
 
-1. **待用户 10 秒确认**：确认是否采纳 [GPTAstra 复审](../audits/astra-design-review-v0.1.md) 的 `Checkpoint v0.1` 瘦身重排建议（先做“归拢基线 → 冻结最小跨域契约 → 跑通一条断电可恢复垂直核心闭环 → 故障演练验收”，将 `ayin-forge` 侧边栏插件与多维驾驶舱按实测收益后移至 `v0.2`）；
-2. 吸收全部 7 项 P0 与 8 项 P1 工程硬修复（含 SQLite 分 4 库、Tier-0 终点拦截、热切交接契约、Win1 沙箱/独立确认、飞书月配额账本、自维护 OS 权限分权与文档承诺一致性校核）至对应 ADR / `docs/guide/` / 施工计划；
-3. 正式进入 `v0.1 / M1`（散落组件归拢台账 + 抽取旧 `ayin-control-core` 257 项行为基线样例）→ `M2`（冻结 4 组最小跨域契约）→ `M3~M5`（单条可恢复闭环与故障演练）。
+1. **`v0.1 / M1`（就绪待启动）**：完成全量前项目散落组件归拢台账（补齐 `ayinserver-status-mcp`/`dsh-memos-plugin`/`hermes-memory-rot-test`/非 Hermes 脚本归属与原件副本现状）+ 提取旧 `ayin-control-core` 257 项核心行为基线样例；
+2. **`v0.1 / M2`**：冻结 4 组最小跨域契约（授权/物理密钥签据与动作回执、会话交接协议、通用感知事件与 8 条超大规模不变量、四域分库与恢复清单）+ Go/Python/TS 跨语言合成样例；
+3. **`v0.1 / M3 ~ M5`（方案 B）**：落地单条断电可恢复垂直核心闭环 + 主线外极薄只读侧边栏进度视图 → 跑齐全部红队故障演练与空目录独立恢复 → 输出独立审计证据、飞书测试租户接入手册与三张拆分确认单（安全止血 / 核销备份后的空间回收 / 记忆切流）。详见 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md)。
 
 ## 5. 远期专题候选（明确不纳入 Phase 1）
 

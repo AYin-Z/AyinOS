@@ -1,8 +1,8 @@
 # ADR 0005: 记忆底座混合绞杀演进与 `ayin-lens` 轻量溯源方案
 
-- **状态**：`Accepted`（核心方向与验收底线已拍板；底层工程细则进入 GPTAstra 对抗复审）
+- **状态**：`Accepted`（已吸收 GPTAstra 首轮红队复审与超大规模长期存储研讨全部修补，冻结进入 Phase 1）
 - **决策日期**：2026-12-07
-- **关联决策与依据**：收口 `OD-02`；依据 [Audit-2](../audits/audit-2-memory-multimodal-and-observability.md) 与 [2026 前沿记忆与轻量可观测性调研](../architecture/memory-and-observability-frontier-2026.md)
+- **关联决策与依据**：收口 `OD-02`；依据 [Audit-2](../audits/audit-2-memory-multimodal-and-observability.md)、[2026 前沿记忆与轻量可观测性调研](../architecture/memory-and-observability-frontier-2026.md)、[GPTAstra 首轮复审](../audits/astra-design-review-v0.1.md) 与 [GPTAstra 超大规模记忆研讨](../audits/astra-hyperscale-memory-review-v0.1.md)
 
 ## 1. 背景与问题
 
@@ -12,18 +12,22 @@
 ## 2. 决策内容（已拍板）
 
 1. **记忆底座采纳 Option C（混合绞杀演进）——先收数据主权层，再以评测门禁替换语义层**：
-   - **不可变数据主权层（AyinOS 自持）**：建立模态无关的 **Universal Sensory Envelope（“感知用户的感知”）** 不可变事件湖（`env.user.*` 与 `env.system.*` 物理分域）、多模态资产与时空索引（`media_assets` / `media_spans`，原生兼容图文、长录音时间戳与未来智能眼镜连续关键帧）、版本绑定用户纠错账本（物理优先于模型摘要）以及 `privacy_tier` 硬边界。
-   - **保留高性价比向量底座**：继续 L1 黑盒复用现有 `qdrant-docker`（开启 `int8`/binary 量化、`on_disk` HNSW 与 Named Vectors `text`/`visual`/`audio_summary`，以 `tx_outbox` 保证 0 幽灵向量）。
-   - **语义检索与图演进子路线（推荐 C2 起步 + 预留 C1 插槽）**：
-     - 抽象统一 `MemoryBackend` 接口；
-     - 一期以 **C2** 落地（Qdrant Named Vectors + SQLite/PG 双时态实体-事件图 + FTS5 + 轻量 PPR 多跳 + RRF 融合，零 Neo4j JVM 内存债），同时保留随时以 L1 黑盒横向对比接入 **C1**（如 Graphiti / Hindsight / EverMemOS / 纯净版 MemOS）的能力；
-     - **硬切流门禁**：必须通过公开基准子集（LoCoMo / LongMemEval）+ **50–100 条 Ayin 个人黄金查询集**评测且综合表现不低于现役 MemOS 基线，方允许最终下线 `neo4j-docker`、`memos-api-docker`、`redis-docker` 与 `memreranker-proxy`。
-   - **隐私与向量化边界**：Tier-0 严禁出境数据（微信原文、未脱敏私密录音）仅允许确定性 SQL/FTS 或经 `ADR-0004` 按需拉起的本地模型/本地 Embedding 处理，彻底斩断第三方云端重排外泄路径。
+   - **不可变数据主权层与超大规模演进路径（`D 起步 → A 演进`，v0.1 零新增常驻数据库服务）**：
+     - **Day-1 起步（D 形态）**：在独立 `strata` SQLite WAL 热写库中建立模态无关的 **Universal Sensory Envelope（“感知用户的感知”）** 事件与纠错/墓碑账本（`env.user.*` 与 `env.system.*` 物理分库分域），媒体原件统一进入**内容寻址对象仓（CAS Blob Store，v0.1 为本地目录）**；
+     - **历史封存演进（向 A 形态平滑过渡）**：首次需要封存历史窗时，按 `(space_id, 接收窗)` 将已验明事件段发布为开放 **Parquet** 不可变段并用 **DuckDB** 按需读取，同时把已完成去重键映射与索引随段转冷（防止百亿行热表撑爆 NVMe），通过版本化权威清单按范围交接权威副本，**十年内换盘、换格式、加 NAS/冷存无需整仓重导**；
+     - **M2 必须冻结的 8 条超大规模不可逆不变量**（详见 [astra-hyperscale-memory-review-v0.1.md](../audits/astra-hyperscale-memory-review-v0.1.md)）：① 身份 `(space_id, event_id UUIDv7)`、重放键 `(source_instance, reset_epoch, source_key, source_version)` 与发生/接收/提交时序分离；② 物理分区可变且由版本化清单权威定址；③ 原件 `blob_id`、字节校验与多介质副本位置分离（回执分 `已收引用 / 字节已验 / 本地持久 / 独立副本已验` 四档）；④ 每段历史单发布者、单可见提交点；⑤ 所有派生物（转写/摘要/图边/向量）带输入版本与模型配方谱系，查询返回显式覆盖窗与模型代次（严禁跨模型裸距离混排）；⑥ 多分辨率层（原始流/有界片段/关键帧与转写/情景摘要/语义事实）独立留存；⑦ 权限与遗忘贯穿最后一个读者，删除状态诚实分四阶段（`已阻读 / 在线副本已清 / 密钥或介质已处置 / 备份到期`），并保留独立于历史快照的最新撤销水位防止旧备份恢复复活；⑧ 恢复清单与独立故障域副本验证作为一等协议。
+   - **可重建派生投影层（向量与图）**：
+     - 保留现有 `qdrant-docker` 为**首选热窗向量引擎**（隔离集合测试域过滤、量化与磁盘索引）；后续在温层视觉关键帧/多向量召回出现真实缺口时评估 **LanceDB**，在持续多写者在线关联成为瓶颈时才评估 **PG + pgvector**；`v0.1` 仅运行本地确定性检索，任何向量服务离线不得阻塞控制面审批；
+     - **修正“零幽灵”双阶段验收**（不单独依赖 `tx_outbox` 承诺分布式原子提交）：① **读取侧零可见幽灵**（返回每个候选前以权威库复核当前有效版本、墓碑与权限）；② **收敛侧差集为零**（所声明覆盖窗内队列排空后逐 ID/版本对账差集为零）。
+   - **并跑单写者边界与 50 题黄金评测硬切流门禁**：
+     - **Option C 并跑铁律（P0-6）**：每类记录、每个迁移批次严格登记唯一权威写入方与写入代次；影子阶段只向新侧单向投影，**新侧绝不回写旧 MemOS，也不派生用户动作**，严防旧 Dream/同步桥复活已纠错或已删记录；
+     - **硬切流裁决（统一与人类拍板口径）**：预先封存 **50 条本地私有黄金查询集**（调参另用独立题集），在新旧同输入、同隐私边界下配对盲评——**主质量指标必须明确胜出（考赢）现役 MemOS**，且**任何跨域越权泄漏、已删记录复活或纠错失效实行一票否决**；胜出后仍须通过空目录灾备恢复、回退演练并获用户单独授权，方允许下线旧 MemOS 组件并同步核销 Restic/启动探针等连环依赖。
+   - **隐私与终点防泄漏边界（P0-1）**：Tier-0 严禁出境数据（微信原文、私密录音等）不仅限定本地检索与向量化，**更必须管控到最后一个接收方**——所有派生物（实体名、摘要、截图、向量、缓存、报错）继承最严源限制，在模型组装、工具返回、飞书卡片、云文档导出、证据展开与 OTel 日志出口逐一按接收方复核；本地能力不足时排队或降为本地确定性查询，绝不静默降级至云端。
 
 2. **`ayin-lens` 可解释与可溯源方案（退役未投产 Langfuse）**：
-   - **主链路自建极轻 `ayin-lens`**：嵌入 AyinOS 核心守护进程，暴露标准 **OTLP/HTTP** 接收端点，将全链路 `trace_id`（意图 → Envoy → Harness/Model → 跨机工具调用 → 精确引用记忆 ID/原件 → 费用 → 审批回执）以及全局系统状态/报错流（`env.system.*`）写入本地 SQLite WAL（常驻 `<100 MiB`，磁盘 `<1 GB` 轮转），并在运维驾驶舱内嵌可解释溯源视图；
-   - **退役未投产 Langfuse**：在 Wave 0 获批后正式移除已停机的 6 个 Langfuse 容器与 `36.1 GB` 卷/镜像，并更新宿主机巡检白名单；
-   - **按需离线评测外挂**：因底层采用标准 OTel，未来专项做复杂 Prompt/RAG 离线对比实验时，可随时按需拉起单容器 **Arize Phoenix（SQLite 模式，~512 MiB）**，用完即关。
+   - **主链路自建极轻 `ayin-lens`**：作为独立 SQLite WAL 遥测域（与 `axis` 控制账本物理分库），暴露按生产者鉴权、限大小与限速率的标准 **OTLP/HTTP** 端点；仅收白名单脱敏字段与域内不透明引用（查原文详情强制重新鉴权），满盘接近水位时优先丢弃低优 Trace 并计数，**绝不挤占 `axis` 审批与动作账本**；普通 Trace 无权直接触发重启；
+   - **退役未投产 Langfuse**：在 Wave 0 获批且先核销 Restic 备份导出清单（移除 Langfuse PG 前置钩子）与监控白名单后，独立授权清理 6 个已停机容器及卷/镜像（实际释放量以清理后磁盘差分为准）；
+   - **按需离线评测外挂**：保留标准 OTel 协议，未来需要复杂离线评测时可按需拉起单容器 **Arize Phoenix**，用完即关。
 
 ## 3. 备选方案与取舍理由
 
@@ -33,5 +37,5 @@
 
 ## 4. 影响与后续动作
 
-- 拍板后立即冻结 `docs/specs/universal-sensory-envelope.md`，并在施工域 `D4` 启动 `ayin-strata` + `ayin-lens` V0.1 与个人黄金评测集构建；
-- Wave 0 安全止血（封堵 `memreranker-proxy`、`0.0.0.0:9119`、清理 Claude MCP 硬编码 Neo4j 凭据及 Langfuse 36.1 GB 磁盘）单独生成确认单，待用户逐项批准后执行。
+- `v0.1 / M2` 冻结 `docs/specs/sensory-envelope-and-memory.md` 与 `docs/specs/recovery-manifest.md`（覆盖全部 8 条超大规模不变量与跨语言合成样例），`v0.1` 仅建本地对象目录 + 分库 SQLite WAL 确定性检索，不新增常驻数据库服务；
+- Wave 0 安全止血（封堵 `memreranker-proxy`、`0.0.0.0:9119`、清理 Claude MCP 硬编码凭据）、空间回收（先核销 Restic 备份依赖再清 Langfuse）与后续记忆切流按**三项独立确认单**分别请示授权。

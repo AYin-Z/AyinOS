@@ -1,8 +1,8 @@
-# ADR 0007: 自研微内核技术栈、飞书混合多身份与「演进分诊台 + 重大变更对抗复审」
+# ADR 0007: 微内核栈、物理密钥心流鉴权、飞书混合多身份与 L2 混合治理
 
-- **状态**：`Accepted`（飞书混合多身份与 L2 混合治理已拍板；微内核语言栈、存储与 `ayin-forge` 底层工程细则进入 GPTAstra 对抗复审）
+- **状态**：`Accepted`（已吸收 GPTAstra 三轮复审全部修补：SQLite 四域分库、物理密钥 × Authelia 三档心流鉴权、热切/动作/Win1/自维护分权硬边界，冻结进入 Phase 1）
 - **决策日期**：2026-12-07
-- **关联决策与依据**：承接 [ADR-0003](0003-control-plane-consolidation-and-hermes-decoupling.md) 与 `OD-05`；依据 [feishu-platform-capabilities-2026.md](../architecture/feishu-platform-capabilities-2026.md)、[overview.md](../architecture/overview.md) 与 [work-domains-and-scaffolding.md](../engineering/work-domains-and-scaffolding.md)
+- **关联决策与依据**：承接 [ADR-0003](0003-control-plane-consolidation-and-hermes-decoupling.md) 与 `OD-05`；依据 [feishu-platform-capabilities-2026.md](../architecture/feishu-platform-capabilities-2026.md)、[overview.md](../architecture/overview.md)、[GPTAstra 首轮复审](../audits/astra-design-review-v0.1.md)、[物理密钥心流校准](../audits/astra-hwkey-flow-review-v0.1.md) 与 [超大规模记忆研讨](../audits/astra-hyperscale-memory-review-v0.1.md)
 
 ## 1. 背景与问题
 
@@ -10,25 +10,37 @@
 
 ## 2. 决策内容（已拍板）
 
-1. **核心技术栈与存储选型（面向 45 GiB RAM 减熵 + Linux/Windows 零依赖分发）**：
-   - **Go（单一静态二进制层）**：承载不可变微内核守护进程（`ayin-gate` / `ayin-axis` / `ayin-chronos` / `ayin-vessel` / `ayin-lens`）、跨机轻量节点代理 **`ayin-node`**（无缝编译 Linux + Windows 双端，彻底告别 Windows Python venv/文件锁痛点）、带外 **`Ops Surface` CLI** 与统一编排引擎 **`ayin-forge`**。目标常驻内存 **30–60 MiB**；
-   - **TypeScript + React（交互与可视化层）**：承载统一 Web 工作台、多维透视运维驾驶舱，以及内嵌进 Antigravity 侧边栏的 **`ayin-forge` MCP App 双图可视化前端**；
-   - **Python（外环数据与评测层）**：承载异构采集器桥接（兼容现有 `ayin-wechat` / `ayin-magic`）、离线多模态批处理与黄金评测脚本；
-   - **嵌入式 SQLite WAL（核心账本与图存储）**：微内核事务/会话/审批/幂等账本、`ayin-strata` 双时态图与 `ayin-lens` OTel 溯源账本统一采用 **SQLite WAL**（零额外数据库容器、单文件在线热备、接口层保持标准 SQL，未来真达高并发瓶颈时可平滑迁 PostgreSQL）；`ayin-forge` 过程 Trace 账本同样走不入 Git 的本地 `.local-state/forge.db`。
+1. **核心技术栈、四域分库与跨语言边界（经 GPTAstra 校准）**：
+   - **Go（权威写者与节点监督层）**：承载不可变微内核守护进程（`ayin-gate` / `ayin-axis` / `ayin-chronos` / `ayin-vessel` / `ayin-lens`）、`ayin-strata` 权威写者与对象发布者、跨机轻量节点代理 `ayin-node` 及带外 `Ops Surface` CLI。对所有上游 SDK（ACP/MCP/Codex/Feishu）按锁定版本逐项通过行为准入测试；若已有成熟 TS 适配器能通过同一契约，允许作为受限外环进程复用，不盲目重造四套协议栈；
+   - **SQLite WAL 严格收窄并物理分 4 库（去掉“标准 SQL 平滑迁 PG”的虚幻假设）**：
+     - `axis`（控制账本：任务、授权、预算、动作、控制侧 inbox/outbox、关键回执；写失败立即停新副作用）；
+     - `strata`（私人热库：活动窗事件、纠错、墓碑、源游标、向量 outbox；搭配外部 CAS 对象仓，远期历史按范围封存 Parquet，详见 `ADR-0005`）；
+     - `lens`（系统遥测：有界 Trace/指标/故障聚合；满盘时优先丢弃保 `axis`）；
+     - `forge`（工程过程：开发意图与可裁剪过程记录，可从提交与验收证据重建，绝不做唯一交付凭证）。
+     - 每库单一写入所有者、短事务、限时读快照、独立磁盘预留，在线活动 WAL 严禁放在 NAS 共享挂载上；
+   - **Python / DuckDB / Lance（按需计算与采集外环）**：以受限本地 IPC 对接 Go 权威写者，只领限定空间/版本/范围的只读任务，输出经 Go 复核后发布，**不持生产库写权或通用解密密钥**；
+   - **TypeScript + React（前端与轻投影层）**：仅消费经授权的 API，承载极简 Web 状态页/工作台与 `v0.1` 极薄只读侧边栏进度视图（零执行凭据）。
 
-2. **参谋交互层（`Envoy Council`）与飞书主 IM / 日历落地规范**：
-   - **通信模式**：全走飞书 **WebSocket 长连接**（覆盖事件与 `card.action.trigger`，零公网暴露），按 **1 万次/月免费底线**做令牌桶限流、零高频轮询与 300–500ms 流式合批；
-   - **低噪三件套**：话题格式群（一任务一 `thread_id` 绑定规范会话，免 `@` 续聊）+ 单张 CardKit v1 流式原地刷新卡（收尾关 `streaming_mode: false` 再挂 L1/L2 按钮）+ 表情 Reactions 微回执；
-   - **混合多身份方案**：3–4 个常驻核心身份用独立自建应用（独立头像与 `@`），长尾身份走动态卡片 Header；**严禁使用飞书 Bot-to-Bot 事件驱动编排**，所有参谋轮次与预算锁均在 `ayin-axis` 服务端完成；外派团队群强制使用经实名认证开启「对外共享」的独立最小权限 App；
-   - **主动日程与协作面**：以应用身份创建专用共享辅助日历 **`[Ayin 拟定]`** 承载 L1 排期（冲突检测强制合并主日历 `freebusy/list` + 辅助日历增量事件），配合飞书任务 v2（碎片待办）、多维表格（仅作可视化投影，写并发=1）与云文档（长报告/Diff 溢出，剥离表格 `merge_info`）。
+2. **物理密钥 × 现役 Authelia（`4.39.28-touch3`）三档零打扰心流鉴权与安全硬底线（P0-2/3/4/7）**：
+   - **档位 0 · 本人心流态（零弹窗）**：直接复用宿主机已健康常驻的 **`authelia`（`4.39.28-touch3`，~23 MiB，OIDC + WebAuthn）** 作为统一 Web/可信入口解锁与首次本人核验通道，签发绑定设备、当前物理登录会话与不可导出会话密钥的短租约；本人直接发起的本地检索、隔离工作区编码实验与同隐私域本地模型热切全程零弹窗；锁屏、拔钥匙、切会话或到期即撤销；
+   - **档位 1 · 单次 0.5 秒轻触签发（防偷梁换柱）**：代发外部/团队消息、个人登录态外发/提交、不可逆删除、带外发布内核或政策，须由独立于网页和 Agent 的可信确认器展示**准确账号、目标、动作与正文/附件哈希**，经物理密钥 WebAuthn assertion（或带外 OpenSSH `sk` 独立签名域）直接签名 **`purpose + action_id + target + manifest_hash + nonce`** 并原子单次消费；**严格分离三种用途签名**：`authorize`（授权执行） / `accept`（本人验收结果与证据哈希） / `release`（带外发布签发）；
+   - **档位 2 · 后台与间接输入（硬零信任）**：定时任务、无人值守 Agent、飞书群以及网页/邮件/微信/README 派生的请求**永远走此档**（即使物理密钥正插在电脑上），只能执行预授权固定目标白名单，越界静默进待办队列；`gate` 按受认证入口标记 `source_class`，忽略请求自报的“本人操作”；
+   - **应急与降级**：手机飞书只看脱敏状态、存草稿、排待办（无验收/发布/换绑权）；预先登记离线备用物理密钥，且保留不依赖 Docker/Authelia 的本地 `ssh-sk` 带外逃生口；
+   - **四项 P0 执行硬契约**：① **动作权威回执早于重试**（`axis` 单事务先落 `action_id`/参数哈希/预算冻结再派发，不明状态进 `unknown` 只对账不盲重发）；② **热切交接协议**（停接新活 → 盘点在途动作/子进程/脏文件哈希 → 撤销旧执行代次 → 新执行器接管）；③ **Win1 默认低权隔离环境**（个人桌面登录态动作需独立确认，远程身份碰不到管理员 SSH/个人凭据）+ **Sentinel 诚实三类声明**（`宿主代理代办 / 受限原生认证 / 不支持`）；④ **自维护 OS 权限级分权**（工蜂无生产凭据、写不到内核/政策/评测/Ops/发布配置，独立发布者只认带物理密钥 `release` 签名的已验产物；故障按服务/类型/版本聚合加冷却与全局上限防风暴）。
 
-3. **L2 治理抽象升级：取消“代表大会”，确立「演进分诊台 + 重大变更精简双角色对抗复审（Hybrid Triage & Adversarial Review）」**：
-   - **取消拟人化“全员代表投票”**：节点与采集器是信号源而非政治代表，日常不做多 LLM 模拟开会；
-   - **常规路径（演进分诊台 / Evolution Triage）**：四类客观信号源（人类直提最高权 > `ayin-lens` 报错/痛点聚类 > 上游供应链变更 > 前沿情报雷达）汇入统一 `Pain & Proposal Ledger`，经确定性权重去重排序 + 单一归并器产出限额 Top-N 唯一 RFC；低风险外环修补直接入工蜂队列；
-   - **高风险路径（重大变更精简双角色对抗复审）**：凡涉及不可变内核契约、权限/隐私边界、重大架构改版或跨模块破坏性变更的 RFC，在提交人类拍板前**强制触发一次精简双角色对抗复审（提案方 vs 独立红队/架构审查模型，如 GPTAstra）**，将致命盲区、正反争议与回滚代价压缩为一页 ELI5 摘要呈报人类定夺，确保日常省钱不废话、大事零盲区。
+3. **参谋交互层（`Envoy Council`）与飞书主 IM / 日历落地规范（含月配额与多 App 硬修复）**：
+   - **通信与多 App 去重**：全走飞书 **WebSocket 长连接**（零公网暴露）；每个域与群指定唯一入站所有者，先持久化再于 3 秒内 ACK，双层去重（投递 ID + 业务消息 ID），重连按可见历史分页与持久游标补拉并显式标记审批不可回放缺口；长尾卡片头衔无授权效力；
+   - **持久化月配额账本（守住 1 万次/月底线）**：废除仅靠 RPS 限流的错误假设，改为同租户持久化月额度账本 + 每卡更新预算 + 审批/对账/补拉硬预留池；低水位自动从流式降级为阶段更新/最终单次投递，余量不足溢流到本地 Web；
+   - **混合多身份与资源级外派隔离**：3–4 个常驻核心身份用独立自建应用（独立头像与 `@`），长尾身份走动态卡片 Header；外派团队群强制使用独立最小权限 App + 独立项目运行身份/工作目录/只读记忆口/工具白名单，任何映射缺失默认拒绝；严禁 Bot-to-Bot 事件驱动编排；
+   - **主动日程与协作面**：专用共享辅助日历 **`[Ayin 拟定]`**（合并主日历 `freebusy/list` + 辅助日历增量事件，提交前复核版本，人工改期后旧撤销按钮自动失效），配合飞书任务 v2、多维表格（仅投影）与云文档（剥离 `merge_info` 且严禁 Tier-0 内容溢出）。
 
-4. **统一编排基座 `ayin-forge`（开发脚手架 = 带外蜂群基座）**：
-   - 借鉴 ARTEX 的双图意图链、无状态事件驱动 Planner、共享依赖 Todolist、单意图 Worktree Worker 与跨 Worker Trace 检索，自建极简纯核 **`ayin-forge`**（不整仓 Fork AGPL-3.0 渗透测试仓库），同一套引擎在开发期接入 Antigravity MCP App 作为并行施工指挥台（AGY = Planner，本机 `codex`/`dsh` = Workers），上线后直接成为 AyinOS 物理隔离的带外维护蜂群底座。
+4. **L2 治理抽象升级：取消“代表大会”，确立「演进分诊台 + 重大变更精简双角色对抗复审（Hybrid Triage & Adversarial Review）」**：
+   - **常规路径（演进分诊台）**：人类直提最高权 > `ayin-lens` 聚合故障/痛点聚类 > 上游供应链变更 > 前沿情报雷达，经冷却/去重/权重排序产出限额 Top-N 唯一 RFC；
+   - **高风险路径（重大变更精简双角色对抗复审）**：凡涉及不可变内核契约、权限/隐私边界或重大架构改版的 RFC，提交人类前强制触发独立红队对抗复审，压缩为一页 ELI5 争议与回滚摘要呈报人类（物理密钥签批）定夺；
+   - **权限隔离注记**：维护级别与主任务 L0/L1/L2 使用独立权限字段，避免同名等级误继承。
+
+5. **统一编排基座 `ayin-forge` 的务实落位（按方案 B 节奏）**：
+   - 保留开发脚手架与带外蜂群统一复用 `ayin-forge` 的中长期架构（不 Fork AGPL-3.0 仓），但严格服从 **P2 修正**：`v0.1` 不把重型编排与双图插件塞进 M1 卡主线，先完成归拢、契约冻结与断电可恢复核心闭环，仅在主线之外挂接**极薄只读侧边栏进度视图（零执行凭据）**；待 `v0.2` 验证真实编排收益后再逐步启用完整 `ayin-forge`，且每条 Intent 强制绑定基线提交与契约摘要、验收针对实际合入候选重跑。
 
 ## 3. 备选方案与取舍理由
 
@@ -37,4 +49,4 @@
 
 ## 4. 影响与后续动作
 
-- 拍板后立即更新 `overview.md` 与 `ADR-0002`（附注替换“代表大会”措辞），并按 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 率先搭建 `ayin-forge` AGY 插件与开发脚手架，接通全自动并行施工。
+- 本 ADR 与 `ADR-0005` / `ADR-0006` 共同构成 Phase 1 施工冻结基线；立即按修订后的 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 启动 `v0.1 / M1`（散落组件归拢与旧控制核 257 项行为基线提取）。

@@ -10,7 +10,7 @@
 | 现役资产 / 服务 | 当前所在位置 | 在 AyinOS 中的目标定位 | 建议处置策略 | 关联决策 |
 |---|---|---|---|---|
 | **AyinLink**（EasyTier + Mihomo + SSH + R10） | `/home/ayin/Current_Works/AyinLink` | **Ring-0 网络与出口底座** | **保留独立分仓**；P2 补齐 `ayinlink inspect --json` 与命名出口策略池，砍掉独立 Web UI 改暴露 CLI 原语给 Ops Surface | `ADR-0001` 已定 |
-| **aTrust + cloudflared + Authelia + FRP** | `/srv/apps/` & systemd | **Ring-0 专网与带外逃生入口** | **保持原位不动**，作为 AyinLink 共存与带外救援边界 | `ADR-0001` 已定 |
+| **aTrust + cloudflared + Authelia + FRP** | `/srv/apps/` & Docker/systemd | **Ring-0 专网、带外逃生与现役 Web SSO/硬件密钥底座** | **保持原位并复用**：现役 `authelia`（`ayin/authelia:4.39.28-touch3`，~23 MiB，健康运行，OIDC + WebAuthn 已验证）直接供 `ayin-gate` 复用做统一 Web SSO 与心流态解锁；带外仍保留不依赖 Docker/Authelia 的本地 `ssh-sk` 逃生口 | `ADR-0001` / `ADR-0007` 已定 |
 | **Hermesrelay（Ayin-Relay）** | `/home/ayin/Current_Works/Hermesrelay` | **Leaf GUI / 桌面与手机桥接提供方** | **收缩边界保留**：常规命令与文件传输逐步让位给 AyinLink 原生 SSH / R10；Relay 专注 Windows 桌面 GUI 交互与手机端能力桥 | 随 AyinLink P2 推进 |
 | **ayin-paseo** | `/srv/apps/ayin-paseo` | **可复用组件来源 / 过渡期执行工作台** | **不作顶层外壳**（`ADR-0003`）：Audit-1 已完成盘点，Phase 1 暂保留 `ayin-paseo.service` 作过渡工作台，抽离其 5 套 ACP 配置、worktree 模型与 MCP 注入设计；同步拟退役空转的 `ayin-paseo-host.service`（`chat.sqlite=0`） | `ADR-0003` + Audit-1 完成 |
 | **hermes-gateway（多 Profile）+ Web UI / Dashboard** | `~/.hermes` & user systemd | **重点解耦与分波次拆解对象** | **先解耦再独立裁决**（`ADR-0003`）：Audit-1 已拆清 36 个 systemd 单元耦合与 12 个无模型 cron；Wave 0 拟先回收 `hermes-web-ui`（含 3 个僵尸 Profile 网关）、`hermes-dashboard`（`0.0.0.0:9119` 裸奔）与 `hermes-api-game-dev`（合计 ~1.21 GiB）；Wave 1 迁出非 Hermes 脚本与 venv；Wave 2 逐通道切流并将 Hermes 本体降级为可选 ACP 适配器 | `ADR-0003` + Audit-1 完成 |
@@ -19,8 +19,9 @@
 | **wemux / dsh-web / cloudcli / ayin-portal** | `/srv/apps/` & `Current_Works/` | **历史多入口 / 并行协作面板** | Audit-1 查明 `wemux-worker` 陷 WSS 报错死循环（7 天 8.3 万行报错，整套占 ~466 MiB）、`cloudcli` 仅被动监听；确认无外部调用方后进入 Wave 0 退役队列；`dsh-web` 保留过渡、`ayin-portal` 后续并入统一 Ops Console | `ADR-0003` + Audit-1 完成 |
 | **ayin-wechat** | `/home/ayin/Current_Works/ayin-wechat`、`/srv/apps/ayin-wechat` | **Tier-0 私有数据源采集器（首批接入）** | **保留独立采集与不可变归档**；未来以 L1 薄适配器接入统一 `Ingestion Event Schema` 与 `ayin-chronos` 语义静默窗 | 遵循 `ADR-0002` |
 | **ayin-magic** | `/home/ayin/Current_Works/ayin-magic`、`/srv/apps/ayin-magic` | **Tier-0 录音采集器与纠错原型** | **保留独立采集**；将其“不可变原件 + 版本绑定用户纠错 + 任务账本”升格为 `ayin-strata` 全源通用契约 | 遵循 `ADR-0002` |
-| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 记忆演进（Option C 混合绞杀）** | **Audit-2 与前沿调研已完成**：先抽离不可变事件湖 + 多模态索引 + 纠错账本；在黄金评测集门禁下，于 **C1（可插拔前沿开源语义引擎）** 与 **C2（保留 Qdrant + 全自研双时态图）** 间择优切流 | **OD-02** → 拟立 `ADR-0005` |
-| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **历史未投产观测栈** | **已核销从未投产**；对比评估后拟退役回收 36.1 GB 空间，由轻量原生 OTel `ayin-lens` 溯源账本（+ 可选临时 Arize Phoenix）承接可解释与可溯源能力 | **OD-02** → 拟立 `ADR-0005` |
+| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 记忆演进（Option C 混合绞杀 · D 起步→A 演进）** | **已拍板并经 Astra 复审**：先建立单写者 SQLite WAL 热库 + CAS 对象仓（远期按范围封存 Parquet/DuckDB）；保留 Qdrant 为首选热窗向量引擎；影子期严禁回写旧库，经 **50 题私有黄金集考赢 + 越权/复活/纠错失效一票否决** + 恢复演练 + 核销启动探针后，方分批下线旧组件 | **`ADR-0005` 已定** |
+| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **历史未投产观测栈（退役）** | **已拍板退役**：由独立分库极轻 OTel `ayin-lens` 替代主链路；清理前须先核销 `backup--database-exports`（Restic 前置 Langfuse PG 导出）与监控白名单，以独立确认单获准后回收空间（实际释放以磁盘差分为准） | **`ADR-0005` 已定** |
+| **散落辅助件（`ayinserver-status-mcp` / `dsh-memos-plugin` / `hermes-memory-rot-test` 等）** | `/home/ayin/Current_Works/` & `~/.hermes/scripts/` | **M1 归拢清册必查项** | 列入 **`v0.1 / M1` 硬前置归拢台账**，逐项查清真实调用方、写权限与四类归属（收纳/契约对接/冻结/退役），不留匿名孤儿 | `AGENTS.md 1.1` + `v0.1 M1` |
 | **basalt（Qwen4-35B-A3B-NVFP4）+ Whisper STT** | `/home/ayin/opt/basalt-q4`、`dsh-stt-whisper` | **本地实验推理与按需 GPU 算力** | **已核销现状**：当前无长期服务依赖本地 LLM（`basalt` 为 12-07 上午临时实验品）；未来本地模型与多模态统一纳入按需 GPU 租约调度（`ADR-0004`） | `ADR-0004` 已定 |
 | **/srv/ops + /srv/dsh-bridge + Restic/夸克备份** | `/srv/ops`、`/srv/dsh-bridge` | **带外可维护操作面（Ops Surface）雏形** | **直接演进升格**：复用 `dsh-bridge` 只读白名单机制、`inventory/` 事实库与 `AyinLink` 原子回滚范式，封装为统一 `ayin-ops` 原语 | Phase 1 优先落地 |
 
