@@ -18,6 +18,75 @@ from typing import Any
 from store import ForgeStore, git_head_info
 
 DEFAULT_WORKTREE_ROOT = Path("/home/ayin/Worktrees/AyinOS")
+SHARED_DOC_FILES: frozenset[str] = frozenset({"CHANGELOG.md", "docs/project/status.md"})
+
+
+def _git_wt(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+
+
+def cleanup_worktree(repo_path: Path, wt_path: Path | str | None, branch_name: str = "") -> None:
+    """Safely remove a temporary forge worktree and its forge/* branch if present."""
+    if wt_path:
+        wt = Path(wt_path)
+        if wt.exists() and wt.resolve() != repo_path.resolve():
+            _git_wt(repo_path, "worktree", "remove", "--force", str(wt))
+    if branch_name and branch_name.startswith("forge/"):
+        _git_wt(repo_path, "branch", "-D", branch_name)
+
+
+def _sync_existing_worktree(repo_path: Path, wt_path: Path, target_branch: str = "main") -> str:
+    """Rebase a clean reused worktree onto target_branch; reset if stale branch only touched shared docs."""
+    head_info = git_head_info(repo_path)
+    main_head = head_info.get("head_short", "")
+    if not target_branch:
+        return git_head_info(wt_path).get("head_short", main_head)
+
+    # Verify target_branch ref exists
+    if _git_wt(repo_path, "rev-parse", "--verify", target_branch).returncode != 0:
+        return git_head_info(wt_path).get("head_short", main_head)
+
+    # Check whether target_branch is already an ancestor of worktree HEAD
+    is_anc = _git_wt(wt_path, "merge-base", "--is-ancestor", target_branch, "HEAD")
+    if is_anc.returncode == 0:
+        mb = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()[:7]
+        return mb or main_head
+
+    # Worktree is behind target_branch. Check dirty state first.
+    dirty = _git_wt(wt_path, "status", "--porcelain").stdout.strip()
+    if dirty:
+        mb = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()[:7]
+        return mb or git_head_info(wt_path).get("head_short", main_head)
+
+    # Count commits strictly ahead of target_branch
+    ahead_list = [
+        c.strip()
+        for c in _git_wt(wt_path, "rev-list", f"{target_branch}..HEAD").stdout.splitlines()
+        if c.strip()
+    ]
+    if not ahead_list:
+        _git_wt(wt_path, "reset", "--hard", target_branch)
+        return main_head
+
+    # Attempt clean rebase onto latest target_branch
+    rb = _git_wt(wt_path, "rebase", target_branch)
+    if rb.returncode == 0:
+        return main_head
+
+    # Rebase conflicted: abort and check if stale commits ONLY touched shared doc files
+    _git_wt(wt_path, "rebase", "--abort")
+    mb_full = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()
+    diff_range = f"{mb_full}..HEAD" if mb_full else f"{target_branch}..HEAD"
+    touched = {
+        f.strip()
+        for f in _git_wt(wt_path, "diff", "--name-only", diff_range).stdout.splitlines()
+        if f.strip()
+    }
+    if not touched or touched.issubset(SHARED_DOC_FILES):
+        _git_wt(wt_path, "reset", "--hard", target_branch)
+        return main_head
+
+    return mb_full[:7] if mb_full else git_head_info(wt_path).get("head_short", main_head)
 
 
 def slugify(value: str) -> str:
@@ -40,8 +109,10 @@ def ensure_worktree(
     domain_id: str,
     intent_id: str,
     worktree_root: Path = DEFAULT_WORKTREE_ROOT,
+    *,
+    target_branch: str = "main",
 ) -> tuple[Path, str, str]:
-    """Create or reuse an isolated Git Worktree pinned to current HEAD."""
+    """Create or reuse an isolated Git Worktree synced to latest target_branch HEAD."""
     worktree_root.mkdir(parents=True, exist_ok=True)
     slug = slugify(f"{domain_id}-{intent_id}")
     wt_path = worktree_root / slug
@@ -49,8 +120,8 @@ def ensure_worktree(
     head = git_head_info(repo_path).get("head_short", "")
 
     if wt_path.exists() and (wt_path / ".git").exists():
-        wt_head = git_head_info(wt_path).get("head_short", head)
-        return wt_path, branch_name, wt_head
+        base = _sync_existing_worktree(repo_path, wt_path, target_branch=target_branch)
+        return wt_path, branch_name, base
 
     # Check if branch exists already
     branch_check = subprocess.run(
@@ -61,12 +132,17 @@ def ensure_worktree(
     )
     if branch_check.returncode == 0:
         cmd = ["git", "-C", str(repo_path), "worktree", "add", str(wt_path), branch_name]
+        reused = True
     else:
         cmd = ["git", "-C", str(repo_path), "worktree", "add", "-b", branch_name, str(wt_path), "HEAD"]
+        reused = False
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"Failed to create worktree {wt_path}: {res.stderr.strip()}")
+    if reused:
+        base = _sync_existing_worktree(repo_path, wt_path, target_branch=target_branch)
+        return wt_path, branch_name, base
     return wt_path, branch_name, head
 
 

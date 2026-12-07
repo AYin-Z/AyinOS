@@ -277,6 +277,143 @@ class ForgeStoreTests(unittest.TestCase):
         snap = self.store.get_snapshot()
         self.assertGreater(snap["domains"][0]["real_coverage"]["total_files"], 0)
 
+    def test_planner_guardrails_verify_inheritance_depth_and_requeue(self) -> None:
+        from planner import apply_planner_mutation
+
+        self.store.seed_v01_if_empty()
+        self.store.set_intent_status("M0-1", "verified")
+        self.store.set_intent_status("M0-2", "verified")
+        self.store.set_intent_status("M1-1", "verified")
+        self.store.set_intent_status("M1-2", "verified")
+        self.store.set_intent_status("M2-1", "verified")
+        self.store.set_intent_status("M2-2", "verified")
+        self.store.record_retry_or_block("M3-1", "boom", max_retries=0)
+        self.assertEqual(self.store.get_intent_detail("M3-1")["status"], "blocked")
+
+        res = apply_planner_mutation(
+            self.store,
+            {
+                "replan_note": "Test guardrails",
+                "new_intents": [
+                    {
+                        "id": "M3-1-fix",
+                        "domain_id": "D2",
+                        "milestone": "M3",
+                        "title": "补全剩余重放用例",
+                        "goal": "修好 baseline_test",
+                        "acceptance": ["30/30 pass"],
+                        "depends_on": ["M2-2"],
+                        "parent_intent_id": "M3-1",
+                        "worker_kind": "codex",
+                        "priority": 9,
+                        "prompt_template": "修好重放",
+                        "verify_cmd": "",
+                    },
+                    {
+                        "id": "M3-1-reverify",
+                        "domain_id": "D2",
+                        "milestone": "M3",
+                        "title": "重验父意图 M3-1",
+                        "goal": "重新验收父意图",
+                        "acceptance": [],
+                        "depends_on": ["M3-1-fix"],
+                        "parent_intent_id": "M3-1",
+                        "worker_kind": "codex",
+                        "priority": 8,
+                        "prompt_template": "重验",
+                        "verify_cmd": "",
+                    },
+                    {
+                        "id": "M3-1-nested",
+                        "domain_id": "D2",
+                        "milestone": "M3",
+                        "title": "孙意图应被拦截",
+                        "goal": "depth 2",
+                        "acceptance": [],
+                        "depends_on": ["M3-1-fix"],
+                        "parent_intent_id": "M3-1-fix",
+                        "worker_kind": "codex",
+                        "priority": 8,
+                        "prompt_template": "nested",
+                        "verify_cmd": "",
+                    },
+                ],
+                "update_intents": [],
+                "requeue_intents": [{"id": "M3-1", "reason": "ready to retry", "reset_retries": True}],
+                "new_facts": [],
+            },
+        )
+        # Child inherits parent verify_cmd; reverify noop & depth-2 nested child are rejected; M3-1 is requeued
+        self.assertEqual(res["added_intents"], ["M3-1-fix"])
+        self.assertEqual(res["requeued_intents"], ["M3-1"])
+        self.assertTrue(any("skip-reverify-noop:M3-1-reverify" in s for s in res["skipped"]))
+        self.assertTrue(any("skip-depth-limit:M3-1-nested" in s for s in res["skipped"]))
+        child = self.store.get_intent_detail("M3-1-fix")
+        self.assertIn("packages/axis", child["verify_cmd"])
+        self.assertEqual(self.store.get_intent_detail("M3-1")["status"], "ready")
+        self.assertEqual(self.store.get_intent_detail("M3-1")["retry_count"], 0)
+
+    def test_auto_reverify_blocked_parent_and_worktree_doc_reset(self) -> None:
+        import subprocess
+        from autopilot import reverify_blocked_intents_on_main, verify_and_integrate_intent
+        from worker import ensure_worktree
+
+        repo = Path(self.tmp.name) / "rv_repo"
+        wt_root = Path(self.tmp.name) / "rv_wts"
+        db = Path(self.tmp.name) / "rv_forge.db"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "CHANGELOG.md").write_text("line1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "CHANGELOG.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        st = ForgeStore(db_path=db, repo_path=repo)
+        st.seed_v01_if_empty()
+        for iid in ("M0-1", "M0-2", "M1-1", "M1-2", "M2-1", "M2-2"):
+            st.set_intent_status(iid, "verified")
+        # M3-1 requires ok.flag on repo root; initially missing -> blocked
+        st.patch_intent_plan("M3-1", verify_cmd="test -f ok.flag")
+        st.patch_intent_plan("M3-2", verify_cmd="test -f ok.flag")
+        st.set_intent_status("M3-1", "blocked")
+        st.set_intent_status("M3-2", "verified")
+        self.assertEqual(st.get_intent_detail("M3-3")["status"], "queued")
+
+        # Create a stale worktree on M3-1 that only edits CHANGELOG.md while main advances
+        wt, branch, _ = ensure_worktree(repo, "D2", "M3-1", worktree_root=wt_root)
+        (wt / "CHANGELOG.md").write_text("stale branch line\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "CHANGELOG.md"], check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "doc only"], check=True, capture_output=True)
+
+        # Reject doc-only change on a code-test intent
+        ok_doc, msg_doc, _, _ = verify_and_integrate_intent(
+            st,
+            {"id": "M3-1", "title": "code", "worktree_path": str(wt), "branch_name": branch, "verify_cmd": "go test ./..."},
+        )
+        self.assertFalse(ok_doc)
+        self.assertIn("Doc-only change rejected", msg_doc)
+
+        # Advance main with conflicting CHANGELOG.md + ok.flag
+        (repo / "CHANGELOG.md").write_text("main advanced line\n", encoding="utf-8")
+        (repo / "ok.flag").write_text("green\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "advance main"], check=True, capture_output=True)
+
+        # Re-entering ensure_worktree resets stale doc-only branch cleanly onto main HEAD
+        _, _, synced_base = ensure_worktree(repo, "D2", "M3-1", worktree_root=wt_root)
+        main_head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True).strip()
+        self.assertEqual(synced_base, main_head)
+        self.assertEqual((wt / "CHANGELOG.md").read_text(encoding="utf-8"), "main advanced line\n")
+
+        # Auto-reverify blocked M3-1 on main -> turns verified, cleans worktree, unlocks M3-3!
+        promoted = reverify_blocked_intents_on_main(st, target_rank=3)
+        self.assertEqual(promoted, ["M3-1"])
+        self.assertEqual(st.get_intent_detail("M3-1")["status"], "verified")
+        self.assertEqual(st.get_intent_detail("M3-3")["status"], "ready")
+        metrics = st.get_metrics()
+        self.assertGreaterEqual(metrics["verified_intents"], 7)
+
     def test_mcp_server_tools_and_ui_resource(self) -> None:
         html_file = Path(self.tmp.name) / "board.html"
         html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")

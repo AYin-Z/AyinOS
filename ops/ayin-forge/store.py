@@ -10,9 +10,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -464,30 +465,33 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
             "在 `packages/strata/` 与 `packages/lens/` 用 Go（独立 SQLite WAL）实现通用事件信封写入、本地 CAS 对象目录（四档回执）、版本绑定人工纠错、FTS5 确定性检索与独立 lens 留痕库，并附完整单测。"
             "严禁修改 `packages/axis/` 或 `packages/gate/` 以保证与 M3-1 零冲突。"
         ),
-        "verify_cmd": "cd packages/strata && go vet ./... && go test -race ./...",
+        "verify_cmd": "python3 ops/scripts/run_go_tests.py --module packages/strata --module packages/lens",
     },
     "M3-3": {
         "model": "gpt-6.1-terra",
         "prompt": (
             "串起完整端到端垂直业务闭环：在 `adapters/feishu/` 实现离线飞书兼容入站（持久化 ACK + 双层去重 + 月配额账本），在 `packages/vessel/` 实现 1 个受限本地适配器，"
-            "在 `packages/web/` 提供极简状态页，串联 `axis` + `strata` + `lens` 跑通一条完整的离线端到端集成测试（零触碰现役服务与端口）。"
+            "在 `packages/web/` 提供极简状态页，串联已有 Go 模块 `packages/axis`（module ayinos/axis）、`packages/strata`（module ayinos/strata）、`packages/lens`（module ayinos/lens）跑通一条完整的离线端到端集成测试（零触碰现役服务与端口）。"
+            "注意本仓为多 Go 模块结构，新建模块如需引用 `ayinos/axis`、`ayinos/strata` 或 `ayinos/lens`，请在各自 `go.mod` 中用相对路径 `replace` 指向对应目录；宿主侧验收前会自动执行 `go mod tidy`。"
         ),
-        "verify_cmd": "go test ./...",
+        "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-1": {
         "model": "gpt-6.1-terra",
         "prompt": (
             "独立统一安全对抗加固轮：对照 `docs/audits/astra-design-review-v0.1.md` 在已跑通的垂直闭环上集中补齐："
             "Tier-0 四出口拦截、服务身份禁代签验收、外派群隔离策略、故障风暴聚合限流，并编写对应红队自动化测试全部跑绿。"
+            "新建 Go 测试模块请使用相对路径 `replace` 引用仓内模块，宿主侧验收前会自动同步 `go.sum`。"
         ),
-        "verify_cmd": "go test -race ./...",
+        "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-2": {
         "model": "gpt-6.1-terra",
         "prompt": (
             "全套断电、热切、满盘与空目录灾备恢复实战演练：在 `tests/resilience/` 编写并跑通丢回执重启对账、热切脏文件交接、限盘保审批、对象发布中断/坏原件/旧快照防复活及空目录独立恢复测试，并记录实测指标。"
+            "新建 Go 测试模块请使用相对路径 `replace` 引用仓内模块，宿主侧验收前会自动同步 `go.sum`。"
         ),
-        "verify_cmd": "go test -race ./...",
+        "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M5-1": {
         "model": "gpt-6.2-astra",
@@ -503,6 +507,9 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
 class ForgeStore:
     db_path: Path
     repo_path: Path
+    _coverage_cache: dict[tuple[str, ...], tuple[float, dict[str, int]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1112,6 +1119,7 @@ class ForgeStore:
         priority: int | None = None,
         worker_kind: str = "",
         prompt_append: str = "",
+        verify_cmd: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -1119,23 +1127,127 @@ class ForgeStore:
             if row is None:
                 raise KeyError(f"Unknown intent: {intent_id}")
             new_prompt = str(row["prompt_template"] or "")
-            if prompt_append.strip():
-                new_prompt = (new_prompt + "\n\n[Planner 补充指引] " + prompt_append.strip()).strip()
+            append_clean = prompt_append.strip()
+            if append_clean and append_clean not in new_prompt:
+                # Keep prompt compact across retries: keep base prompt + at most 2 latest Planner hints
+                marker = "\n\n[Planner 补充指引] "
+                parts = new_prompt.split(marker)
+                base_part = parts[0]
+                hints = [h.strip() for h in parts[1:] if h.strip()]
+                hints.append(append_clean)
+                hints = hints[-2:]
+                new_prompt = base_part + "".join(f"{marker}{h}" for h in hints)
             conn.execute(
                 """
                 UPDATE intents
                 SET priority = COALESCE(?, priority),
                     worker_kind = CASE WHEN ? != '' THEN ? ELSE worker_kind END,
                     prompt_template = ?,
+                    verify_cmd = COALESCE(?, verify_cmd),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (priority, worker_kind, worker_kind, new_prompt, now, intent_id),
+                (priority, worker_kind, worker_kind, new_prompt.strip(), verify_cmd, now, intent_id),
             )
         return self.get_intent_detail(intent_id)
 
-    def scan_domain_coverage(self, owner_paths: list[str]) -> dict[str, int]:
-        """Deterministically scan actual files under a domain's owned paths (Dual-Graph truth)."""
+    def requeue_intent(
+        self,
+        intent_id: str,
+        *,
+        reset_retries: bool = True,
+        clear_error: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Safely move a blocked/failed intent back into queued/ready so autopilot can retry it."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown intent: {intent_id}")
+            if row["status"] == "verified":
+                return self.get_intent_detail(intent_id)
+            next_retry = 0 if reset_retries else int(row["retry_count"])
+            next_err = "" if clear_error else str(row["last_error"] or "")
+            conn.execute(
+                """
+                UPDATE intents
+                SET status = 'queued',
+                    retry_count = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (next_retry, next_err, now, intent_id),
+            )
+            self._recompute_ready_states(conn, now)
+        if reason.strip():
+            self.record_fact(
+                title=f"重新入队 {intent_id}",
+                body=reason.strip()[:400],
+                fact_type="decision",
+                intent_id=intent_id,
+            )
+        return self.get_intent_detail(intent_id)
+
+    def get_metrics(self) -> dict[str, Any]:
+        """Compute execution efficiency & retry metrics across all intents and worker runs."""
+        with self._connect() as conn:
+            intents = [dict(r) for r in conn.execute("SELECT id, milestone, status, retry_count, origin FROM intents ORDER BY milestone, id")]
+            runs = [dict(r) for r in conn.execute("SELECT id, intent_id, worker_kind, status, exit_code, started_at, finished_at FROM worker_runs ORDER BY started_at")]
+
+        by_intent: dict[str, dict[str, Any]] = {}
+        total_worker_sec = 0.0
+        for r in runs:
+            t0 = datetime.fromisoformat(str(r["started_at"]))
+            t1 = datetime.fromisoformat(str(r["finished_at"])) if r["finished_at"] else datetime.now(timezone.utc).astimezone()
+            dur = max(0.0, (t1 - t0).total_seconds())
+            total_worker_sec += dur
+            entry = by_intent.setdefault(str(r["intent_id"]), {"runs": 0, "compute_sec": 0.0, "worker_kinds": set()})
+            entry["runs"] += 1
+            entry["compute_sec"] += dur
+            entry["worker_kinds"].add(str(r["worker_kind"]))
+
+        per_intent: list[dict[str, Any]] = []
+        verified_first_try = 0
+        verified_total = 0
+        for item in intents:
+            iid = str(item["id"])
+            st = str(item["status"])
+            info = by_intent.get(iid, {"runs": 0, "compute_sec": 0.0, "worker_kinds": set()})
+            if st == "verified":
+                verified_total += 1
+                if int(item["retry_count"]) == 0:
+                    verified_first_try += 1
+            per_intent.append(
+                {
+                    "id": iid,
+                    "milestone": item["milestone"],
+                    "status": st,
+                    "origin": item["origin"],
+                    "retries": int(item["retry_count"]),
+                    "runs": int(info["runs"]),
+                    "compute_sec": round(float(info["compute_sec"]), 1),
+                    "workers": sorted(info["worker_kinds"]),
+                }
+            )
+        return {
+            "total_intents": len(intents),
+            "verified_intents": verified_total,
+            "first_pass_verified": verified_first_try,
+            "total_runs": len(runs),
+            "total_worker_compute_sec": round(total_worker_sec, 1),
+            "per_intent": per_intent,
+        }
+
+    def scan_domain_coverage(self, owner_paths: list[str], *, ttl_sec: float = 5.0) -> dict[str, int]:
+        """Deterministically scan actual files under a domain's owned paths with lightweight TTL cache."""
+        cache_key = tuple(owner_paths)
+        now_mono = time.monotonic()
+        cached = self._coverage_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < ttl_sec:
+            return dict(cached[1])
+
         total_files = 0
         code_files = 0
         test_files = 0
@@ -1161,12 +1273,14 @@ class ForgeStore:
                     code_files += 1
                 elif p.suffix.lower() in (".md", ".json", ".yaml", ".yml"):
                     doc_files += 1
-        return {
+        result = {
             "total_files": total_files,
             "code_files": code_files,
             "test_files": test_files,
             "doc_files": doc_files,
         }
+        self._coverage_cache[cache_key] = (now_mono, result)
+        return dict(result)
 
     def update_autopilot_state(self, **fields: Any) -> dict[str, Any]:
         allowed = {
@@ -1232,6 +1346,8 @@ class ForgeStore:
         *,
         domain_id: str | None = None,
         milestone: str | None = None,
+        include_fs_scan: bool = True,
+        include_git_info: bool = True,
     ) -> dict[str, Any]:
         with self._connect() as conn:
             domains_raw = [dict(r) for r in conn.execute("SELECT * FROM domains ORDER BY id")]
@@ -1292,7 +1408,7 @@ class ForgeStore:
                     "summary": d["summary"],
                     "counts": dc,
                     "progress_pct": pct,
-                    "real_coverage": self.scan_domain_coverage(owner_paths),
+                    "real_coverage": self.scan_domain_coverage(owner_paths) if include_fs_scan else {},
                 }
             )
 
@@ -1307,7 +1423,7 @@ class ForgeStore:
 
         return {
             "generated_at": utc_now_iso(),
-            "repo": git_head_info(self.repo_path),
+            "repo": git_head_info(self.repo_path) if include_git_info else {"repo": str(self.repo_path), "branch": "main", "head_short": ""},
             "summary": {
                 "total_intents": len(intents_raw),
                 "verified": status_totals.get("verified", 0),

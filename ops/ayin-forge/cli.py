@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from autopilot import start_autopilot_daemon, stop_autopilot_daemon
+from autopilot import reverify_blocked_intents_on_main, start_autopilot_daemon, stop_autopilot_daemon
 from planner import run_stateless_planner_tick
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
@@ -66,6 +66,14 @@ def main() -> None:
     p_plan = sub.add_parser("planner-tick", help="Run one stateless LLM planner pass")
     p_plan.add_argument("--reason", default="manual CLI replan")
     p_plan.add_argument("--model", default="gpt-6.1-terra")
+
+    p_requeue = sub.add_parser("requeue", help="Requeue a blocked or failed intent")
+    p_requeue.add_argument("intent_id")
+    p_requeue.add_argument("--keep-retries", action="store_true")
+    p_requeue.add_argument("--reason", default="")
+
+    sub.add_parser("reverify-blocked", help="Deterministically re-run verify_cmd on main for blocked intents")
+    sub.add_parser("metrics", help="Print execution efficiency and retry metrics JSON")
 
     args = parser.parse_args()
     store = ForgeStore(db_path=Path(args.db), repo_path=Path(args.repo))
@@ -134,6 +142,18 @@ def main() -> None:
     elif args.cmd == "planner-tick":
         store.seed_v01_if_empty()
         print(json.dumps(run_stateless_planner_tick(store, args.reason, model=args.model), ensure_ascii=False, indent=2))
+    elif args.cmd == "requeue":
+        res = store.requeue_intent(
+            args.intent_id,
+            reset_retries=not args.keep_retries,
+            reason=args.reason,
+        )
+        print(json.dumps({"id": res["id"], "status": res["status"], "retry_count": res["retry_count"]}, ensure_ascii=False))
+    elif args.cmd == "reverify-blocked":
+        promoted = reverify_blocked_intents_on_main(store)
+        print(json.dumps({"promoted": promoted}, ensure_ascii=False, indent=2))
+    elif args.cmd == "metrics":
+        print(json.dumps(store.get_metrics(), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

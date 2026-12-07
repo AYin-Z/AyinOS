@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from typing import Any, Callable
 
 from planner import run_stateless_planner_tick
 from store import ForgeStore, git_head_info, utc_now_iso
-from worker import DEFAULT_WORKTREE_ROOT, dispatch_worker, is_pid_alive
+from worker import DEFAULT_WORKTREE_ROOT, SHARED_DOC_FILES, cleanup_worktree, dispatch_worker, is_pid_alive
 
 MILESTONE_ORDER: dict[str, int] = {"M0": 0, "M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5}
 
@@ -64,6 +65,68 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
 
 
+def _find_go_bin() -> str | None:
+    snap_go = Path("/snap/go/current/bin/go")
+    if snap_go.exists():
+        return str(snap_go)
+    return shutil.which("go")
+
+
+def _discover_touched_go_modules(wt: Path, changed_files: list[str], verify_cmd: str) -> list[Path]:
+    """Find Go module roots touched by changed_files or explicitly targeted in verify_cmd."""
+    mods: set[Path] = set()
+    wt_resolved = wt.resolve()
+    for rel in changed_files:
+        p = (wt / rel).resolve()
+        cur = p if p.is_dir() else p.parent
+        while True:
+            if (cur / "go.mod").is_file():
+                mods.add(cur)
+                break
+            if cur == wt_resolved or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    for match in re.finditer(r"(?:cd\s+|--module\s+)([A-Za-z0-9_./-]+)", verify_cmd):
+        cand = (wt / match.group(1)).resolve()
+        if (cand / "go.mod").is_file():
+            mods.add(cand)
+    return sorted(mods)
+
+
+def sync_go_modules(wt: Path, changed_files: list[str], verify_cmd: str, intent_id: str) -> list[str]:
+    """Host-side deterministic `go mod tidy` for touched Go modules before verify_cmd."""
+    mods = _discover_touched_go_modules(wt, changed_files, verify_cmd)
+    if not mods:
+        return []
+    go_bin = _find_go_bin()
+    if not go_bin:
+        return []
+
+    env = dict(os.environ)
+    env.setdefault("GOCACHE", "/tmp/ayinos-go-cache")
+    synced_files: list[str] = []
+    for mod_dir in mods:
+        subprocess.run(
+            [go_bin, "mod", "tidy"],
+            cwd=str(mod_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+
+    dirty = [ln for ln in _git(wt, "status", "--porcelain").stdout.splitlines() if ln.strip()]
+    if dirty:
+        _git(wt, "add", "-A")
+        cproc = _git(wt, "commit", "-m", f"chore({intent_id.lower()}): sync go.mod/go.sum dependencies")
+        if cproc.returncode == 0:
+            diff_out = _git(wt, "diff", "--name-only", "HEAD~1..HEAD").stdout.splitlines()
+            synced_files = [f.strip() for f in diff_out if f.strip()]
+    return synced_files
+
+
 def build_stateless_prompt(store: ForgeStore, intent: dict[str, Any]) -> str:
     """Assemble compact stateless prompt with upstream verified facts (no bloated raw logs)."""
     parts: list[str] = []
@@ -88,9 +151,15 @@ def build_stateless_prompt(store: ForgeStore, intent: dict[str, Any]) -> str:
     if intent.get("last_error"):
         parts.append(f"\n【上一次尝试失败原因（请针对修复）】\n{intent['last_error']}")
 
+    doc_rule = ""
+    if str(intent.get("milestone") or "").upper() != "M5":
+        doc_rule = (
+            "严禁修改根目录 `CHANGELOG.md` 或 `docs/project/status.md`（避免并行合入冲突，全局状态与变更日志由终审阶段统一收口）；"
+        )
     parts.append(
         "\n【硬红线】严禁写入密钥/Token/非私网公网 IP；严禁修改或触碰宿主机现役服务或其他仓库；"
-        "仅修改本意图负责的文件路径（如无法在沙箱内执行 git commit，请保持工作树文件完整干净，Autopilot 将自动验收提交）。"
+        + doc_rule
+        + "仅修改本意图负责的文件路径（如无法在沙箱内执行 git commit，请保持工作树文件完整干净，Autopilot 将自动同步 Go 依赖并验收提交）。"
     )
     return "\n".join(parts)
 
@@ -101,7 +170,7 @@ def verify_and_integrate_intent(
     *,
     target_branch: str = "main",
 ) -> tuple[bool, str, str, list[str]]:
-    """Verify worktree candidate, commit/merge cleanly to target_branch, and remove worktree.
+    """Verify worktree candidate, sync Go deps, commit/merge cleanly to target_branch, and remove worktree.
 
     Returns (ok, message, merged_commit_short, changed_files).
     """
@@ -126,8 +195,12 @@ def verify_and_integrate_intent(
         if commit_proc.returncode != 0:
             return False, f"git commit in worktree failed: {commit_proc.stderr.strip()}", "", []
 
-    # 2. Compute commits ahead of base_commit
-    rev_range = f"{base_commit}..HEAD" if base_commit else "HEAD~1..HEAD"
+    # 2. Compute commits strictly ahead of target_branch (or base_commit fallback)
+    if target_branch and _git(wt, "rev-parse", "--verify", target_branch).returncode == 0:
+        rev_range = f"{target_branch}..HEAD"
+    else:
+        rev_range = f"{base_commit}..HEAD" if base_commit else "HEAD~1..HEAD"
+
     commits_proc = _git(wt, "rev-list", "--reverse", rev_range)
     commits = [c.strip() for c in commits_proc.stdout.splitlines() if c.strip()]
     if not commits:
@@ -136,20 +209,37 @@ def verify_and_integrate_intent(
     files_proc = _git(wt, "diff", "--name-only", rev_range)
     changed_files = [f.strip() for f in files_proc.stdout.splitlines() if f.strip()]
 
+    verify_cmd = str(intent.get("verify_cmd") or "").strip()
+
+    # 2.5 Reject doc-only commits on code-test intents (prevents shared-doc churn loops)
+    is_code_gate = any(tok in verify_cmd for tok in ("go test", "pytest", "run_go_tests"))
+    if is_code_gate and changed_files and set(changed_files).issubset(SHARED_DOC_FILES):
+        return False, "Doc-only change rejected for code intent (only CHANGELOG/status touched)", "", changed_files
+
+    # 2.6 Host-side deterministic Go dependency lock sync (eliminates offline sandbox go.sum failures)
+    synced_deps = sync_go_modules(wt, changed_files, verify_cmd, iid)
+    if synced_deps:
+        commits = [c.strip() for c in _git(wt, "rev-list", "--reverse", rev_range).stdout.splitlines() if c.strip()]
+        changed_files = [f.strip() for f in _git(wt, "diff", "--name-only", rev_range).stdout.splitlines() if f.strip()]
+
     # 3. Sanitization gate
     sec_issues = check_sanitization(wt, changed_files)
     if sec_issues:
         return False, "Sanitization gate failed: " + "; ".join(sec_issues[:5]), "", changed_files
 
     # 4. Deterministic verify_cmd gate on actual candidate
-    verify_cmd = str(intent.get("verify_cmd") or "").strip()
     if verify_cmd:
+        v_env = dict(os.environ)
+        v_env.setdefault("GOCACHE", "/tmp/ayinos-go-cache")
+        if Path("/snap/go/current/bin").exists() and "/snap/go/current/bin" not in v_env.get("PATH", ""):
+            v_env["PATH"] = "/snap/go/current/bin:" + v_env.get("PATH", "")
         vproc = subprocess.run(
             ["bash", "-lc", verify_cmd],
             cwd=str(wt),
+            env=v_env,
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=240,
             check=False,
         )
         if vproc.returncode != 0:
@@ -170,18 +260,73 @@ def verify_and_integrate_intent(
     for commit_sha in commits:
         cp = _git(store.repo_path, "cherry-pick", commit_sha)
         if cp.returncode != 0:
+            conflict_files = [
+                f.strip()
+                for f in _git(store.repo_path, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
+                if f.strip()
+            ]
             _git(store.repo_path, "cherry-pick", "--abort")
-            return False, f"Cherry-pick conflict on {commit_sha[:7]}: {cp.stderr.strip()[:500]}", "", changed_files
+            cf_str = f" (files: {', '.join(conflict_files[:6])})" if conflict_files else ""
+            return (
+                False,
+                f"Cherry-pick conflict on {commit_sha[:7]}{cf_str}: {cp.stderr.strip()[:420]}",
+                "",
+                changed_files,
+            )
 
     merged_short = git_head_info(store.repo_path).get("head_short", "")
 
     # 6. Clean up temporary worktree & branch
-    if wt != store.repo_path:
-        _git(store.repo_path, "worktree", "remove", "--force", str(wt))
-        if branch and branch.startswith("forge/"):
-            _git(store.repo_path, "branch", "-D", branch)
+    cleanup_worktree(store.repo_path, wt, branch)
 
     return True, f"Verified & merged {len(commits)} commit(s) ({len(changed_files)} files) -> {merged_short}", merged_short, changed_files
+
+
+def reverify_blocked_intents_on_main(
+    store: ForgeStore,
+    *,
+    target_rank: int = 99,
+) -> list[str]:
+    """Deterministically re-run verify_cmd on main for blocked intents; auto-verify & unlock downstream on pass."""
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
+    head_short = git_head_info(store.repo_path).get("head_short", "")
+    v_env = dict(os.environ)
+    v_env.setdefault("GOCACHE", "/tmp/ayinos-go-cache")
+    if Path("/snap/go/current/bin").exists() and "/snap/go/current/bin" not in v_env.get("PATH", ""):
+        v_env["PATH"] = "/snap/go/current/bin:" + v_env.get("PATH", "")
+
+    promoted: list[str] = []
+    for item in snap["intents"]:
+        if item["status"] != "blocked":
+            continue
+        if milestone_rank(str(item["milestone"])) > target_rank:
+            continue
+        verify_cmd = str(item.get("verify_cmd") or "").strip()
+        if not verify_cmd:
+            continue
+        proc = subprocess.run(
+            ["bash", "-lc", verify_cmd],
+            cwd=str(store.repo_path),
+            env=v_env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        if proc.returncode == 0:
+            iid = str(item["id"])
+            summary = f"Auto-verified on main@{head_short} via `{verify_cmd}`"
+            store.set_intent_status(iid, "verified", summary_fact=summary, head_commit=head_short)
+            store.record_fact(
+                title=f"{iid} 主干自动重验通过（{head_short}）",
+                body=f"{item['title']} 在最新主干 main@{head_short} 上重跑 `{verify_cmd}` 全绿，已自动解除阻塞并解锁下游意图。",
+                fact_type="test_proof",
+                intent_id=iid,
+                domain_id=str(item["domain_id"]),
+            )
+            cleanup_worktree(store.repo_path, item.get("worktree_path"), str(item.get("branch_name") or ""))
+            promoted.append(iid)
+    return promoted
 
 
 DispatchFn = Callable[..., dict[str, Any]]
@@ -204,9 +349,10 @@ def step_autopilot(
     max_retries = max(0, int(ap["max_retries"]))
     target_branch = str(ap["target_branch"] or "main")
 
-    snap = store.get_snapshot()
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
     events: list[str] = []
     significant_events: list[str] = []
+    merged_any = False
 
     # 1. Reconcile orphaned running workers whose wrapper PID died unexpectedly
     for item in snap["intents"]:
@@ -227,7 +373,7 @@ def step_autopilot(
                 events.append(f"回收异常退出工蜂 {item['id']}")
 
     # Refresh snapshot after orphan reconciliation
-    snap = store.get_snapshot()
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
 
     # 2. Handle failed intents -> retry or block
     for item in snap["intents"]:
@@ -250,7 +396,7 @@ def step_autopilot(
                 significant_events.append(f"intent {item['id']} failed (retry queued): {last_tail[:160]}")
 
     # 3. Verify & integrate completed (verifying) intents
-    snap = store.get_snapshot()
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
     for item in snap["intents"]:
         if item["status"] != "verifying":
             continue
@@ -258,6 +404,7 @@ def step_autopilot(
             store, item, target_branch=target_branch
         )
         if ok:
+            merged_any = True
             store.set_intent_status(
                 item["id"],
                 "verified",
@@ -291,17 +438,27 @@ def step_autopilot(
                 events.append(f"{item['id']} 验收未过，自动重试: {msg[:80]}")
                 significant_events.append(f"intent {item['id']} verify failed (retrying): {msg[:180]}")
 
+    # 3.25 Deterministic host-side re-verification of blocked parents whenever main advances
+    if merged_any:
+        promoted = reverify_blocked_intents_on_main(store, target_rank=target_rank)
+        for pid in promoted:
+            events.append(f"主干自动重验通过 {pid}，已解锁下游")
+            significant_events.append(f"blocked intent {pid} auto-verified on main and unlocked downstream")
+
     # 3.5 Event-driven Stateless Planner Tick (only when a significant graph event occurred!)
     if status == "running" and mode == "planner" and planner_fn is not None and significant_events:
         plan_res = planner_fn(store, "; ".join(significant_events))
         if plan_res.get("ok"):
             added = len(plan_res.get("added_intents", []))
+            requeued = len(plan_res.get("requeued_intents", []))
             hints = len(plan_res.get("added_facts", []))
-            if added or hints:
-                events.append(f"Planner 自组织更新: +{added}意图 +{hints}提示 ({plan_res.get('replan_note', '')[:50]})")
+            if added or requeued or hints:
+                events.append(
+                    f"Planner 自组织更新: +{added}意图 ↻{requeued}重排 +{hints}提示 ({plan_res.get('replan_note', '')[:45]})"
+                )
 
     # 4. Dispatch new ready intents if running (ordered by priority DESC, milestone ASC)
-    snap = store.get_snapshot()
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
     in_scope = [i for i in snap["intents"] if milestone_rank(i["milestone"]) <= target_rank]
     running_count = sum(1 for i in snap["intents"] if i["status"] in ("running", "verifying"))
 
@@ -329,7 +486,7 @@ def step_autopilot(
             running_count += 1
 
     # 5. Determine terminal / paused state
-    snap = store.get_snapshot()
+    snap = store.get_snapshot(include_fs_scan=False, include_git_info=False)
     in_scope = [i for i in snap["intents"] if milestone_rank(i["milestone"]) <= target_rank]
     still_running = sum(1 for i in snap["intents"] if i["status"] in ("running", "verifying"))
     all_done = all(i["status"] == "verified" for i in in_scope)
