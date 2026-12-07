@@ -556,6 +556,20 @@ html, body, #root {
 
 .react-flow__attribution { display: none !important; }
 
+.curved-edge-label {
+  position: absolute;
+  pointer-events: none;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2.5px 6px;
+  border-radius: 999px;
+  background: var(--rf-canvas);
+  border: 1px solid var(--bd-1);
+  white-space: nowrap;
+  z-index: 5;
+}
+
 /* Slide-over Drawer & Modal */
 .drawer {
   position: absolute;

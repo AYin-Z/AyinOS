@@ -1,4 +1,5 @@
 import { MarkerType, type Edge, type Node } from '@xyflow/react';
+import type { CurvedEdgeData } from './edges';
 import { EDGE_PALETTE, NODE_PALETTE } from './palette';
 import {
   MILESTONE_TITLES,
@@ -18,33 +19,22 @@ function makeEdge(
   semantic: EdgeSemantic,
   animated = false,
   dimmed = false,
-): Edge {
+): Edge<CurvedEdgeData> {
   const spec = EDGE_PALETTE[semantic];
   return {
     id,
     source,
     target,
-    type: 'smoothstep',
+    type: 'curved',
     animated,
-    label: spec.label,
-    style: {
-      stroke: spec.color,
-      strokeWidth: animated ? 2.2 : 1.7,
-      opacity: dimmed ? 0.16 : 0.88,
-      strokeDasharray: animated ? '5 4' : undefined,
+    data: {
+      label: spec.label,
+      color: spec.color,
+      animated,
+      dimmed,
+      siblingIndex: 0,
+      siblingCount: 1,
     },
-    labelStyle: {
-      fill: spec.color,
-      fontSize: 10,
-      fontWeight: 600,
-      opacity: dimmed ? 0.18 : 0.96,
-    },
-    labelBgStyle: {
-      fill: 'var(--rf-canvas)',
-      fillOpacity: 0.92,
-    },
-    labelBgPadding: [5, 2],
-    labelBgBorderRadius: 4,
     markerEnd: {
       type: MarkerType.ArrowClosed,
       color: spec.color,
@@ -52,6 +42,33 @@ function makeEdge(
       height: 14,
     },
   };
+}
+
+/** Assign siblingIndex/siblingCount per source node sorted by target Y so curves & labels fan smoothly. */
+function assignEdgeLanes(
+  nodes: Node<ForgeNodeData>[],
+  edges: Edge<CurvedEdgeData>[],
+): Edge<CurvedEdgeData>[] {
+  const yByNode = new Map(nodes.map((n) => [n.id, n.position.y + (n.height ?? 116) / 2]));
+  const bySource = new Map<string, Edge<CurvedEdgeData>[]>();
+  for (const e of edges) {
+    const list = bySource.get(e.source) ?? [];
+    list.push(e);
+    bySource.set(e.source, list);
+  }
+  const laneMeta = new Map<string, { idx: number; cnt: number }>();
+  for (const group of bySource.values()) {
+    group.sort((a, b) => (yByNode.get(a.target) ?? 0) - (yByNode.get(b.target) ?? 0));
+    group.forEach((e, idx) => laneMeta.set(e.id, { idx, cnt: group.length }));
+  }
+  return edges.map((e) => {
+    const m = laneMeta.get(e.id);
+    if (!m || !e.data) return e;
+    return {
+      ...e,
+      data: { ...e.data, siblingIndex: m.idx, siblingCount: m.cnt },
+    };
+  });
 }
 
 function factToKind(fact: FactItem): { nodeKind: CardKind; edgeKind: EdgeSemantic } {
@@ -136,8 +153,8 @@ function layoutLayeredDag(
   }
 
   const sortedRanks = Array.from(layers.keys()).sort((a, b) => a - b);
-  const COL_GAP = 72;
-  const ROW_GAP = 22;
+  const COL_GAP = 116;
+  const ROW_GAP = 28;
 
   // Compute X per column based on max node width in prior columns
   const colX = new Map<number, number>();
@@ -207,9 +224,9 @@ export interface ExplorationBuildOptions {
 export function buildExplorationGraph(
   snap: ForgeSnapshot,
   opts: ExplorationBuildOptions,
-): { nodes: Node<ForgeNodeData>[]; edges: Edge[] } {
+): { nodes: Node<ForgeNodeData>[]; edges: Edge<CurvedEdgeData>[] } {
   const nodes: Node<ForgeNodeData>[] = [];
-  const edges: Edge[] = [];
+  const edges: Edge<CurvedEdgeData>[] = [];
 
   const milestones = Array.from(new Set(snap.intents.map((i) => i.milestone))).sort();
   const byMilestone = new Map<string, IntentItem[]>();
@@ -260,49 +277,60 @@ export function buildExplorationGraph(
 
   for (const info of milestoneMeta) {
     const { m, items, allVerified, isFrontier, verifiedCount } = info;
-    const domainMatches = !opts.filterDomain || items.some((i) => i.domain_id === opts.filterDomain);
+    const matchedItems = opts.filterDomain ? items.filter((i) => i.domain_id === opts.filterDomain) : items;
+    const domainMatches = !opts.filterDomain || matchedItems.length > 0;
     const userExpanded = opts.expandedMilestones.has(m);
 
-    // Case 1: Completed milestone folded into a Digest card (default in focusMode unless clicked open)
-    if (allVerified && opts.focusMode && !userExpanded && !opts.filterDomain) {
+    // Case 1: Completed milestone folded into a Digest card in focusMode (respects focusMode even under domain filter!)
+    if (allVerified && opts.focusMode && !userExpanded) {
       const dg = digestMap.get(m);
       const id = `digest:${m}`;
+      const badgeText = opts.filterDomain
+        ? `${opts.filterDomain} · ${matchedItems.length}/${items.length}`
+        : `${verifiedCount}/${items.length}`;
       nodes.push(
         makeNode(id, {
           kind: 'digest',
           code: `#${m} 摘要`,
-          badge: `${verifiedCount}/${items.length}`,
+          badge: badgeText,
           title: dg?.title ?? `${m} · ${MILESTONE_TITLES[m] ?? m}`,
           subtitle: dg?.summary ?? `已完成 ${verifiedCount} 项意图（点击展开明细）`,
           status: 'done',
+          dimmed: !domainMatches,
           collapsible: true,
           expanded: false,
           milestoneId: m,
         }),
       );
-      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, false));
+      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, !domainMatches));
       continue;
     }
 
-    // Case 2: Future locked milestone folded into Horizon card in focusMode (show immediate next 1 milestone cleanly)
-    if (!allVerified && !isFrontier && opts.focusMode && !userExpanded && !opts.filterDomain) {
+    // Case 2: Future locked milestone folded into Horizon card in focusMode (respects focusMode even under domain filter!)
+    if (!allVerified && !isFrontier && opts.focusMode && !userExpanded) {
       futureCollapsedShown += 1;
-      if (futureCollapsedShown > 1) continue;
+      // Without domain filter show next 1 horizon cleanly; with domain filter keep any horizon that matches the domain
+      if (!opts.filterDomain && futureCollapsedShown > 1) continue;
+      if (opts.filterDomain && !domainMatches && futureCollapsedShown > 1) continue;
       const id = `milestone:${m}`;
+      const badgeText = opts.filterDomain
+        ? `${opts.filterDomain} · ${matchedItems.length} 意图`
+        : `${items.length} 意图`;
       nodes.push(
         makeNode(id, {
           kind: 'milestone',
           code: `#${m}`,
-          badge: `${items.length} 意图`,
+          badge: badgeText,
           title: MILESTONE_TITLES[m] ?? m,
           subtitle: `待前序完成后自动展开（点击预览）`,
           status: 'horizon',
+          dimmed: !domainMatches,
           collapsible: true,
           expanded: false,
           milestoneId: m,
         }),
       );
-      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, false));
+      edges.push(makeEdge(`e:root->${id}`, 'root:v0.1', id, 'goal', false, !domainMatches));
       continue;
     }
 
@@ -434,14 +462,14 @@ export function buildExplorationGraph(
   }
 
   const laidOut = layoutLayeredDag(nodes, edges, opts.prevPositions, opts.preserveDrag);
-  return { nodes: laidOut, edges };
+  return { nodes: laidOut, edges: assignEdgeLanes(laidOut, edges) };
 }
 
 export function buildDomainCoverageGraph(
   snap: ForgeSnapshot,
   prevPositions: Map<string, { x: number; y: number }>,
   preserveDrag: boolean,
-): { nodes: Node<ForgeNodeData>[]; edges: Edge[] } {
+): { nodes: Node<ForgeNodeData>[]; edges: Edge<CurvedEdgeData>[] } {
   const nodes: Node<ForgeNodeData>[] = snap.domains.map((d) => {
     const status =
       d.counts.verified === d.counts.total && d.counts.total > 0
@@ -481,10 +509,10 @@ export function buildDomainCoverageGraph(
   ];
 
   const valid = new Set(snap.domains.map((d) => d.id));
-  const edges: Edge[] = domainLinks
+  const edges: Edge<CurvedEdgeData>[] = domainLinks
     .filter(([s, t]) => valid.has(s) && valid.has(t))
     .map(([s, t]) => makeEdge(`e:dom:${s}->${t}`, `domain:${s}`, `domain:${t}`, 'domain', false, false));
 
   const laidOut = layoutLayeredDag(nodes, edges, prevPositions, preserveDrag);
-  return { nodes: laidOut, edges };
+  return { nodes: laidOut, edges: assignEdgeLanes(laidOut, edges) };
 }

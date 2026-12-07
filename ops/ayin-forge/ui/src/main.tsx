@@ -45,6 +45,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { z } from 'zod';
+import { EDGE_TYPES } from './edges';
 import { buildDomainCoverageGraph, buildExplorationGraph } from './graphBuilder';
 import { minimapNodeColor, NODE_TYPES } from './nodes';
 import { EDGE_PALETTE, NODE_PALETTE } from './palette';
@@ -107,6 +108,7 @@ function FlowCanvas({
       nodes={nodes}
       edges={edges}
       nodeTypes={NODE_TYPES}
+      edgeTypes={EDGE_TYPES}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onNodeDragStop={(_, node) => onNodePosChange(node.id, node.position)}
