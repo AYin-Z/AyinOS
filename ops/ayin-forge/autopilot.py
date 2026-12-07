@@ -220,15 +220,17 @@ def verify_and_integrate_intent(
     # 2. Compute commits strictly ahead of target_branch (or base_commit fallback)
     if target_branch and _git(wt, "rev-parse", "--verify", target_branch).returncode == 0:
         rev_range = f"{target_branch}..HEAD"
+        diff_range = f"{target_branch}...HEAD"
     else:
         rev_range = f"{base_commit}..HEAD" if base_commit else "HEAD~1..HEAD"
+        diff_range = rev_range
 
     commits_proc = _git(wt, "rev-list", "--reverse", rev_range)
     commits = [c.strip() for c in commits_proc.stdout.splitlines() if c.strip()]
     if not commits:
         return False, "Worker exited 0 but produced zero file changes or commits", "", []
 
-    files_proc = _git(wt, "diff", "--name-only", rev_range)
+    files_proc = _git(wt, "diff", "--name-only", diff_range)
     changed_files = [f.strip() for f in files_proc.stdout.splitlines() if f.strip()]
 
     verify_cmd = str(intent.get("verify_cmd") or "").strip()
@@ -242,7 +244,7 @@ def verify_and_integrate_intent(
     synced_deps = sync_go_modules(wt, changed_files, verify_cmd, iid)
     if synced_deps:
         commits = [c.strip() for c in _git(wt, "rev-list", "--reverse", rev_range).stdout.splitlines() if c.strip()]
-        changed_files = [f.strip() for f in _git(wt, "diff", "--name-only", rev_range).stdout.splitlines() if f.strip()]
+        changed_files = [f.strip() for f in _git(wt, "diff", "--name-only", diff_range).stdout.splitlines() if f.strip()]
 
     # 3. Sanitization gate
     sec_issues = check_sanitization(wt, changed_files)

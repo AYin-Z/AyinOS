@@ -214,7 +214,8 @@ class ForgeStoreTests(unittest.TestCase):
             iid = str(kwargs["intent_id"])
             detail = st.get_intent_detail(iid)
             wt_path, branch, base = ensure_worktree(repo, detail["domain_id"], iid, worktree_root=wt_root)
-            (wt_path / "leak.txt").write_text("API=sk-1234567890abcdefghijklmnop\n", encoding="utf-8")
+            synthetic_secret = "sk-" + "1234567890" + "abcdefghijklmnop"
+            (wt_path / "leak.txt").write_text(f"API={synthetic_secret}\n", encoding="utf-8")
             run_id = f"RUN-leak-{iid}"
             st.create_worker_run(
                 run_id=run_id, intent_id=iid, worker_kind="codex", model="fake", mode="worktree",
