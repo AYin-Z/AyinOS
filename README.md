@@ -53,11 +53,14 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 
 本仓库 `/home/ayin/Current_Works/AyinOS` 是 **AyinOS 的唯一正式立项、架构设计、工程规范、协议契约与代码开发入口**。仓内文件按受众严格分为**双视图拓扑**（同源投影、零冲突）：
 
-### 给人看（ELI5 对齐视图）
+### 给人审阅与批注决策（Owner & Architect Decision View）
 
-不堆底层代码字段与端口号，3–5 分钟快速对齐愿景、已拍板决定与当前节奏：
+去噪但不降维——保留全部真实成熟度、服务/端口/路径、定量资源基线与方案代价，供总架构师直接批注拍板：
 
-- **人类全景地图与 7 项拍板大白话速查**：[docs/guide/README.md](docs/guide/README.md)
+- **系统主人决策总览（原初设计 vs v0.1 实做矩阵与漂移复盘）**：[docs/guide/README.md](docs/guide/README.md)
+- **v0.2 回正与核心架构决策批注单（D1–D6）**：[docs/guide/v0.2-realignment-decisions.md](docs/guide/v0.2-realignment-decisions.md)
+- **Wave 0–W5 宿主机实名维护与迁移决策单**：[docs/guide/wave0-confirmations.md](docs/guide/wave0-confirmations.md)
+- **飞书测试租户与 v0.2 工程接入前置单**：[docs/guide/feishu-setup-guide.md](docs/guide/feishu-setup-guide.md)
 - **项目立项章程（初衷与边界）**：[docs/project/charter.md](docs/project/charter.md)
 
 ### 给 Agent 读（工程与施工真相视图）
@@ -80,7 +83,7 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 
 | 目录 | 视图归属 | 职责 | 状态 |
 |---|---|---|---|
-| `docs/guide/` | **Human View** | 面向人类的 ELI5 全景导览、拍板地图与阶段简报（刻意屏蔽底层噪音） | 现役维护 |
+| `docs/guide/` | **Owner Decision View** | 面向系统主人的高密度决策视图：实做成熟度矩阵、设计漂移复盘与可批注决策/维护单 | 现役维护 |
 | `docs/project/` | 共享 / Agent | 立项章程、唯一进度交接表（`status.md`）、真实环境基线 | 现役维护 |
 | `docs/architecture/` | **Agent View** | V3 架构总纲、现役系统收敛路线图、远期战略边界与前沿技术调研 | 现役维护 |
 | `docs/engineering/` | **Agent View** | 六大施工域划分、检查点自治施工脚手架与文档保鲜门禁规范 | 现役维护 |
