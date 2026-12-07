@@ -1,6 +1,6 @@
 {
   "name": "ayin-forge-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,9 +9,15 @@
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@xyflow/react": "^12.3.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "zod": "^3.24.0"
   },
   "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
   }

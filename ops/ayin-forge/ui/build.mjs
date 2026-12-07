@@ -6,26 +6,36 @@ const root = path.resolve(import.meta.dirname);
 const distDir = path.join(root, 'dist');
 fs.mkdirSync(distDir, { recursive: true });
 
-const jsResult = await esbuild.build({
-  entryPoints: [path.join(root, 'src', 'main.ts')],
+const buildResult = await esbuild.build({
+  entryPoints: [path.join(root, 'src', 'main.tsx')],
   bundle: true,
   minify: true,
   format: 'iife',
   target: ['es2022'],
+  jsx: 'automatic',
+  define: {
+    'process.env.NODE_ENV': '"production"',
+  },
+  outdir: distDir,
+  entryNames: 'bundle',
   write: false,
 });
 
-const cssText = fs.readFileSync(path.join(root, 'src', 'styles.css'), 'utf-8');
-const rawJs = jsResult.outputFiles[0].text;
-// Escape </script> sequences so HTML parser never prematurely closes the tag.
-const safeJs = rawJs.replaceAll('</script', '<\\/script');
-const safeCss = cssText.replaceAll('</style', '<\\/style');
+let rawJs = '';
+let bundledCss = '';
+for (const file of buildResult.outputFiles) {
+  if (file.path.endsWith('.js')) rawJs += file.text;
+  if (file.path.endsWith('.css')) bundledCss += file.text;
+}
 
-// Self-check: verify bundled JS parses cleanly before writing HTML.
+const customCss = fs.readFileSync(path.join(root, 'src', 'styles.css'), 'utf-8');
+const safeCss = `${bundledCss}\n${customCss}`.replaceAll('</style', '<\\/style');
+const safeJs = rawJs.replaceAll('</script', '<\\/script');
+
+// Self-check JS syntax before writing single-file HTML.
 new Function(safeJs);
 
 const template = fs.readFileSync(path.join(root, 'index.html'), 'utf-8');
-// IMPORTANT: always pass replacement functions so $& / $' / $$ inside JS are NOT expanded!
 const html = template
   .replace('<!--INLINE_CSS-->', () => `<style>${safeCss}</style>`)
   .replace('<!--INLINE_JS-->', () => `<script>${safeJs}</script>`);
