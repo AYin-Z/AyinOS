@@ -78,7 +78,7 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 	defer tx.Rollback()
 	old, err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM actions WHERE business_key=?`, a.Key))
 	if err == nil {
-		if old.Hash != a.Hash || old.Principal != a.Principal || old.Source != a.Source {
+		if old.Hash != a.Hash || old.Principal != a.Principal || old.ActorType != a.ActorType || old.Source != a.Source || old.Authorization != a.Authorization || old.Epoch != a.Epoch || old.Amount != a.Amount || old.Policy != a.Policy || old.Level != a.Level {
 			return Action{}, ErrConflict
 		}
 		return old, nil

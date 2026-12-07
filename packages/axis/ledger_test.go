@@ -136,3 +136,41 @@ func TestResolveSettlesReservationAtomically(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareRejectsChangedAuthorizationContext(t *testing.T) {
+	ctx := context.Background()
+	l, err := Open(filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.InitBudget(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	a := Action{Key: "key", Hash: "hash", Principal: "owner", ActorType: "human", Source: "test", Authorization: "v1", Policy: "v1", Level: "L0", Epoch: 1, Amount: 10}
+	if _, err := l.Prepare(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	changes := []func(*Action){
+		func(a *Action) { a.ActorType = "agent" },
+		func(a *Action) { a.Authorization = "v2" },
+		func(a *Action) { a.Epoch++ },
+		func(a *Action) { a.Amount++ },
+		func(a *Action) { a.Policy = "v2" },
+		func(a *Action) { a.Level = "L2" },
+	}
+	for i, change := range changes {
+		changed := a
+		change(&changed)
+		if _, err := l.Prepare(ctx, changed); !errors.Is(err, ErrConflict) {
+			t.Errorf("change %d: %v", i, err)
+		}
+	}
+	var reserved int64
+	if err := l.db.QueryRowContext(ctx, `SELECT reserved FROM budget WHERE id=1`).Scan(&reserved); err != nil {
+		t.Fatal(err)
+	}
+	if reserved != 10 {
+		t.Fatalf("reserved = %d, want 10", reserved)
+	}
+}
