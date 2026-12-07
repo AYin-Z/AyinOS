@@ -19,7 +19,7 @@ from typing import Any
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 
-from autopilot import start_autopilot_daemon, stop_autopilot_daemon
+from autopilot import reconcile_pending_integrations, start_autopilot_daemon, stop_autopilot_daemon
 from planner import run_stateless_planner_tick
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
@@ -110,12 +110,18 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         files_touched: list[str] | None = None,
         summary_fact: str | None = None,
         head_commit: str | None = None,
+        stage_id: str | None = None,
+        scopes: list[str] | None = None,
+        gate_id: str | None = None,
     ) -> str:
         """Create or update an intent node in the DAG and recompute ready states."""
         detail = store.upsert_intent(
             intent_id=intent_id,
             domain_id=domain_id,
             milestone=milestone,
+            stage_id=stage_id,
+            scopes=scopes,
+            gate_id=gate_id,
             title=title,
             goal=goal,
             acceptance=acceptance,
@@ -247,12 +253,18 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         worker_kind: str = "codex",
         priority: int = 8,
         trigger_source: str = "human",
+        stage_id: str | None = None,
+        scopes: list[str] | None = None,
+        gate_id: str | None = None,
     ) -> str:
         """Inject a new dev or OOB self-maintenance (RFC/alert) intent into the live DAG."""
         detail = store.upsert_intent(
             intent_id=intent_id,
             domain_id=domain_id,
             milestone=milestone,
+            stage_id=stage_id,
+            scopes=scopes,
+            gate_id=gate_id,
             title=title,
             goal=goal,
             depends_on=depends_on or [],
@@ -262,6 +274,27 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         )
         store.update_autopilot_state(last_event=f"注入新目标 [{trigger_source}] {intent_id}: {title}")
         return json.dumps({"id": detail["id"], "status": detail["status"]}, ensure_ascii=False)
+
+    @mcp.tool()
+    def forge_approve_candidate(intent_id: str, candidate_sha: str | None = None) -> str:
+        """Approve a pending protected-path candidate by SHA."""
+        return json.dumps(store.approve_candidate(intent_id, candidate_sha), ensure_ascii=False)
+
+    @mcp.tool()
+    def forge_resolve_fact(fact_id: str, resolved_by_ref: str = "human:mcp") -> str:
+        """Resolve a blocker or hint and attach the resolution reference."""
+        return json.dumps(store.resolve_fact(fact_id, resolved_by_ref), ensure_ascii=False)
+
+    @mcp.tool()
+    def forge_reconcile() -> str:
+        """Reconcile prepared publications with the target Git reference."""
+        return json.dumps(reconcile_pending_integrations(store), ensure_ascii=False)
+
+    @mcp.tool(name="forge_ui_approve_candidate", meta=APP_ONLY_META)
+    def forge_ui_approve_candidate(intent_id: str, candidate_sha: str) -> types.CallToolResult:
+        store.approve_candidate(intent_id, candidate_sha)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=f"Approved {intent_id}")],
+                                    structuredContent=_enriched_snapshot())
 
     @mcp.tool(name="forge_autopilot_stop", title="Pause Autonomous ARTEX Autopilot")
     def forge_autopilot_stop() -> str:
@@ -353,11 +386,17 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         milestone: str = "M2",
         worker_kind: str = "codex",
         priority: int = 8,
+        stage_id: str | None = None,
+        scopes: list[str] | None = None,
+        gate_id: str | None = None,
     ) -> types.CallToolResult:
         store.upsert_intent(
             intent_id=intent_id,
             domain_id=domain_id,
             milestone=milestone,
+            stage_id=stage_id,
+            scopes=scopes,
+            gate_id=gate_id,
             title=title,
             goal=goal,
             depends_on=[],

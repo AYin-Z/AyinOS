@@ -4,25 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 FORGE_DIR = Path(__file__).resolve().parents[1]
 if str(FORGE_DIR) not in sys.path:
     sys.path.insert(0, str(FORGE_DIR))
 
+from autopilot import reconcile_pending_integrations, select_worker_model, step_autopilot, verify_and_integrate_intent
+from planner import apply_planner_mutation
 from server import APP_URI, create_server
 from store import ForgeStore
-from worker import build_worker_command, slugify
+from worker import build_worker_command, dispatch_worker, ensure_worktree, slugify
 
 
 class ForgeStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Path(self.tmp.name) / "forge.db"
-        self.repo = Path("/home/ayin/Current_Works/AyinOS")
+        self.repo = FORGE_DIR.parents[1]
         self.store = ForgeStore(db_path=self.db, repo_path=self.repo)
 
     def tearDown(self) -> None:
@@ -36,11 +43,13 @@ class ForgeStoreTests(unittest.TestCase):
         self.assertEqual(len(snap["domains"]), 6)
         self.assertGreaterEqual(len(snap["intents"]), 12)
 
-        # M0-1 starts running; M0-2 depends on M0-1 so stays queued until M0-1 verified
+        # M0-2 waits for its prerequisite.
         m02 = self.store.get_intent_detail("M0-2")
         self.assertEqual(m02["status"], "queued")
 
-        self.store.set_intent_status("M0-1", "verified", summary_fact="Core tested")
+        with self.store._connect() as conn:
+            conn.execute("UPDATE intents SET status='verified',verification_source='legacy' WHERE id='M0-1'")
+            self.store._recompute_ready_states(conn, "fixture")
         m02_after = self.store.get_intent_detail("M0-2")
         self.assertEqual(m02_after["status"], "ready")
 
@@ -65,6 +74,9 @@ class ForgeStoreTests(unittest.TestCase):
             intent_id="M2-1",
             evidence_ref="docs/specs/memory.md",
         )
+        with self.store._connect() as conn:
+            conn.execute("DELETE FROM intent_deps WHERE intent_id='M1-2'")
+            self.store._recompute_ready_states(conn, "fixture")
         self.store.create_worker_run(
             run_id="RUN-test01",
             intent_id="M1-2",
@@ -106,7 +118,7 @@ class ForgeStoreTests(unittest.TestCase):
         self.assertIn("headless", dsh_cmd)
         self.assertIn("--approval-policy", dsh_cmd)
         self.assertIn("never", dsh_cmd)
-        self.assertIn("--add-dir", dsh_cmd)
+        self.assertNotIn("--add-dir", dsh_cmd)
         self.assertEqual(dsh_cmd[-1], "-")
 
     def test_real_worktree_lifecycle(self) -> None:
@@ -125,8 +137,8 @@ class ForgeStoreTests(unittest.TestCase):
 
         wt_path, branch, base = ensure_worktree(repo, "D1", "M1-1", worktree_root=wt_root)
         self.assertTrue((wt_path / "README.md").exists())
-        self.assertEqual(branch, "forge/d1-m1-1")
-        self.assertTrue(len(base) >= 7)
+        self.assertTrue(branch.startswith("forge/d1-m1-1-"))
+        self.assertEqual(len(base), 40)
 
         # Calling again reuses the existing worktree idempotently
         wt_path2, branch2, _ = ensure_worktree(repo, "D1", "M1-1", worktree_root=wt_root)
@@ -134,293 +146,6 @@ class ForgeStoreTests(unittest.TestCase):
         self.assertEqual(branch, branch2)
 
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_path)], check=True)
-
-    def test_autopilot_end_to_end_chain_and_sanitization_block(self) -> None:
-        import subprocess
-        from autopilot import step_autopilot
-        from worker import ensure_worktree
-
-        repo = Path(self.tmp.name) / "ap_repo"
-        wt_root = Path(self.tmp.name) / "ap_wts"
-        db = Path(self.tmp.name) / "ap_forge.db"
-        repo.mkdir()
-        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-        (repo / "README.md").write_text("root\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
-
-        ap_store = ForgeStore(db_path=db, repo_path=repo)
-        ap_store.seed_v01_if_empty()
-        # Reset M0-1 to ready and narrow M0-1/M0-2 verify cmds for fast test
-        ap_store.set_intent_status("M0-1", "ready")
-        ap_store.update_autopilot_state(status="running", target_milestone="M0", max_parallel=1, max_retries=1)
-
-        dispatched: list[str] = []
-
-        def fake_dispatcher(st: ForgeStore, **kwargs: object) -> dict[str, object]:
-            iid = str(kwargs["intent_id"])
-            dispatched.append(iid)
-            detail = st.get_intent_detail(iid)
-            wt_path, branch, base = ensure_worktree(repo, detail["domain_id"], iid, worktree_root=wt_root)
-            # Simulate codex leaving a clean uncommitted artifact in the isolated worktree
-            (wt_path / f"{iid.lower()}.txt").write_text(f"deliverable for {iid}\n", encoding="utf-8")
-            run_id = f"RUN-fake-{iid}"
-            st.create_worker_run(
-                run_id=run_id,
-                intent_id=iid,
-                worker_kind="codex",
-                model="fake",
-                mode="worktree",
-                pid=0,
-                worktree_path=str(wt_path),
-                branch_name=branch,
-                base_commit=base,
-                command_preview="fake",
-                log_path="",
-            )
-            st.finish_worker_run(
-                run_id=run_id,
-                exit_code=0,
-                diff_stat=f"{iid.lower()}.txt | 1 +",
-                stdout_tail="done",
-                full_trace_text="done",
-            )
-            return {"run_id": run_id, "worker_kind": "codex"}
-
-        # Tick 1: dispatches M0-1 (which finishes immediately into verifying)
-        step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
-        self.assertEqual(dispatched, ["M0-1"])
-
-        # Tick 2: verifies & merges M0-1 -> unlocks & dispatches M0-2
-        step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
-        self.assertEqual(ap_store.get_intent_detail("M0-1")["status"], "verified")
-        self.assertTrue((repo / "m0-1.txt").exists())
-        self.assertEqual(dispatched, ["M0-1", "M0-2"])
-
-        # Tick 3: verifies & merges M0-2 -> reaches target M0 -> auto-completes + creates M0 digest!
-        res3 = step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
-        self.assertEqual(ap_store.get_intent_detail("M0-2")["status"], "verified")
-        self.assertTrue((repo / "m0-2.txt").exists())
-        self.assertEqual(res3["state"]["status"], "completed")
-        digests = ap_store.get_snapshot()["digests"]
-        self.assertTrue(any(d["milestone"] == "M0" for d in digests))
-
-        # Now prove sanitization gate blocks secret leaks and stops retrying after max_retries=0
-        ap_store.update_autopilot_state(status="running", target_milestone="M1", max_parallel=1, max_retries=0)
-
-        def leaky_dispatcher(st: ForgeStore, **kwargs: object) -> dict[str, object]:
-            iid = str(kwargs["intent_id"])
-            detail = st.get_intent_detail(iid)
-            wt_path, branch, base = ensure_worktree(repo, detail["domain_id"], iid, worktree_root=wt_root)
-            synthetic_secret = "sk-" + "1234567890" + "abcdefghijklmnop"
-            (wt_path / "leak.txt").write_text(f"API={synthetic_secret}\n", encoding="utf-8")
-            run_id = f"RUN-leak-{iid}"
-            st.create_worker_run(
-                run_id=run_id, intent_id=iid, worker_kind="codex", model="fake", mode="worktree",
-                pid=0, worktree_path=str(wt_path), branch_name=branch, base_commit=base,
-                command_preview="fake", log_path="",
-            )
-            st.finish_worker_run(run_id=run_id, exit_code=0, diff_stat="leak.txt", stdout_tail="", full_trace_text="")
-            return {"run_id": run_id, "worker_kind": "codex"}
-
-        step_autopilot(ap_store, dispatcher=leaky_dispatcher, planner_fn=None, worktree_root=wt_root)
-        step_autopilot(ap_store, dispatcher=leaky_dispatcher, planner_fn=None, worktree_root=wt_root)
-        self.assertFalse((repo / "leak.txt").exists())
-        self.assertEqual(ap_store.get_intent_detail("M1-1")["status"], "blocked")
-
-    def test_planner_mutation_spawns_sub_intent_and_hint(self) -> None:
-        from planner import apply_planner_mutation
-
-        self.store.seed_v01_if_empty()
-        self.store.set_intent_status("M0-1", "verified")
-        self.store.set_intent_status("M0-2", "verified")
-        res = apply_planner_mutation(
-            self.store,
-            {
-                "replan_note": "Split M1-1 into targeted script audit + attach hint",
-                "new_intents": [
-                    {
-                        "id": "M1-1a",
-                        "domain_id": "D1",
-                        "milestone": "M1",
-                        "title": "核验脚本依赖拓扑",
-                        "goal": "确认非 Hermes 脚本独立于 venv",
-                        "acceptance": ["依赖清册完整"],
-                        "depends_on": ["M0-2"],
-                        "parent_intent_id": "M1-1",
-                        "worker_kind": "dsh",
-                        "priority": 9,
-                        "prompt_template": "盘点脚本",
-                        "verify_cmd": "",
-                    }
-                ],
-                "update_intents": [{"id": "M1-1", "priority": 8, "worker_kind": "", "prompt_append": "注意脱敏"}],
-                "new_facts": [
-                    {
-                        "intent_id": "M1-1",
-                        "domain_id": "D1",
-                        "fact_type": "hint",
-                        "title": "优先避开生产 venv 写操作",
-                        "body": "36 个 systemd 单元硬编码引用 ~/.hermes venv，严禁删改",
-                        "evidence_ref": "docs/audits/audit-1-hermes-and-control-planes.md",
-                    }
-                ],
-            },
-        )
-        self.assertEqual(res["added_intents"], ["M1-1a"])
-        self.assertEqual(len(res["added_facts"]), 1)
-        sub = self.store.get_intent_detail("M1-1a")
-        self.assertEqual(sub["parent_intent_id"], "M1-1")
-        self.assertEqual(sub["status"], "ready")
-        self.assertEqual(sub["priority"], 9)
-        snap = self.store.get_snapshot()
-        self.assertGreater(snap["domains"][0]["real_coverage"]["total_files"], 0)
-
-    def test_planner_guardrails_verify_inheritance_depth_and_requeue(self) -> None:
-        from planner import apply_planner_mutation
-
-        self.store.seed_v01_if_empty()
-        self.store.set_intent_status("M0-1", "verified")
-        self.store.set_intent_status("M0-2", "verified")
-        self.store.set_intent_status("M1-1", "verified")
-        self.store.set_intent_status("M1-2", "verified")
-        self.store.set_intent_status("M2-1", "verified")
-        self.store.set_intent_status("M2-2", "verified")
-        self.store.record_retry_or_block("M3-1", "boom", max_retries=0)
-        self.assertEqual(self.store.get_intent_detail("M3-1")["status"], "blocked")
-
-        res = apply_planner_mutation(
-            self.store,
-            {
-                "replan_note": "Test guardrails",
-                "new_intents": [
-                    {
-                        "id": "M3-1-fix",
-                        "domain_id": "D2",
-                        "milestone": "M3",
-                        "title": "补全剩余重放用例",
-                        "goal": "修好 baseline_test",
-                        "acceptance": ["30/30 pass"],
-                        "depends_on": ["M2-2"],
-                        "parent_intent_id": "M3-1",
-                        "worker_kind": "codex",
-                        "priority": 9,
-                        "prompt_template": "修好重放",
-                        "verify_cmd": "",
-                    },
-                    {
-                        "id": "M3-1-reverify",
-                        "domain_id": "D2",
-                        "milestone": "M3",
-                        "title": "重验父意图 M3-1",
-                        "goal": "重新验收父意图",
-                        "acceptance": [],
-                        "depends_on": ["M3-1-fix"],
-                        "parent_intent_id": "M3-1",
-                        "worker_kind": "codex",
-                        "priority": 8,
-                        "prompt_template": "重验",
-                        "verify_cmd": "",
-                    },
-                    {
-                        "id": "M3-1-nested",
-                        "domain_id": "D2",
-                        "milestone": "M3",
-                        "title": "孙意图应被拦截",
-                        "goal": "depth 2",
-                        "acceptance": [],
-                        "depends_on": ["M3-1-fix"],
-                        "parent_intent_id": "M3-1-fix",
-                        "worker_kind": "codex",
-                        "priority": 8,
-                        "prompt_template": "nested",
-                        "verify_cmd": "",
-                    },
-                ],
-                "update_intents": [],
-                "requeue_intents": [{"id": "M3-1", "reason": "ready to retry", "reset_retries": True}],
-                "new_facts": [],
-            },
-        )
-        # Child inherits parent verify_cmd; reverify noop & depth-2 nested child are rejected; M3-1 is requeued
-        self.assertEqual(res["added_intents"], ["M3-1-fix"])
-        self.assertEqual(res["requeued_intents"], ["M3-1"])
-        self.assertTrue(any("skip-reverify-noop:M3-1-reverify" in s for s in res["skipped"]))
-        self.assertTrue(any("skip-depth-limit:M3-1-nested" in s for s in res["skipped"]))
-        child = self.store.get_intent_detail("M3-1-fix")
-        self.assertIn("packages/axis", child["verify_cmd"])
-        self.assertEqual(self.store.get_intent_detail("M3-1")["status"], "ready")
-        self.assertEqual(self.store.get_intent_detail("M3-1")["retry_count"], 0)
-        self.assertEqual(self.store.get_intent_detail("M3-1")["assigned_model"], "gpt-6.2-astra")
-
-        from autopilot import select_worker_model
-        m0, e0 = select_worker_model({"worker_kind": "codex", "assigned_model": "gpt-6.2-sol", "retry_count": 0}, prior_runs=0)
-        self.assertEqual((m0, e0), ("gpt-6.2-sol", False))
-        m1, e1 = select_worker_model({"worker_kind": "codex", "assigned_model": "gpt-6.2-sol", "retry_count": 1}, prior_runs=1)
-        self.assertEqual((m1, e1), ("gpt-6.2-astra", True))
-
-    def test_auto_reverify_blocked_parent_and_worktree_doc_reset(self) -> None:
-        import subprocess
-        from autopilot import reverify_blocked_intents_on_main, verify_and_integrate_intent
-        from worker import ensure_worktree
-
-        repo = Path(self.tmp.name) / "rv_repo"
-        wt_root = Path(self.tmp.name) / "rv_wts"
-        db = Path(self.tmp.name) / "rv_forge.db"
-        repo.mkdir()
-        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-        (repo / "CHANGELOG.md").write_text("line1\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "CHANGELOG.md"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
-
-        st = ForgeStore(db_path=db, repo_path=repo)
-        st.seed_v01_if_empty()
-        for iid in ("M0-1", "M0-2", "M1-1", "M1-2", "M2-1", "M2-2"):
-            st.set_intent_status(iid, "verified")
-        # M3-1 requires ok.flag on repo root; initially missing -> blocked
-        st.patch_intent_plan("M3-1", verify_cmd="test -f ok.flag")
-        st.patch_intent_plan("M3-2", verify_cmd="test -f ok.flag")
-        st.set_intent_status("M3-1", "blocked")
-        st.set_intent_status("M3-2", "verified")
-        self.assertEqual(st.get_intent_detail("M3-3")["status"], "queued")
-
-        # Create a stale worktree on M3-1 that only edits CHANGELOG.md while main advances
-        wt, branch, _ = ensure_worktree(repo, "D2", "M3-1", worktree_root=wt_root)
-        (wt / "CHANGELOG.md").write_text("stale branch line\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(wt), "add", "CHANGELOG.md"], check=True)
-        subprocess.run(["git", "-C", str(wt), "commit", "-m", "doc only"], check=True, capture_output=True)
-
-        # Reject doc-only change on a code-test intent
-        ok_doc, msg_doc, _, _ = verify_and_integrate_intent(
-            st,
-            {"id": "M3-1", "title": "code", "worktree_path": str(wt), "branch_name": branch, "verify_cmd": "go test ./..."},
-        )
-        self.assertFalse(ok_doc)
-        self.assertIn("Doc-only change rejected", msg_doc)
-
-        # Advance main with conflicting CHANGELOG.md + ok.flag
-        (repo / "CHANGELOG.md").write_text("main advanced line\n", encoding="utf-8")
-        (repo / "ok.flag").write_text("green\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "advance main"], check=True, capture_output=True)
-
-        # Re-entering ensure_worktree resets stale doc-only branch cleanly onto main HEAD
-        _, _, synced_base = ensure_worktree(repo, "D2", "M3-1", worktree_root=wt_root)
-        main_head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True).strip()
-        self.assertEqual(synced_base, main_head)
-        self.assertEqual((wt / "CHANGELOG.md").read_text(encoding="utf-8"), "main advanced line\n")
-
-        # Auto-reverify blocked M3-1 on main -> turns verified, cleans worktree, unlocks M3-3!
-        promoted = reverify_blocked_intents_on_main(st, target_rank=3)
-        self.assertEqual(promoted, ["M3-1"])
-        self.assertEqual(st.get_intent_detail("M3-1")["status"], "verified")
-        self.assertEqual(st.get_intent_detail("M3-3")["status"], "ready")
-        metrics = st.get_metrics()
-        self.assertGreaterEqual(metrics["verified_intents"], 7)
 
     def test_mcp_server_tools_and_ui_resource(self) -> None:
         html_file = Path(self.tmp.name) / "board.html"
@@ -432,6 +157,11 @@ class ForgeStoreTests(unittest.TestCase):
             tool_map = {t.name: t for t in tools}
             self.assertIn("open_forge_board", tool_map)
             self.assertIn("forge_ui_snapshot", tool_map)
+            self.assertIn("forge_approve_candidate", tool_map)
+            self.assertIn("forge_resolve_fact", tool_map)
+            self.assertIn("forge_reconcile", tool_map)
+            fields = tool_map["forge_submit_goal"].inputSchema["properties"]
+            self.assertTrue({"scopes", "gate_id", "stage_id"} <= fields.keys())
             self.assertEqual(tool_map["open_forge_board"].meta["ui"]["resourceUri"], APP_URI)
             entrypoints = tool_map["open_forge_board"].meta["com.google.antigravity/ui"]["entrypoints"]
             self.assertEqual({e["type"] for e in entrypoints}, {"aux_pane", "global"})
@@ -450,6 +180,363 @@ class ForgeStoreTests(unittest.TestCase):
             self.assertEqual(brief["summary"]["total_intents"], 12)
 
         asyncio.run(_verify())
+
+
+class ForgeIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git(self.repo, "init", "-b", "main")
+        self.git(self.repo, "config", "user.name", "Test")
+        self.git(self.repo, "config", "user.email", "test@local")
+        self.write(self.repo, "business/conflict.txt", "initial\n")
+        self.commit(self.repo, "initial")
+        gates = {
+            "pass": ((sys.executable, "-c", "pass"),),
+            "aggregate": ((sys.executable, "-c", "pass"), (sys.executable, "-c",
+                          "from pathlib import Path; assert all(Path(p).is_file() for p in "
+                          "('business/left.txt', 'business/right.txt'))"),),
+            "repair": ((sys.executable, "-c",
+                       "from pathlib import Path; assert Path('business/fix.txt').read_text() == 'fixed'"),),
+        }
+        self.store = ForgeStore(self.root / "forge.db", self.repo, gates)
+        self.store.seed_v01_if_empty()
+
+    def git(self, cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                              text=True, capture_output=True).stdout.strip()
+
+    def write(self, cwd: Path, path: str, content: str) -> None:
+        target = cwd / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def commit(self, cwd: Path, message: str) -> str:
+        self.git(cwd, "add", "-A")
+        self.git(cwd, "commit", "-m", message)
+        return self.git(cwd, "rev-parse", "HEAD")
+
+    def goal(self, iid: str, *, scopes: list[str] | None = None, gate: str = "pass",
+             deps: list[str] | None = None) -> dict:
+        return self.store.upsert_intent(intent_id=iid, domain_id="D0", milestone="M0", stage_id="BUILD",
+                                        title=iid, goal="Deliver test artifact", gate_id=gate,
+                                        scopes=scopes or ["business"], depends_on=deps)
+
+    def start_candidate(self, iid: str) -> tuple[str, Path]:
+        item = self.store.get_intent_detail(iid)
+        tree, branch, base = ensure_worktree(self.repo, item["domain_id"], iid, self.root / "trees",
+                                            frozen_base_sha=item["frozen_base_sha"])
+        run = self.store.claim_run(iid, item["revision"], worktree_path=str(tree), branch_name=branch,
+                                   base_sha=base, target_ref="refs/heads/main")
+        self.store.mark_run_started(run, 0)
+        return run, tree
+
+    def candidate(self, iid: str, path: str, content: str) -> None:
+        run, tree = self.start_candidate(iid)
+        self.write(tree, path, content)
+        self.store.finish_run(run, exit_code=0, head_commit=self.git(tree, "rev-parse", "HEAD"))
+
+    def integrate(self, iid: str) -> tuple[bool, str, str, list[str]]:
+        return verify_and_integrate_intent(self.store, self.store.get_intent_detail(iid))
+
+    def test_f0_01_unrelated_green_gate_never_promotes_blocked(self) -> None:
+        self.goal("unrelated")
+        self.store.set_intent_status("unrelated", "blocked")
+        self.goal("delivery")
+        self.candidate("delivery", "business/task.txt", "green")
+        step_autopilot(self.store, planner_fn=None)
+        self.assertEqual(self.store.get_intent_detail("delivery")["status"], "verified")
+        blocked = self.store.get_intent_detail("unrelated")
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["receipts"], [])
+        with self.assertRaises(ValueError):
+            self.store.set_intent_status("unrelated", "verified")
+
+    def test_f0_02_secret_rejected_without_leaking_or_committing(self) -> None:
+        self.goal("secret")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        secret = "sk-" + "1234567890" + "abcdefghijklmnop"
+        self.candidate("secret", "business/leak.txt", f"API={secret}\n")
+        ok, reason, _, _ = self.integrate("secret")
+        self.assertFalse(ok)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertIn("credential pattern business/leak.txt:1", reason)
+        self.assertNotIn(secret[:14], json.dumps(self.store.get_intent_detail("secret")))
+        self.assertNotIn(secret[:14], reason)
+
+    def test_f0_03_approval_pins_candidate_and_planner_rejects_shell(self) -> None:
+        self.goal("protected", scopes=["ops/ayin-forge"])
+        initial = self.git(self.repo, "rev-parse", "HEAD")
+        self.candidate("protected", "ops/ayin-forge/guard.py", "answer = 42\n")
+        self.assertFalse(self.integrate("protected")[0])
+        intent = self.store.get_intent_detail("protected")
+        self.assertEqual(intent["status"], "awaiting_approval")
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), initial)
+        with self.assertRaises(ValueError):
+            self.store.approve_candidate("protected", "0" * 40)
+        self.store.approve_candidate("protected", intent["candidate_sha"])
+        self.write(Path(intent["worktree_path"]), "ops/ayin-forge/guard.py", "answer = 99\n")
+        self.assertTrue(self.integrate("protected")[0])
+        self.assertEqual((self.repo / "ops/ayin-forge/guard.py").read_text(), "answer = 42\n")
+        self.goal("planner")
+        revision = self.store.get_snapshot(include_fs_scan=False)["graph_revision"]
+        with self.assertRaises(ValueError):
+            apply_planner_mutation(self.store, {"decompose_intents": [{
+                "id": "unsafe", "parent_intent_id": "planner", "title": "unsafe", "goal": "unsafe",
+                "gate_id": "sh -c arbitrary", "scopes": ["business/a"]}]})
+        self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], revision)
+
+    def test_f0_04_squash_conflict_and_reconcile_after_ref_publish(self) -> None:
+        self.goal("conflict")
+        run, tree = self.start_candidate("conflict")
+        self.write(tree, "business/first.txt", "first")
+        self.commit(tree, "first candidate commit")
+        self.write(tree, "business/conflict.txt", "worker\n")
+        self.commit(tree, "second candidate commit")
+        self.store.finish_run(run, exit_code=0)
+        self.write(self.repo, "business/conflict.txt", "target\n")
+        current = self.commit(self.repo, "advance target")
+        self.assertFalse(self.integrate("conflict")[0])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), current)
+        self.assertFalse((self.repo / "business/first.txt").exists())
+
+        self.goal("crash")
+        run, tree = self.start_candidate("crash")
+        self.write(tree, "business/a.txt", "first")
+        self.commit(tree, "first")
+        self.write(tree, "business/b.txt", "second")
+        candidate = self.commit(tree, "second")
+        self.store.finish_run(run, exit_code=0, head_commit=candidate)
+        with patch("autopilot._sync_checkout", side_effect=RuntimeError("power loss")):
+            with self.assertRaisesRegex(RuntimeError, "power loss"):
+                self.integrate("crash")
+        self.assertEqual(self.git(self.repo, "rev-list", "--count", f"{current}..HEAD"), "1")
+        self.assertEqual(self.store.get_intent_detail("crash")["receipts"], [])
+        self.assertFalse((self.repo / "business/a.txt").exists())
+        self.assertEqual(len(reconcile_pending_integrations(self.store)["committed"]), 1)
+        recovered = self.store.get_intent_detail("crash")
+        self.assertEqual(recovered["status"], "verified")
+        receipt, = recovered["receipts"]
+        self.assertEqual(receipt["candidate_sha"], candidate)
+        self.assertEqual(receipt["integrated_sha"], self.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(reconcile_pending_integrations(self.store)["committed"], [])
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.assertTrue((self.repo / "business/a.txt").exists())
+
+    def test_f1_01_f1_02_concurrent_claim_late_callback_and_stale_generation(self) -> None:
+        intent = self.goal("race")
+        revision = intent["revision"]
+
+        def claim() -> str:
+            try:
+                return self.store.claim_run("race", revision)
+            except ValueError:
+                return ""
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: claim(), range(2)))
+        old, = [run_id for run_id in results if run_id]
+        self.store.finish_run(old, exit_code=1, interrupted=True)
+        self.store.requeue_intent("race")
+        current = self.store.claim_run("race", self.store.get_intent_detail("race")["revision"])
+        self.store.mark_run_started(old, 12345)
+        self.store.finish_run(old, exit_code=0)
+        self.assertEqual(self.store.get_intent_detail("race")["active_run_id"], current)
+        self.assertEqual(self.store.get_intent_detail("race")["status"], "running")
+        archived = next(run for run in self.store.get_intent_detail("race")["runs"] if run["id"] == old)
+        self.assertEqual(archived["status"], "completed")
+        settings = dict(mode="static", target_milestone="BUILD", target_branch="main", max_parallel=1, max_retries=1)
+        previous = self.store.claim_daemon("old", **settings)
+        now = self.store.claim_daemon("new", **settings)
+        self.store.update_autopilot_state(generation=now, pid=987)
+        self.store.pause_daemon()
+        self.store.update_autopilot_state(generation=previous, pid=0, status="running")
+        self.store.update_autopilot_state(generation=now, status="running", last_event="stale tick")
+        ap = self.store.get_autopilot_state()
+        self.assertEqual((ap["generation"], ap["pid"], ap["desired_state"]), (now, 987, "paused"))
+        self.assertNotEqual(ap["last_event"], "stale tick")
+
+    def test_f1_04_f2_01_f2_02_inheritance_supersession_and_fact_lifecycle(self) -> None:
+        self.goal("parent", gate="aggregate")
+        self.goal("downstream", deps=["parent"])
+        operations = {"decompose_intents": [
+            {"id": f"child-{side}", "parent_intent_id": "parent", "title": side, "goal": side,
+             "scopes": [f"business/{side}.txt"], "gate_id": "pass"} for side in ("left", "right")
+        ], "new_facts": [{"intent_id": "parent", "fact_type": "hint", "title": "hint", "body": "do both"}]}
+        revision = self.store.get_snapshot(include_fs_scan=False)["graph_revision"]
+        result = apply_planner_mutation(self.store, operations, event_id="split", expected_graph_revision=revision)
+        self.assertEqual(result, apply_planner_mutation(self.store, operations, event_id="split", expected_graph_revision=revision))
+        self.assertEqual(self.store.get_intent_detail("parent")["status"], "decomposed")
+        for side in ("left", "right"):
+            child = self.store.get_intent_detail(f"child-{side}")
+            self.assertEqual((child["stage_id"], child["domain_id"], child["gate_id"]),
+                             ("BUILD", "D0", "pass"))
+        self.candidate("child-left", "business/left.txt", "left")
+        self.assertTrue(self.integrate("child-left")[0])
+        self.assertEqual(self.store.get_intent_detail("parent")["status"], "decomposed")
+        self.candidate("child-right", "business/right.txt", "right")
+        step_autopilot(self.store, planner_fn=None)
+        self.assertEqual(self.store.get_intent_detail("parent")["status"], "verified")
+        self.assertEqual(self.store.get_intent_detail("downstream")["status"], "ready")
+
+        self.goal("broken", gate="repair")
+        self.candidate("broken", "business/fix.txt", "broken")
+        self.assertFalse(self.integrate("broken")[0])
+        old_blocker = self.store.get_intent_detail("broken")["facts"][0]
+        self.goal("unrelated", gate="repair")
+        self.store.set_intent_status("unrelated", "blocked")
+        unrelated = self.store.record_fact(title="older blocker", body="still active",
+                                            fact_type="blocker", intent_id="unrelated")
+        for n in range(25):
+            self.store.record_fact(title=f"hint {n}", body="newer", fact_type="hint", intent_id="unrelated")
+        apply_planner_mutation(self.store, {"repair_intents": [
+            {"id": "fix", "parent_intent_id": "broken", "title": "Fix", "goal": "Correct candidate"}
+        ]})
+        child = self.store.get_intent_detail("fix")
+        self.assertEqual(child["frozen_base_sha"], self.store.get_intent_detail("broken")["candidate_sha"])
+        self.assertEqual(child["scopes"], ["business"])
+        self.candidate("fix", "business/fix.txt", "fixed")
+        step_autopilot(self.store, planner_fn=None)
+        repaired = self.store.get_intent_detail("broken")
+        self.assertEqual(repaired["status"], "verified")
+        old = next(fact for fact in repaired["facts"] if fact["id"] == old_blocker["id"])
+        self.assertEqual(old["lifecycle"], "resolved")
+        self.assertEqual(self.store.get_intent_detail("unrelated")["status"], "blocked")
+
+        self.goal("old")
+        self.goal("replacement")
+        self.goal("consumer", deps=["old"])
+        apply_planner_mutation(self.store, {"supersede_intents": [
+            {"id": "old", "replacement_id": "replacement", "reason": "Preserve the downstream dependency"}
+        ]})
+        self.assertEqual(self.store.get_intent_detail("old")["status"], "superseded")
+        self.assertEqual(self.store.get_intent_detail("consumer")["depends_on"], ["replacement"])
+        self.store.upsert_stage("EMPTY", "Empty stage", 120)
+        snap = self.store.get_snapshot(include_fs_scan=False)
+        self.assertIn(unrelated["id"], {fact["id"] for fact in snap["active_blockers"]})
+        self.assertNotIn(old_blocker["id"], {fact["id"] for fact in snap["active_blockers"]})
+        self.assertTrue(any(stage["id"] == "EMPTY" and stage["status"] == "pending" and stage["counts"]["total"] == 0
+                            for stage in snap["stages"]))
+        self.assertEqual({edge["kind"] for edge in snap["typed_edges"]},
+                         {"contains", "decomposes", "repairs", "depends", "supersedes", "blocks", "proves"})
+        self.assertEqual(self.store.resolve_fact(unrelated["id"], "human:test")["lifecycle"], "resolved")
+
+    def test_planner_unknown_dependency_rolls_back_batch_and_escalation(self) -> None:
+        self.goal("target")
+        revision = self.store.get_snapshot(include_fs_scan=False)["graph_revision"]
+        with self.assertRaises(ValueError):
+            apply_planner_mutation(self.store, {"decompose_intents": [
+                {"id": "child", "parent_intent_id": "target", "title": "child", "goal": "child",
+                 "scopes": ["business/child"], "depends_on": ["missing"]}
+            ]})
+        self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], revision)
+        self.assertEqual(self.store.get_intent_detail("target")["status"], "ready")
+        self.assertEqual(select_worker_model({"worker_kind": "codex"}, prior_runs=0), ("gpt-6.2-sol", False))
+        self.assertEqual(select_worker_model({"worker_kind": "codex"}, prior_runs=1), ("gpt-6.2-astra", True))
+
+    def test_gate_cannot_read_host_file(self) -> None:
+        secret = self.root / "host-only.txt"
+        secret.write_text("private fixture", encoding="utf-8")
+        command = (
+            "from pathlib import Path\n"
+            f"try:\n    Path({str(secret)!r}).read_text()\n"
+            "except PermissionError:\n    pass\n"
+            "else:\n    raise AssertionError('host file readable')"
+        )
+        self.store.gate_registry["confined"] = ((sys.executable, "-c", command),)
+        self.goal("confined", gate="confined")
+        self.candidate("confined", "business/confined.txt", "confinement works")
+        self.assertTrue(self.integrate("confined")[0])
+
+    def test_tidy_failure_and_stale_target_cas_leave_no_partial_commit(self) -> None:
+        self.write(self.repo, "business/go.mod", "module example.com/forge-test\n\ngo 1.23\n")
+        self.commit(self.repo, "start Go module")
+        self.goal("tidy", scopes=["business"])
+        self.candidate("tidy", "business/go.mod", "invalid module directive\n")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        ok, reason, _, _ = self.integrate("tidy")
+        self.assertFalse(ok)
+        self.assertIn("go mod tidy failed", reason)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head)
+
+        self.goal("cas")
+        self.candidate("cas", "business/cas.txt", "candidate")
+        prepare = self.store.prepare_integration
+
+        def move_target(*args: object) -> str:
+            pending = prepare(*args)
+            self.write(self.repo, "external.txt", "independent target writer")
+            self.commit(self.repo, "concurrent advancement")
+            return pending
+
+        with patch.object(ForgeStore, "prepare_integration", side_effect=move_target):
+            self.assertFalse(self.integrate("cas")[0])
+        self.assertEqual(self.git(self.repo, "rev-list", "--count", f"{head}..HEAD"), "1")
+        self.assertFalse((self.repo / "business/cas.txt").exists())
+        self.assertEqual(self.store.pending_integrations(), [])
+        self.assertTrue(self.integrate("cas")[0])
+
+    def test_launch_failure_releases_claim_and_target_budget_is_shared(self) -> None:
+        self.goal("budget")
+        with patch("worker.subprocess.Popen", side_effect=OSError("injected launch failure")) as launch:
+            # Git preparation also uses subprocess.Popen. Supply the already
+            # verified worktree so the injection reaches the wrapper launch.
+            with patch("worker.ensure_worktree", return_value=(self.repo, "main", "1" * 40)):
+                with self.assertRaises(OSError):
+                    dispatch_worker(self.store, intent_id="budget", prompt="test", worktree_root=self.root)
+            launch.assert_called_once()
+        failed = self.store.get_intent_detail("budget")
+        self.assertEqual(failed["status"], "failed")
+        self.assertIsNone(failed["active_run_id"])
+        apply_planner_mutation(self.store, {"decompose_intents": [
+            {"id": "budget-child", "parent_intent_id": "budget", "title": "Child", "goal": "Shared budget",
+             "scopes": ["business/budget.txt"]}
+        ]})
+        for attempt in range(5):
+            child = self.store.get_intent_detail("budget-child")
+            run = self.store.claim_run("budget-child", child["revision"])
+            self.store.finish_run(run, exit_code=1)
+            if attempt < 4:
+                self.store.requeue_intent("budget-child")
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            self.store.requeue_intent("budget-child")
+
+    def test_migrate_live_database_twice_without_history_loss(self) -> None:
+        real = Path("/tmp/ayinos-forge-live-copy.db")
+        try:
+            with real.open("rb"):
+                pass
+        except (FileNotFoundError, PermissionError):
+            self.skipTest("Live database copy is supplied outside the gate sandbox on AyinServer")
+        destination = self.root / "live.db"
+        with closing(sqlite3.connect(f"file:{real}?mode=ro", uri=True)) as source, closing(sqlite3.connect(destination)) as copy:
+            source.backup(copy)
+        tables = ("intents", "facts", "worker_runs", "intent_deps", "digests", "traces_fts")
+        with closing(sqlite3.connect(destination)) as conn:
+            columns = {table: [row[1] for row in conn.execute(f"PRAGMA table_info({table})")] for table in tables}
+            # Stage and verification metadata may be backfilled, while historical
+            # payloads and identities must survive byte-for-byte.
+            selected = {"intents": "id,status,title,goal,summary_fact,head_commit,created_at",
+                        "digests": "id,milestone,title,created_at"}
+            queries = {table: f"SELECT {selected.get(table, ','.join(columns[table]))} FROM {table} ORDER BY rowid"
+                       for table in tables}
+            before = {table: conn.execute(query).fetchall() for table, query in queries.items()}
+        migrated = ForgeStore(destination, self.repo)
+        first = migrated.get_snapshot(include_fs_scan=False, include_git_info=False)
+        again = ForgeStore(destination, self.repo)
+        second = again.get_snapshot(include_fs_scan=False, include_git_info=False)
+        for key in ("intents", "graph_revision", "stages", "facts", "gate_receipts", "recent_runs"):
+            self.assertEqual(first[key], second[key])
+        with closing(sqlite3.connect(destination)) as conn:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(before, {table: conn.execute(query).fetchall() for table, query in queries.items()})
+            self.assertEqual(conn.execute("SELECT count(*) FROM gate_receipts").fetchone()[0], 0)
+            self.assertEqual(conn.execute("""SELECT count(*) FROM intents WHERE status='verified'
+                                             AND verification_source!='legacy'""").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

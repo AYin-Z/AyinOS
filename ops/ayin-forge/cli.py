@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from autopilot import reverify_blocked_intents_on_main, start_autopilot_daemon, stop_autopilot_daemon
+from autopilot import reconcile_pending_integrations, start_autopilot_daemon, stop_autopilot_daemon
 from planner import run_stateless_planner_tick
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
@@ -72,7 +72,13 @@ def main() -> None:
     p_requeue.add_argument("--keep-retries", action="store_true")
     p_requeue.add_argument("--reason", default="")
 
-    sub.add_parser("reverify-blocked", help="Deterministically re-run verify_cmd on main for blocked intents")
+    approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate")
+    approve.add_argument("intent_id")
+    approve.add_argument("--sha", default=None)
+    resolve = sub.add_parser("resolve-fact", help="Resolve an active blocker or hint")
+    resolve.add_argument("fact_id")
+    resolve.add_argument("--ref", default="human:cli")
+    sub.add_parser("reconcile", help="Reconcile prepared Git publications")
     sub.add_parser("metrics", help="Print execution efficiency and retry metrics JSON")
 
     args = parser.parse_args()
@@ -149,9 +155,12 @@ def main() -> None:
             reason=args.reason,
         )
         print(json.dumps({"id": res["id"], "status": res["status"], "retry_count": res["retry_count"]}, ensure_ascii=False))
-    elif args.cmd == "reverify-blocked":
-        promoted = reverify_blocked_intents_on_main(store)
-        print(json.dumps({"promoted": promoted}, ensure_ascii=False, indent=2))
+    elif args.cmd == "approve-candidate":
+        print(json.dumps(store.approve_candidate(args.intent_id, args.sha), ensure_ascii=False, indent=2))
+    elif args.cmd == "resolve-fact":
+        print(json.dumps(store.resolve_fact(args.fact_id, args.ref), ensure_ascii=False, indent=2))
+    elif args.cmd == "reconcile":
+        print(json.dumps(reconcile_pending_integrations(store), ensure_ascii=False, indent=2))
     elif args.cmd == "metrics":
         print(json.dumps(store.get_metrics(), ensure_ascii=False, indent=2))
 

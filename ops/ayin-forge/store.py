@@ -8,6 +8,8 @@ Tracks two coupled graphs inspired by ARTEX:
 from __future__ import annotations
 
 import json
+import shlex
+import re
 import sqlite3
 import subprocess
 import time
@@ -18,8 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from sanitization import redact_trace
+
 VALID_INTENT_STATUSES: frozenset[str] = frozenset(
-    {"queued", "ready", "running", "verifying", "verified", "blocked", "failed"}
+    {"queued", "ready", "running", "verifying", "verified", "blocked", "failed", "decomposed", "superseded", "awaiting_approval"}
 )
 VALID_FACT_TYPES: frozenset[str] = frozenset(
     {"decision", "baseline", "contract", "test_proof", "artifact", "blocker", "hint"}
@@ -63,7 +67,6 @@ def git_head_info(repo_path: Path) -> dict[str, Any]:
 
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -234,7 +237,7 @@ DEFAULT_INTENTS: list[dict[str, Any]] = [
             "Worktree 创建/基线提交绑定/日志落盘测试通过",
             "MCP Server 工具与 ui:// 资源契约校验通过",
         ],
-        "status": "running",
+        "status": "queued",
         "worker_kind": "planner",
         "deps": [],
         "files": ["ops/ayin-forge/store.py", "ops/ayin-forge/worker.py", "ops/ayin-forge/server.py"],
@@ -503,10 +506,39 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
 }
 
 
+GATE_REGISTRY: dict[str, tuple[tuple[str, ...], ...]] = {
+    "repo_checks": (("python3", "ops/scripts/check_repo.py"),),
+    "forge_tests": (("python3", "-m", "unittest", "discover", "-s", "ops/ayin-forge/tests", "-v"),),
+    "specs_present": (tuple(shlex.split(DEFAULT_EXEC_SPECS["M2-1"]["verify_cmd"])),),
+}
+for gate, modules in {
+    "go_all": (), "go_axis": ("axis",), "go_strata_lens": ("strata", "lens"),
+    "go_strata": ("strata",), "go_web_lens": ("web", "lens"),
+}.items():
+    GATE_REGISTRY[gate] = (("python3", "ops/scripts/run_go_tests.py",
+                           *(arg for module in modules for arg in ("--module", f"packages/{module}"))),)
+GATE_REGISTRY["go_resilience_and_repo"] = GATE_REGISTRY["go_all"] + GATE_REGISTRY["repo_checks"]
+
+
+def normalize_scope(path: str) -> str:
+    parts = path.split("/")
+    if path.startswith("/") or ".." in parts or "\\" in path or any(ord(c) < 32 for c in path):
+        raise ValueError("Invalid repository-relative scope")
+    result = "/".join(part for part in parts if part not in ("", "."))
+    if not result or result.split("/")[0].lower() == ".git":
+        raise ValueError("Invalid repository-relative scope")
+    return result
+
+
+def in_scope(path: str, scopes: list[str]) -> bool:
+    return any(path == scope or path.startswith(scope + "/") for scope in scopes)
+
+
 @dataclass
 class ForgeStore:
     db_path: Path
     repo_path: Path
+    gate_registry: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=lambda: dict(GATE_REGISTRY))
     _coverage_cache: dict[tuple[str, ...], tuple[float, dict[str, int]]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -515,6 +547,7 @@ class ForgeStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
             self._migrate_schema(conn)
 
     def _migrate_schema(self, conn: sqlite3.Connection) -> None:
@@ -546,6 +579,7 @@ class ForgeStore:
             """,
             (now,),
         )
+        self._migrate_v04(conn, now)
         # Set sensible default priorities (P9 highest for foundation/critical path)
         prio_map = {
             "M0-1": 9, "M0-2": 9, "M1-1": 9, "M1-2": 9,
@@ -553,8 +587,7 @@ class ForgeStore:
             "M4-1": 8, "M4-2": 8, "M5-1": 7,
         }
         for iid, pr in prio_map.items():
-            conn.execute("UPDATE intents SET priority = ? WHERE id = ? AND priority = 6", (pr, iid))
-        self._refresh_milestone_digests(conn, now)
+            conn.execute("UPDATE intents SET priority = ? WHERE id = ? AND priority = 6 AND stage_id IS NULL", (pr, iid))
         # Backfill missing execution specs for seeded intents without overwriting user customizations
         for iid, spec in DEFAULT_EXEC_SPECS.items():
             conn.execute(
@@ -563,16 +596,169 @@ class ForgeStore:
                 SET prompt_template = CASE WHEN prompt_template = '' THEN ? ELSE prompt_template END,
                     verify_cmd = CASE WHEN verify_cmd = '' THEN ? ELSE verify_cmd END,
                     assigned_model = CASE WHEN assigned_model = '' THEN ? ELSE assigned_model END
-                WHERE id = ?
+                WHERE id = ? AND stage_id IS NULL
                 """,
                 (spec["prompt"], spec["verify_cmd"], spec.get("model", ""), iid),
             )
+
+        self._backfill_intents(conn, now)
+
+    def _migrate_v04(self, conn: sqlite3.Connection, now: str) -> None:
+        definitions = (
+            "stages (id TEXT PRIMARY KEY, title TEXT NOT NULL, sort_order INTEGER NOT NULL, "
+            "description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "intent_scopes (intent_id TEXT REFERENCES intents(id) ON DELETE CASCADE, "
+            "repo_relative_path TEXT NOT NULL, PRIMARY KEY(intent_id, repo_relative_path))",
+            "gate_receipts (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES intents(id), "
+            "intent_revision INTEGER NOT NULL, candidate_sha TEXT NOT NULL, target_base_sha TEXT NOT NULL, "
+            "gate_id TEXT NOT NULL, result TEXT NOT NULL, evidence_ref TEXT NOT NULL, "
+            "integrated_sha TEXT NOT NULL, created_at TEXT NOT NULL)",
+            "pending_integrations (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL REFERENCES intents(id), "
+            "candidate_sha TEXT NOT NULL, target_ref TEXT NOT NULL, target_base_sha TEXT NOT NULL, "
+            "target_new_sha TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+            "intent_revision INTEGER NOT NULL, gate_id TEXT NOT NULL, paths_json TEXT NOT NULL)",
+            "planner_patches (event_id TEXT PRIMARY KEY, expected_graph_revision INTEGER NOT NULL, "
+            "target_root_id TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL)",
+        )
+        for definition in definitions:
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {definition}")
+        columns = {
+            "intents": {
+                "stage_id": "TEXT REFERENCES stages(id)", "relation_kind": "TEXT NOT NULL DEFAULT 'root'",
+                "revision": "INTEGER NOT NULL DEFAULT 0", "active_run_id": "TEXT",
+                "superseded_by": "TEXT REFERENCES intents(id)", "gate_id": "TEXT NOT NULL DEFAULT ''",
+                "candidate_sha": "TEXT NOT NULL DEFAULT ''", "pending_approval": "INTEGER NOT NULL DEFAULT 0",
+                "approved_candidate_sha": "TEXT NOT NULL DEFAULT ''", "verification_source": "TEXT NOT NULL DEFAULT ''",
+                "aggregate_child_id": "TEXT", "frozen_base_sha": "TEXT NOT NULL DEFAULT ''",
+                "candidate_base_sha": "TEXT NOT NULL DEFAULT ''",
+            },
+            "worker_runs": {
+                "intent_revision": "INTEGER NOT NULL DEFAULT 0", "target_ref": "TEXT NOT NULL DEFAULT ''",
+                "base_sha": "TEXT NOT NULL DEFAULT ''", "candidate_sha": "TEXT NOT NULL DEFAULT ''",
+                "generation": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "facts": {"lifecycle": "TEXT NOT NULL DEFAULT 'active'", "resolved_at": "TEXT", "resolved_by_ref": "TEXT"},
+            "autopilot_state": {
+                "generation": "INTEGER NOT NULL DEFAULT 0", "desired_state": "TEXT NOT NULL DEFAULT 'paused'",
+                "running_revision": "TEXT NOT NULL DEFAULT ''", "graph_revision": "INTEGER NOT NULL DEFAULT 0",
+            },
+        }
+        first = "active_run_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(intents)")}
+        for table, additions in columns.items():
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for name, declaration in additions.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        if first:
+            conn.execute(
+                """UPDATE worker_runs SET status='interrupted', finished_at=?
+                   WHERE status IN ('starting','running') AND rowid NOT IN (
+                       SELECT MAX(rowid) FROM worker_runs WHERE status IN ('starting','running') GROUP BY intent_id
+                   )""", (now,))
+            conn.execute("""UPDATE intents SET active_run_id=(
+                SELECT id FROM worker_runs WHERE intent_id=intents.id AND status IN ('starting','running')
+            ) WHERE status='running'""")
+            conn.execute("UPDATE intents SET status='blocked' WHERE status='running' AND active_run_id IS NULL")
+            conn.execute("UPDATE intents SET verification_source='legacy' WHERE status='verified'")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_run_per_intent
+                      ON worker_runs(intent_id) WHERE status IN ('starting','running')""")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_integration
+                       ON pending_integrations(intent_id) WHERE status='pending'""")
+        for table, operations in {"intents": ("INSERT", "UPDATE"), "intent_deps": ("INSERT", "DELETE"),
+                                  "stages": ("INSERT", "UPDATE", "DELETE"), "facts": ("INSERT", "UPDATE")}.items():
+            for op in operations:
+                condition = "WHEN NEW.revision != OLD.revision" if (table, op) == ("intents", "UPDATE") else ""
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS forge_{table}_{op.lower()}
+                    AFTER {op} ON {table} {condition} BEGIN
+                    UPDATE autopilot_state SET graph_revision=graph_revision+1 WHERE id=1;
+                    END""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS forge_intent_revision AFTER UPDATE ON intents
+                     WHEN NEW.revision=OLD.revision BEGIN
+                     UPDATE intents SET revision=OLD.revision+1 WHERE id=OLD.id;
+                     END""")
+
+    def _ensure_stage(self, conn: sqlite3.Connection, stage: str, now: str) -> None:
+        if not stage.strip():
+            raise ValueError("Stage ID is required")
+        order = int(stage[1:]) if re.fullmatch(r"M[0-9]{1,8}", stage) else 100
+        conn.execute("INSERT OR IGNORE INTO stages VALUES (?, ?, ?, '', ?, ?)", (stage, stage, order, now, now))
+
+    def upsert_stage(self, stage_id: str, title: str, sort_order: int, description: str = "") -> None:
+        if not stage_id.strip() or not title.strip():
+            raise ValueError("Stage ID and title are required")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("""INSERT INTO stages VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,sort_order=excluded.sort_order,description=excluded.description,
+                updated_at=excluded.updated_at""", (stage_id, title, sort_order, description, now, now))
+
+    def _backfill_intents(self, conn: sqlite3.Connection, now: str) -> None:
+        stage_ids = {f"M{i}" for i in range(6)}
+        stage_ids.update(r[0] for r in conn.execute("SELECT milestone FROM digests") if r[0].strip())
+        for stage in sorted(stage_ids):
+            self._ensure_stage(conn, stage, now)
+        legacy = {" && ".join(shlex.join(cmd) for cmd in cmds): gate for gate, cmds in GATE_REGISTRY.items()}
+        legacy[DEFAULT_EXEC_SPECS["M2-1"]["verify_cmd"]] = "specs_present"
+        for row in conn.execute("""SELECT intents.*, owner_paths_json FROM intents JOIN domains
+                                  ON domains.id=domain_id WHERE stage_id IS NULL""").fetchall():
+            self._ensure_stage(conn, row["milestone"], now)
+            gate = legacy.get(row["verify_cmd"], "" if row["verify_cmd"] else "repo_checks")
+            relation = "repair" if row["parent_intent_id"] else "root"
+            conn.execute("""UPDATE intents SET stage_id=milestone, relation_kind=?, gate_id=?,
+                            verification_source=CASE WHEN status='verified' THEN 'legacy' ELSE verification_source END
+                            WHERE id=?""", (relation, gate, row["id"]))
+            paths = []
+            for raw in json.loads(row["files_touched_json"]) + json.loads(row["owner_paths_json"]):
+                try:
+                    paths.append(self.normalize_intent_scope(raw))
+                except ValueError:
+                    continue
+            self._write_scopes(conn, row["id"], paths)
+
+    def require_gate(self, gate_id: str) -> tuple[tuple[str, ...], ...]:
+        commands = self.gate_registry.get(gate_id)
+        if not commands or any(not command for command in commands):
+            raise ValueError("Unregistered gate_id")
+        return commands
+
+    def normalize_intent_scope(self, raw: str) -> str:
+        path = normalize_scope(raw)
+        if not (self.repo_path / path).resolve().is_relative_to(self.repo_path.resolve()):
+            raise ValueError("Scope resolves outside the repository")
+        return path
+
+    def _write_scopes(self, conn: sqlite3.Connection, intent_id: str, scopes: list[str]) -> None:
+        paths = sorted({self.normalize_intent_scope(path) for path in scopes})
+        conn.execute("DELETE FROM intent_scopes WHERE intent_id=?", (intent_id,))
+        conn.executemany("INSERT INTO intent_scopes VALUES (?,?)", [(intent_id, path) for path in paths])
+
+    def get_intent_scopes(self, intent_id: str) -> list[str]:
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT repo_relative_path FROM intent_scopes WHERE intent_id=? ORDER BY 1", (intent_id,))]
+
+    def set_intent_scopes(self, intent_id: str, scopes: list[str]) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
+            if not row or row["relation_kind"] != "root" or row["status"] not in ("queued", "ready", "blocked", "failed"):
+                raise ValueError("Scope change requires an editable root")
+            if conn.execute("SELECT 1 FROM intents WHERE parent_intent_id=?", (intent_id,)).fetchone():
+                raise ValueError("Scope is inherited by existing children")
+            self._write_scopes(conn, intent_id, scopes)
+            conn.execute("UPDATE intents SET updated_at=? WHERE id=?", (utc_now_iso(), intent_id))
+            self._recompute_ready_states(conn, utc_now_iso())
+
+    def check_paths_in_scope(self, intent_id: str, paths: list[str]) -> bool:
+        scopes = self.get_intent_scopes(intent_id)
+        return all(in_scope(self.normalize_intent_scope(path), scopes) for path in paths)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA synchronous = FULL;")
         try:
             yield conn
             conn.commit()
@@ -600,7 +786,7 @@ class ForgeStore:
                 )
 
             git_info = git_head_info(self.repo_path)
-            base_commit = git_info.get("head_short", "")
+            base_commit = git_info.get("head_full", "")
 
             for item in DEFAULT_INTENTS:
                 conn.execute(
@@ -659,8 +845,8 @@ class ForgeStore:
                     (fact_id, fact["intent_id"], fact["domain_id"], fact["title"], fact["body"]),
                 )
 
-            self._recompute_ready_states(conn, now)
             self._migrate_schema(conn)
+            self._recompute_ready_states(conn, now)
             return True
 
     def _has_cycle(self, conn: sqlite3.Connection, intent_id: str, new_deps: list[str]) -> bool:
@@ -669,6 +855,9 @@ class ForgeStore:
         for row in conn.execute("SELECT intent_id, depends_on_id FROM intent_deps"):
             adj.setdefault(row["intent_id"], []).append(row["depends_on_id"])
         adj[intent_id] = list(new_deps)
+        for child, parent in conn.execute("""SELECT id,parent_intent_id FROM intents
+                                           WHERE parent_intent_id!='' AND status!='superseded'"""):
+            adj.setdefault(parent, []).append(child)
 
         visited: set[str] = set()
         stack: list[str] = list(new_deps)
@@ -743,8 +932,11 @@ class ForgeStore:
             if cur_status not in ("queued", "ready"):
                 continue
             deps = deps_map.get(iid, [])
-            all_done = all(statuses.get(d) == "verified" for d in deps)
-            desired = "ready" if all_done else "queued"
+            configured = conn.execute("""SELECT gate_id, EXISTS(
+                SELECT 1 FROM intent_scopes WHERE intent_id=intents.id) FROM intents WHERE id=?""", (iid,)).fetchone()
+            all_done = (configured[0] in self.gate_registry and configured[1]
+                        and all(statuses.get(d) == "verified" for d in deps))
+            desired = "ready" if all_done and self.target_run_count(conn, iid) < 6 else "queued"
             if desired != cur_status:
                 conn.execute(
                     "UPDATE intents SET status = ?, updated_at = ? WHERE id = ?",
@@ -772,12 +964,32 @@ class ForgeStore:
         origin: str = "human",
         prompt_template: str | None = None,
         verify_cmd: str | None = None,
+        stage_id: str | None = None,
+        scopes: list[str] | None = None,
+        gate_id: str | None = None,
     ) -> dict[str, Any]:
+        if verify_cmd or parent_intent_id:
+            raise ValueError("Use a registered gate and typed Planner operations")
+        if gate_id is not None:
+            self.require_gate(gate_id)
+        milestone = stage_id or milestone
+        if status in {"verified", "running", "verifying", "awaiting_approval", "decomposed", "superseded"}:
+            raise ValueError("Status requires a controlled operation")
         if status is not None and status not in VALID_INTENT_STATUSES:
             raise ValueError(f"Invalid status: {status}")
         now = utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ensure_stage(conn, milestone, now)
             existing = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
+            if existing and (existing["status"] not in ("queued", "ready", "failed", "blocked")
+                             or existing["active_run_id"] or existing["parent_intent_id"] or conn.execute(
+                                 "SELECT 1 FROM intents WHERE parent_intent_id=?", (intent_id,)).fetchone()):
+                raise ValueError("Intent is not editable")
+            if depends_on is not None and any(not conn.execute(
+                "SELECT 1 FROM intents WHERE id=?", (dep,)).fetchone() for dep in depends_on
+            ):
+                raise ValueError("Unknown dependency")
             if depends_on is not None and self._has_cycle(conn, intent_id, depends_on):
                 raise ValueError(f"Dependency cycle detected for intent {intent_id}")
 
@@ -801,7 +1013,7 @@ class ForgeStore:
                         json.dumps(acceptance or [], ensure_ascii=False),
                         status or "queued",
                         worker_kind,
-                        git_info.get("head_short", ""),
+                        git_info.get("head_full", ""),
                         head_commit or "",
                         json.dumps(files_touched or [], ensure_ascii=False),
                         summary_fact or "",
@@ -854,6 +1066,12 @@ class ForgeStore:
                     ),
                 )
 
+            conn.execute("UPDATE intents SET stage_id=?, gate_id=? WHERE id=?", (
+                milestone, gate_id or (existing["gate_id"] if existing else "repo_checks"), intent_id))
+            if scopes is not None or existing is None:
+                defaults = conn.execute("SELECT owner_paths_json FROM domains WHERE id=?", (domain_id,)).fetchone()
+                self._write_scopes(conn, intent_id, scopes if scopes is not None else json.loads(defaults[0]))
+
             if depends_on is not None:
                 conn.execute("DELETE FROM intent_deps WHERE intent_id = ?", (intent_id,))
                 for dep_id in depends_on:
@@ -874,13 +1092,17 @@ class ForgeStore:
         head_commit: str | None = None,
         files_touched: list[str] | None = None,
     ) -> dict[str, Any]:
-        if status not in VALID_INTENT_STATUSES:
+        if status not in {"queued", "ready", "blocked", "failed"}:
             raise ValueError(f"Invalid status: {status}")
         now = utc_now_iso()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown intent: {intent_id}")
+            if (row["active_run_id"] or row["status"] in ("verifying", "verified", "decomposed", "superseded", "awaiting_approval")
+                    or self._has_pending_repair(conn, intent_id)):
+                raise ValueError("Intent state is owned by the controller")
             conn.execute(
                 """
                 UPDATE intents
@@ -903,6 +1125,30 @@ class ForgeStore:
             self._recompute_ready_states(conn, now)
         return self.get_intent_detail(intent_id)
 
+    transition_intent = set_intent_status
+
+    def _insert_fact(
+        self, conn: sqlite3.Connection, *, title: str, body: str, fact_type: str,
+        intent_id: str, domain_id: str = "", evidence_ref: str = "",
+    ) -> dict[str, Any]:
+        if fact_type not in VALID_FACT_TYPES:
+            raise ValueError(f"Invalid fact_type: {fact_type}")
+        fact_id = f"F-{uuid.uuid4().hex}"
+        now = utc_now_iso()
+        if intent_id and not domain_id:
+            row = conn.execute("SELECT domain_id FROM intents WHERE id=?", (intent_id,)).fetchone()
+            if row:
+                domain_id = row[0]
+        conn.execute("""INSERT INTO facts (id,intent_id,domain_id,fact_type,title,body,evidence_ref,created_at)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                     (fact_id, intent_id, domain_id, fact_type, title, body, evidence_ref, now))
+        conn.execute("""INSERT INTO traces_fts (kind,ref_id,intent_id,domain_id,title,body)
+                        VALUES ('fact',?,?,?,?,?)""",
+                     (fact_id, intent_id, domain_id, title, f"{body}\n{evidence_ref}".strip()))
+        return {"id": fact_id, "intent_id": intent_id, "domain_id": domain_id, "fact_type": fact_type,
+                "title": title, "body": body, "evidence_ref": evidence_ref, "created_at": now, "lifecycle": "active",
+                "resolved_at": None, "resolved_by_ref": None}
+
     def record_fact(
         self,
         *,
@@ -913,121 +1159,289 @@ class ForgeStore:
         domain_id: str = "",
         evidence_ref: str = "",
     ) -> dict[str, Any]:
-        if fact_type not in VALID_FACT_TYPES:
-            raise ValueError(f"Invalid fact_type: {fact_type}")
-        fact_id = f"F-{uuid.uuid4().hex[:8]}"
+        with self._connect() as conn:
+            return self._insert_fact(conn, title=title, body=body, fact_type=fact_type, intent_id=intent_id,
+                                     domain_id=domain_id, evidence_ref=evidence_ref)
+
+    def root_id(self, conn: sqlite3.Connection, intent_id: str) -> str:
+        seen: set[str] = set()
+        while intent_id not in seen:
+            seen.add(intent_id)
+            row = conn.execute("SELECT parent_intent_id FROM intents WHERE id=?", (intent_id,)).fetchone()
+            if row is None:
+                raise ValueError("Unknown intent")
+            predecessor = conn.execute(
+                "SELECT id FROM intents WHERE superseded_by=? ORDER BY id LIMIT 1", (intent_id,)).fetchone()
+            parent = row[0] or (predecessor[0] if predecessor else "")
+            if not parent:
+                return intent_id
+            intent_id = parent
+        raise ValueError("Intent lineage cycle")
+
+    def target_run_count(self, conn: sqlite3.Connection, intent_id: str) -> int:
+        root = self.root_id(conn, intent_id)
+        rows = conn.execute("SELECT intent_id, count(*) FROM worker_runs GROUP BY intent_id")
+        return sum(count for iid, count in rows if self.root_id(conn, iid) == root)
+
+    def _has_pending_repair(self, conn: sqlite3.Connection, intent_id: str) -> bool:
+        return conn.execute("""SELECT 1 FROM intents WHERE parent_intent_id=? AND relation_kind='repair'
+                               AND status NOT IN ('verified','superseded')""", (intent_id,)).fetchone() is not None
+
+    def claim_run(
+        self, intent_id: str, expected_revision: int, *, run_id: str | None = None,
+        worker_kind: str = "codex", model: str = "", mode: str = "worktree",
+        worktree_path: str = "", branch_name: str = "", base_sha: str = "",
+        target_ref: str = "", generation: int | None = None, command_preview: str = "", log_path: str = "",
+    ) -> str:
+        run_id = run_id or f"RUN-{uuid.uuid4().hex}"
         now = utc_now_iso()
         with self._connect() as conn:
-            if intent_id and not domain_id:
-                row = conn.execute("SELECT domain_id FROM intents WHERE id = ?", (intent_id,)).fetchone()
-                if row is not None:
-                    domain_id = str(row["domain_id"])
-            conn.execute(
-                """
-                INSERT INTO facts (id, intent_id, domain_id, fact_type, title, body, evidence_ref, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (fact_id, intent_id, domain_id, fact_type, title, body, evidence_ref, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO traces_fts (kind, ref_id, intent_id, domain_id, title, body)
-                VALUES ('fact', ?, ?, ?, ?, ?)
-                """,
-                (fact_id, intent_id, domain_id, title, f"{body}\n{evidence_ref}".strip()),
-            )
-        return {
-            "id": fact_id,
-            "intent_id": intent_id,
-            "domain_id": domain_id,
-            "fact_type": fact_type,
-            "title": title,
-            "body": body,
-            "evidence_ref": evidence_ref,
-            "created_at": now,
-        }
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
+            state = conn.execute("SELECT * FROM autopilot_state WHERE id=1").fetchone()
+            if generation is not None and (state["generation"] != generation or state["desired_state"] != "running"):
+                raise ValueError("Daemon no longer owns dispatch")
+            if not row or row["revision"] != expected_revision or row["status"] != "ready" or row["active_run_id"]:
+                raise ValueError("Intent is not claimable at the requested revision")
+            if self._has_pending_repair(conn, intent_id):
+                raise ValueError("Intent already has a pending repair")
+            if self.target_run_count(conn, intent_id) >= 6:
+                raise ValueError("Target run budget exhausted")
+            self.require_gate(row["gate_id"])
+            if not conn.execute("SELECT 1 FROM intent_scopes WHERE intent_id=?", (intent_id,)).fetchone():
+                raise ValueError("Intent scope is empty")
+            conn.execute("""INSERT INTO worker_runs
+                (id,intent_id,worker_kind,model,mode,worktree_path,command_preview,status,started_at,
+                 log_path,intent_revision,target_ref,base_sha,generation)
+                VALUES (?,?,?,?,?,?,?,'starting',?,?,?,?,?,?)""",
+                (run_id,intent_id,worker_kind,model,mode,worktree_path,command_preview,now,
+                 log_path,expected_revision,target_ref,base_sha,state["generation"]))
+            conn.execute("""UPDATE intents SET active_run_id=?,status='running',worker_kind=?,assigned_model=?,
+                worktree_path=?,branch_name=?,base_commit=?,candidate_sha='',candidate_base_sha='',
+                approved_candidate_sha='',pending_approval=0,updated_at=? WHERE id=?""",
+                (run_id,worker_kind,model,worktree_path,branch_name,base_sha,now,intent_id))
+        return run_id
+
+    def configure_run(self, run_id: str, path: str, branch: str, base: str, preview: str) -> None:
+        with self._connect() as conn:
+            claimed = conn.execute("""UPDATE worker_runs SET worktree_path=?,base_sha=?,command_preview=?
+                WHERE id=? AND status='starting' AND EXISTS (
+                    SELECT 1 FROM intents WHERE active_run_id=?)""", (path, base, preview, run_id, run_id)).rowcount
+            if not claimed:
+                raise ValueError("Worker run claim expired")
+            conn.execute("""UPDATE intents SET worktree_path=?,branch_name=?,base_commit=?
+                           WHERE active_run_id=?""", (path, branch, base, run_id))
+
+    def mark_run_started(self, run_id: str, pid: int) -> bool:
+        with self._connect() as conn:
+            changed = conn.execute("""UPDATE worker_runs SET status='running',pid=? WHERE id=?
+                AND (status='starting' OR (status='running' AND pid=?))
+                AND EXISTS (SELECT 1 FROM intents WHERE active_run_id=?)""", (pid, run_id, pid, run_id)).rowcount
+            return bool(changed)
 
     def create_worker_run(
-        self,
-        *,
-        run_id: str,
-        intent_id: str,
-        worker_kind: str,
-        model: str,
-        mode: str,
-        pid: int,
-        worktree_path: str,
-        branch_name: str,
-        base_commit: str,
-        command_preview: str,
-        log_path: str,
+        self, *, run_id: str, intent_id: str, worker_kind: str, model: str, mode: str,
+        pid: int, worktree_path: str, branch_name: str, base_commit: str,
+        command_preview: str, log_path: str,
     ) -> None:
-        now = utc_now_iso()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO worker_runs (
-                    id, intent_id, worker_kind, model, mode, pid, worktree_path,
-                    command_preview, status, started_at, log_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
-                """,
-                (run_id, intent_id, worker_kind, model, mode, pid, worktree_path, command_preview, now, log_path),
-            )
-            conn.execute(
-                """
-                UPDATE intents
-                SET status = 'running', worker_kind = ?, assigned_model = ?,
-                    worktree_path = ?, branch_name = ?, base_commit = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (worker_kind, model, worktree_path, branch_name, base_commit, now, intent_id),
-            )
+        self.claim_run(intent_id, self.get_intent_detail(intent_id)["revision"], run_id=run_id,
+                       worker_kind=worker_kind, model=model, mode=mode, worktree_path=worktree_path,
+                       branch_name=branch_name, base_sha=base_commit, command_preview=command_preview, log_path=log_path)
+        self.mark_run_started(run_id, pid)
 
-    def finish_worker_run(
-        self,
-        *,
-        run_id: str,
-        exit_code: int,
-        diff_stat: str,
-        stdout_tail: str,
-        full_trace_text: str,
-        head_commit: str = "",
+    def finish_run(
+        self, run_id: str, *, exit_code: int, diff_stat: str = "", stdout_tail: str = "",
+        full_trace_text: str = "", head_commit: str = "", candidate_sha: str = "", blocked: bool = False,
+        interrupted: bool = False,
     ) -> None:
         now = utc_now_iso()
-        run_status = "completed" if exit_code == 0 else "failed"
+        sha = candidate_sha or head_commit
+        run_status = "interrupted" if interrupted else "completed" if exit_code == 0 else "failed"
+        stdout_tail = redact_trace(stdout_tail)
+        diff_stat = redact_trace(diff_stat)
+        full_trace_text = redact_trace(full_trace_text)
         with self._connect() as conn:
-            row = conn.execute("SELECT intent_id, worker_kind FROM worker_runs WHERE id = ?", (run_id,)).fetchone()
-            if row is None:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""SELECT worker_runs.*, intents.domain_id, intents.title
+                FROM worker_runs JOIN intents ON intents.id=worker_runs.intent_id WHERE worker_runs.id=?""",
+                (run_id,)).fetchone()
+            if row is None or row["status"] not in ("starting", "running", "interrupted"):
                 return
-            intent_id = str(row["intent_id"])
-            intent_row = conn.execute("SELECT domain_id, title FROM intents WHERE id = ?", (intent_id,)).fetchone()
-            domain_id = str(intent_row["domain_id"]) if intent_row else ""
-            title = f"[{row['worker_kind']}] {intent_row['title']}" if intent_row else run_id
+            conn.execute("""UPDATE worker_runs SET status=?,exit_code=?,finished_at=?,diff_stat=?,stdout_tail=?,
+                            candidate_sha=? WHERE id=?""",
+                         (run_status, exit_code, now, diff_stat, stdout_tail, sha, run_id))
+            status = "blocked" if blocked else ("verifying" if exit_code == 0 and row["mode"] != "readonly"
+                                                else "failed" if exit_code else "ready")
+            conn.execute("""UPDATE intents SET status=?,active_run_id=NULL,head_commit=?,candidate_sha=?,
+                            last_error=?,updated_at=? WHERE id=? AND active_run_id=?""",
+                         (status, sha, sha, stdout_tail[-600:] if exit_code else "", now, row["intent_id"], run_id))
+            conn.execute("""INSERT INTO traces_fts (kind,ref_id,intent_id,domain_id,title,body)
+                            VALUES ('worker_run',?,?,?,?,?)""",
+                         (run_id, row["intent_id"], row["domain_id"], row["title"], full_trace_text[:24000]))
 
-            conn.execute(
-                """
-                UPDATE worker_runs
-                SET status = ?, exit_code = ?, finished_at = ?, diff_stat = ?, stdout_tail = ?
-                WHERE id = ?
-                """,
-                (run_status, exit_code, now, diff_stat, stdout_tail, run_id),
-            )
-            next_intent_status = "verifying" if exit_code == 0 else "failed"
-            conn.execute(
-                """
-                UPDATE intents
-                SET status = ?, head_commit = CASE WHEN ? != '' THEN ? ELSE head_commit END, updated_at = ?
-                WHERE id = ? AND status = 'running'
-                """,
-                (next_intent_status, head_commit, head_commit, now, intent_id),
-            )
-            conn.execute(
-                """
-                INSERT INTO traces_fts (kind, ref_id, intent_id, domain_id, title, body)
-                VALUES ('worker_run', ?, ?, ?, ?, ?)
-                """,
-                (run_id, intent_id, domain_id, title, full_trace_text[:24000]),
-            )
+    finish_worker_run = finish_run
+
+    def resolve_fact(self, fact_id: str, resolved_by_ref: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("""UPDATE facts SET lifecycle='resolved',resolved_at=?,resolved_by_ref=?
+                            WHERE id=? AND lifecycle='active' AND fact_type IN ('blocker','hint')""",
+                         (utc_now_iso(), resolved_by_ref, fact_id))
+            row = conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
+            if not row or row["fact_type"] not in ("blocker", "hint"):
+                raise ValueError("Expected a blocker or hint fact")
+            return dict(row)
+
+    def resolve_intent_blockers(self, intent_id: str, resolved_by_ref: str) -> None:
+        with self._connect() as conn:
+            self._resolve_blockers(conn, intent_id, resolved_by_ref)
+
+    def _resolve_blockers(self, conn: sqlite3.Connection, intent_id: str, ref: str) -> None:
+        conn.execute("""UPDATE facts SET lifecycle='resolved',resolved_at=?,resolved_by_ref=?
+                        WHERE intent_id=? AND lifecycle='active' AND fact_type IN ('blocker','hint')""",
+                     (utc_now_iso(), ref, intent_id))
+
+    def freeze_candidate(self, intent_id: str, revision: int, candidate: str, base: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            count = conn.execute("""UPDATE intents SET candidate_sha=?,candidate_base_sha=?,updated_at=?
+                WHERE id=? AND revision=? AND status='verifying'""",
+                (candidate, base, utc_now_iso(), intent_id, revision)).rowcount
+            if count != 1:
+                raise ValueError("Candidate revision changed")
+            conn.execute("""UPDATE worker_runs SET candidate_sha=? WHERE rowid=(
+                SELECT rowid FROM worker_runs WHERE intent_id=? ORDER BY rowid DESC LIMIT 1)""",
+                (candidate, intent_id))
+        return self.get_intent_detail(intent_id)
+
+    def await_approval(self, intent_id: str, revision: int, candidate: str, base: str) -> None:
+        with self._connect() as conn:
+            changed = conn.execute("""UPDATE intents SET status='awaiting_approval', pending_approval=1,
+                candidate_sha=?, candidate_base_sha=?, updated_at=? WHERE id=? AND revision=? AND status='verifying'""",
+                (candidate, base, utc_now_iso(), intent_id, revision)).rowcount
+            if not changed:
+                raise ValueError("Candidate revision changed")
+
+    def approve_candidate(self, intent_id: str, candidate_sha: str | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            changed = conn.execute("""UPDATE intents SET approved_candidate_sha=candidate_sha, pending_approval=0,
+                status='verifying', updated_at=? WHERE id=? AND status='awaiting_approval'
+                AND candidate_sha!='' AND candidate_sha=COALESCE(?,candidate_sha)""",
+                (utc_now_iso(), intent_id, candidate_sha)).rowcount
+            if not changed:
+                raise ValueError("No matching candidate awaiting approval")
+        return self.get_intent_detail(intent_id)
+
+    def prepare_integration(
+        self, intent_id: str, revision: int, candidate: str, target_ref: str, base: str,
+        integrated: str, gate_id: str, paths: list[str], generation: int | None = None,
+    ) -> str:
+        if not target_ref.startswith("refs/heads/") or any(
+            not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha) for sha in (candidate, base, integrated)
+        ):
+            raise ValueError("Publication requires a branch ref and full commit SHAs")
+        pending = uuid.uuid4().hex
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if generation is not None and not conn.execute(
+                "SELECT 1 FROM autopilot_state WHERE id=1 AND generation=?", (generation,)
+            ).fetchone():
+                raise ValueError("Daemon generation changed")
+            row = conn.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
+            if not row or row["revision"] != revision or row["status"] != "verifying" or row["gate_id"] != gate_id:
+                raise ValueError("Intent changed before publication")
+            if (not row["aggregate_child_id"] and row["candidate_sha"] != candidate) or row["pending_approval"]:
+                raise ValueError("Publication candidate is not eligible")
+            self.require_gate(gate_id)
+            conn.execute("""INSERT INTO pending_integrations VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?)""",
+                         (pending, intent_id, candidate, target_ref, base, integrated, now, now, revision,
+                          gate_id, json.dumps(paths)))
+        return pending
+
+    @contextmanager
+    def publication_guard(self, pending_id: str, generation: int | None) -> Iterator[bool]:
+        """Hold the SQLite writer lock across the reference CAS so takeover cannot straddle it."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute("SELECT 1 FROM pending_integrations WHERE id=? AND status='pending'",
+                                   (pending_id,)).fetchone()
+            current = conn.execute("SELECT generation FROM autopilot_state WHERE id=1").fetchone()[0]
+            yield bool(pending and (generation is None or generation == current))
+
+    def pending_integrations(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM pending_integrations WHERE status='pending'")]
+
+    def abort_integration(self, pending_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE pending_integrations SET status='aborted',updated_at=? WHERE id=? AND status='pending'",
+                         (utc_now_iso(), pending_id))
+
+    def commit_integration(self, pending_id: str) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute("SELECT * FROM pending_integrations WHERE id=?", (pending_id,)).fetchone()
+            if not pending or pending["status"] != "pending":
+                return
+            target = subprocess.run(["git", "-C", str(self.repo_path), "rev-parse", "--verify", pending["target_ref"]],
+                                    capture_output=True, text=True, check=False)
+            if target.returncode:
+                raise ValueError("Target ref cannot be resolved")
+            head = target.stdout.strip()
+            if head != pending["target_new_sha"]:
+                history = subprocess.run(
+                    ["git", "-C", str(self.repo_path), "rev-list", "--first-parent", head,
+                     f"^{pending['target_base_sha']}"], capture_output=True, text=True, check=False)
+                if history.returncode or pending["target_new_sha"] not in history.stdout.splitlines():
+                    raise ValueError("Prepared integration is absent from target history")
+            iid = pending["intent_id"]
+            changed = conn.execute("""UPDATE intents SET status='verified',verification_source='gate',
+                head_commit=?,candidate_sha=?,files_touched_json=?,pending_approval=0,summary_fact=?,updated_at=?
+                WHERE id=? AND status='verifying' AND revision=? AND gate_id=?""",
+                (pending["target_new_sha"], pending["candidate_sha"], pending["paths_json"],
+                 f"Gate {pending['gate_id']} passed at {pending['target_new_sha']}", now,
+                 iid, pending["intent_revision"], pending["gate_id"])).rowcount
+            if not changed:
+                raise ValueError("Prepared intent revision changed")
+            conn.execute("INSERT INTO gate_receipts VALUES (?,?,?,?,?,?,'passed',?,?,?)",
+                         (pending_id, iid, pending["intent_revision"], pending["candidate_sha"],
+                          pending["target_base_sha"], pending["gate_id"], f"integration:{pending_id}",
+                          pending["target_new_sha"], now))
+            conn.execute("UPDATE pending_integrations SET status='committed',updated_at=? WHERE id=?", (now, pending_id))
+            evidence = f"gate_receipt:{pending_id}"
+            self._resolve_blockers(conn, iid, evidence)
+            self._insert_fact(conn, title=f"{iid} passed {pending['gate_id']}",
+                              body=f"Integrated SHA {pending['target_new_sha']}", fact_type="test_proof",
+                              intent_id=iid, evidence_ref=evidence)
+            child = conn.execute("SELECT parent_intent_id,relation_kind FROM intents WHERE id=?", (iid,)).fetchone()
+            if child["relation_kind"] == "repair":
+                conn.execute("""UPDATE intents SET status='verifying',aggregate_child_id=?,updated_at=?
+                                WHERE id=? AND status IN ('blocked','failed') AND active_run_id IS NULL""",
+                             (iid, now, child["parent_intent_id"]))
+            if child["relation_kind"] == "subtask":
+                conn.execute("""UPDATE intents SET status='verifying',aggregate_child_id=?,updated_at=?
+                    WHERE id=? AND status='decomposed' AND NOT EXISTS (
+                        SELECT 1 FROM intents WHERE parent_intent_id=? AND relation_kind='subtask'
+                        AND status!='verified' AND NOT (
+                            status='superseded' AND EXISTS (SELECT 1 FROM intents AS replacement
+                                WHERE replacement.id=intents.superseded_by AND replacement.status='verified')
+                        ))""",
+                    (iid, now, child["parent_intent_id"], child["parent_intent_id"]))
+            self._recompute_ready_states(conn, now)
+
+    def block_verification(self, intent_id: str, revision: int, error: str, *, candidate: str = "",
+                           base: str = "") -> bool:
+        with self._connect() as conn:
+            changed = conn.execute("""UPDATE intents SET status='blocked',last_error=?,updated_at=?,
+                candidate_sha=CASE WHEN ?!='' THEN ? ELSE candidate_sha END,
+                candidate_base_sha=CASE WHEN ?!='' THEN ? ELSE candidate_base_sha END
+                WHERE id=? AND revision=? AND status='verifying' AND NOT EXISTS (
+                    SELECT 1 FROM pending_integrations WHERE intent_id=? AND status='pending')""",
+                (error, utc_now_iso(), candidate, candidate, base, base, intent_id, revision, intent_id)).rowcount
+            if changed:
+                self._insert_fact(conn, title=f"{intent_id} verification blocked", body=error,
+                                  fact_type="blocker", intent_id=intent_id)
+            return bool(changed)
 
     def search_traces(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         clean_q = query.strip()
@@ -1076,18 +1490,23 @@ class ForgeStore:
             runs = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM worker_runs WHERE intent_id = ? ORDER BY started_at DESC LIMIT 8",
+                    "SELECT * FROM worker_runs WHERE intent_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 8",
                     (intent_id,),
                 )
             ]
             facts = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM facts WHERE intent_id = ? ORDER BY created_at DESC LIMIT 12",
+                    "SELECT * FROM facts WHERE intent_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 12",
                     (intent_id,),
                 )
             ]
+            scopes = [r[0] for r in conn.execute(
+                "SELECT repo_relative_path FROM intent_scopes WHERE intent_id=? ORDER BY 1", (intent_id,))]
+            receipts = [dict(r) for r in conn.execute("SELECT * FROM gate_receipts WHERE intent_id=? ORDER BY rowid", (intent_id,))]
         data = dict(row)
+        data["scopes"] = scopes
+        data["receipts"] = receipts
         data["acceptance"] = json.loads(data.pop("acceptance_json"))
         data["files_touched"] = json.loads(data.pop("files_touched_json"))
         data["depends_on"] = deps
@@ -1121,11 +1540,15 @@ class ForgeStore:
         prompt_append: str = "",
         verify_cmd: str | None = None,
     ) -> dict[str, Any]:
+        if verify_cmd:
+            raise ValueError("Use a registered gate")
         now = utc_now_iso()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown intent: {intent_id}")
+            if row["status"] not in ("queued", "ready", "failed", "blocked"):
+                raise ValueError("Intent is not editable")
             new_prompt = str(row["prompt_template"] or "")
             append_clean = prompt_append.strip()
             if append_clean and append_clean not in new_prompt:
@@ -1171,8 +1594,11 @@ class ForgeStore:
             row = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown intent: {intent_id}")
-            if row["status"] == "verified":
-                return self.get_intent_detail(intent_id)
+            if (row["status"] not in ("blocked", "failed") or row["active_run_id"]
+                    or self._has_pending_repair(conn, intent_id)):
+                raise ValueError("Intent cannot be requeued")
+            if self.target_run_count(conn, intent_id) >= 6:
+                raise ValueError("Target run budget exhausted")
             next_retry = 0 if reset_retries else int(row["retry_count"])
             next_err = "" if clear_error else str(row["last_error"] or "")
             next_model = escalate_model or str(row["assigned_model"] or "")
@@ -1183,6 +1609,7 @@ class ForgeStore:
                     retry_count = ?,
                     last_error = ?,
                     assigned_model = ?,
+                    aggregate_child_id = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -1290,7 +1717,36 @@ class ForgeStore:
         self._coverage_cache[cache_key] = (now_mono, result)
         return dict(result)
 
-    def update_autopilot_state(self, **fields: Any) -> dict[str, Any]:
+    def claim_daemon(
+        self, running_revision: str, *, mode: str, target_milestone: str, target_branch: str,
+        max_parallel: int, max_retries: int,
+    ) -> int:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""UPDATE autopilot_state SET generation=generation+1,desired_state='running',
+                running_revision=?,status='running',pid=0,started_at=?,updated_at=?,
+                mode=?,target_milestone=?,target_branch=?,max_parallel=?,max_retries=? WHERE id=1""",
+                (running_revision, utc_now_iso(), utc_now_iso(), mode, target_milestone,
+                 target_branch, max_parallel, max_retries))
+            return int(conn.execute("SELECT generation FROM autopilot_state WHERE id=1").fetchone()[0])
+
+    def register_daemon_pid(self, generation: int, pid: int) -> None:
+        with self._connect() as conn:
+            conn.execute("""UPDATE autopilot_state SET pid=? WHERE id=1 AND generation=? AND pid=0
+                            AND status='running' AND desired_state='running'""", (pid, generation))
+
+    def clear_daemon_pid(self, generation: int) -> None:
+        with self._connect() as conn:
+            conn.execute("""UPDATE autopilot_state SET pid=0,
+                            status=CASE WHEN status IN ('running','pausing') THEN 'paused' ELSE status END
+                            WHERE id=1 AND generation=?""", (generation,))
+
+    def pause_daemon(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("UPDATE autopilot_state SET desired_state='paused', updated_at=? WHERE id=1", (utc_now_iso(),))
+            return dict(conn.execute("SELECT * FROM autopilot_state WHERE id=1").fetchone())
+
+    def update_autopilot_state(self, *, generation: int | None = None, **fields: Any) -> dict[str, Any]:
         allowed = {
             "status",
             "mode",
@@ -1307,18 +1763,25 @@ class ForgeStore:
         cols = ", ".join(f"{k} = ?" for k in updates)
         vals = list(updates.values())
         with self._connect() as conn:
-            conn.execute(f"UPDATE autopilot_state SET {cols} WHERE id = 1", vals)
+            if generation is not None and fields.get("status") == "running":
+                conn.execute(f"UPDATE autopilot_state SET {cols} WHERE id=1 AND generation=? AND desired_state='running'",
+                             [*vals, generation])
+            else:
+                conn.execute(f"UPDATE autopilot_state SET {cols} WHERE id=1 AND generation=COALESCE(?,generation)",
+                             [*vals, generation])
             row = conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone()
             return dict(row)
 
     def record_retry_or_block(self, intent_id: str, error_summary: str, max_retries: int) -> str:
         now = utc_now_iso()
         with self._connect() as conn:
-            row = conn.execute("SELECT retry_count FROM intents WHERE id = ?", (intent_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT retry_count FROM intents WHERE id = ? AND status='failed'", (intent_id,)).fetchone()
             if row is None:
                 return "failed"
             next_retry = int(row["retry_count"]) + 1
-            next_status = "ready" if next_retry <= max_retries else "blocked"
+            next_status = ("queued" if next_retry <= max_retries and self.target_run_count(conn, intent_id) < 6
+                           and not self._has_pending_repair(conn, intent_id) else "blocked")
             conn.execute(
                 """
                 UPDATE intents
@@ -1327,7 +1790,8 @@ class ForgeStore:
                 """,
                 (next_retry, error_summary[:2000], next_status, now, intent_id),
             )
-            return next_status
+            self._recompute_ready_states(conn, now)
+            return str(conn.execute("SELECT status FROM intents WHERE id=?", (intent_id,)).fetchone()[0])
 
     def get_upstream_facts(self, intent_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -1342,8 +1806,8 @@ class ForgeStore:
                 f"""
                 SELECT id, intent_id, domain_id, fact_type, title, body, evidence_ref
                 FROM facts
-                WHERE intent_id IN ({placeholders})
-                ORDER BY created_at DESC LIMIT 12
+                WHERE intent_id IN ({placeholders}) AND lifecycle='active'
+                ORDER BY created_at DESC, rowid DESC LIMIT 12
                 """,
                 dep_ids,
             ).fetchall()
@@ -1358,6 +1822,18 @@ class ForgeStore:
         include_git_info: bool = True,
     ) -> dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN")
+            state = dict(conn.execute("SELECT * FROM autopilot_state WHERE id=1").fetchone())
+            stages = [dict(r) for r in conn.execute("SELECT * FROM stages ORDER BY sort_order,id")]
+            scopes_by_intent: dict[str, list[str]] = {}
+            for iid, path in conn.execute("SELECT * FROM intent_scopes ORDER BY repo_relative_path"):
+                scopes_by_intent.setdefault(iid, []).append(path)
+            active_blockers = [dict(r) for r in conn.execute(
+                "SELECT * FROM facts WHERE lifecycle='active' AND fact_type='blocker' ORDER BY created_at,id")]
+            receipts = [dict(r) for r in conn.execute("SELECT * FROM gate_receipts")]
+            fact_count = conn.execute("SELECT count(*) FROM facts").fetchone()[0]
+            legacy_proofs = conn.execute("""SELECT id,intent_id FROM facts WHERE fact_type='test_proof'
+                                            AND intent_id!='' AND evidence_ref NOT LIKE 'gate_receipt:%'""").fetchall()
             domains_raw = [dict(r) for r in conn.execute("SELECT * FROM domains ORDER BY id")]
             intents_raw = [dict(r) for r in conn.execute("SELECT * FROM intents ORDER BY milestone, id")]
             edges = [
@@ -1366,7 +1842,7 @@ class ForgeStore:
             ]
             facts = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM facts ORDER BY created_at DESC LIMIT 20")
+                for r in conn.execute("SELECT * FROM facts ORDER BY created_at DESC, rowid DESC LIMIT 20")
             ]
             runs = [
                 dict(r)
@@ -1380,6 +1856,14 @@ class ForgeStore:
                 )
             ]
 
+            digests = [
+                {
+                    **dict(r),
+                    "member_intent_ids": json.loads(r["member_intent_ids_json"]),
+                }
+                for r in conn.execute("SELECT * FROM digests WHERE active = 1 ORDER BY milestone")
+            ]
+
         intents: list[dict[str, Any]] = []
         domain_counts: dict[str, dict[str, int]] = {}
         status_totals: dict[str, int] = {k: 0 for k in VALID_INTENT_STATUSES}
@@ -1387,6 +1871,7 @@ class ForgeStore:
             item = dict(r)
             item["acceptance"] = json.loads(item.pop("acceptance_json"))
             item["files_touched"] = json.loads(item.pop("files_touched_json"))
+            item["scopes"] = scopes_by_intent.get(item["id"], [])
             item["depends_on"] = [e["from"] for e in edges if e["to"] == item["id"]]
             status_totals[item["status"]] = status_totals.get(item["status"], 0) + 1
             dc = domain_counts.setdefault(
@@ -1420,15 +1905,38 @@ class ForgeStore:
                 }
             )
 
-        with self._connect() as conn:
-            digests = [
-                {
-                    **dict(r),
-                    "member_intent_ids": json.loads(r["member_intent_ids_json"]),
-                }
-                for r in conn.execute("SELECT * FROM digests WHERE active = 1 ORDER BY milestone")
-            ]
+        typed_edges: list[dict[str, str]] = []
 
+        def edge(source: str, target: str, kind: str) -> None:
+            typed_edges.append({"id": json.dumps([kind, source, target]), "from": source, "to": target, "kind": kind})
+
+        for stage in stages:
+            members = [item for item in intents_raw if item["stage_id"] == stage["id"]]
+            counts = {status: sum(item["status"] == status for item in members) for status in sorted(VALID_INTENT_STATUSES)}
+            counts["total"] = len(members)
+            stage["counts"] = counts
+            stage["member_intent_ids"] = [item["id"] for item in members]
+            relevant = [item for item in members if item["status"] != "superseded"]
+            stage["status"] = ("verified" if relevant and all(item["status"] == "verified" for item in relevant)
+                               else "active" if any(item["status"] != "queued" for item in relevant) else "pending")
+        for item in intents_raw:
+            edge(item["stage_id"], item["id"], "contains")
+            if item["parent_intent_id"]:
+                if item["relation_kind"] == "repair":
+                    edge(item["id"], item["parent_intent_id"], "repairs")
+                else:
+                    edge(item["parent_intent_id"], item["id"], "decomposes")
+            if item["superseded_by"]:
+                edge(item["superseded_by"], item["id"], "supersedes")
+        for dep in edges:
+            edge(dep["from"], dep["to"], "depends")
+        for blocker in active_blockers:
+            if blocker["intent_id"]:
+                edge(blocker["id"], blocker["intent_id"], "blocks")
+        for receipt in receipts:
+            edge(receipt["id"], receipt["intent_id"], "proves")
+        for proof in legacy_proofs:
+            edge(proof["id"], proof["intent_id"], "proves")
         return {
             "generated_at": utc_now_iso(),
             "repo": git_head_info(self.repo_path) if include_git_info else {"repo": str(self.repo_path), "branch": "main", "head_short": ""},
@@ -1439,7 +1947,7 @@ class ForgeStore:
                 "ready": status_totals.get("ready", 0),
                 "verifying": status_totals.get("verifying", 0),
                 "blocked": status_totals.get("blocked", 0) + status_totals.get("failed", 0),
-                "total_facts": len(facts),
+                "total_facts": fact_count,
             },
             "filters": {"domain_id": domain_id or "", "milestone": milestone or ""},
             "domains": domains,
@@ -1447,8 +1955,14 @@ class ForgeStore:
             "edges": edges,
             "digests": digests,
             "recent_facts": facts,
+            "facts": facts,
+            "gate_receipts": receipts,
+            "graph_revision": state["graph_revision"],
+            "stages": stages,
+            "typed_edges": typed_edges,
+            "active_blockers": active_blockers,
             "recent_runs": runs,
-            "autopilot": self.get_autopilot_state(),
+            "autopilot": state,
         }
 
     def get_planner_brief(self) -> dict[str, Any]:

@@ -6,6 +6,7 @@ Every worker run pins base_commit and streams logs to .local-state/logs/<run_id>
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -15,14 +16,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from store import ForgeStore, git_head_info
+from store import ForgeStore
 
 DEFAULT_WORKTREE_ROOT = Path("/home/ayin/Worktrees/AyinOS")
 SHARED_DOC_FILES: frozenset[str] = frozenset({"CHANGELOG.md", "docs/project/status.md"})
 
 
 def _git_wt(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(cwd), *args],
+                          capture_output=True, text=True, check=False, env=toolchain_env(), timeout=90)
 
 
 def cleanup_worktree(repo_path: Path, wt_path: Path | str | None, branch_name: str = "") -> None:
@@ -35,58 +37,36 @@ def cleanup_worktree(repo_path: Path, wt_path: Path | str | None, branch_name: s
         _git_wt(repo_path, "branch", "-D", branch_name)
 
 
-def _sync_existing_worktree(repo_path: Path, wt_path: Path, target_branch: str = "main") -> str:
-    """Rebase a clean reused worktree onto target_branch; reset if stale branch only touched shared docs."""
-    head_info = git_head_info(repo_path)
-    main_head = head_info.get("head_short", "")
-    if not target_branch:
-        return git_head_info(wt_path).get("head_short", main_head)
+def toolchain_env(*, worker: bool = False) -> dict[str, str]:
+    keys = ("PATH", "LANG", "LC_ALL", "TZ")
+    if worker:
+        keys += ("HOME", "USER", "LOGNAME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    env["PATH"] = "/snap/go/current/bin:" + env.get("PATH", os.defpath)
+    env["GOCACHE"] = "/tmp/ayinos-go-cache"
+    env["GOTOOLCHAIN"] = "local"
+    if not worker:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return env
 
-    # Verify target_branch ref exists
-    if _git_wt(repo_path, "rev-parse", "--verify", target_branch).returncode != 0:
-        return git_head_info(wt_path).get("head_short", main_head)
 
-    # Check whether target_branch is already an ancestor of worktree HEAD
-    is_anc = _git_wt(wt_path, "merge-base", "--is-ancestor", target_branch, "HEAD")
-    if is_anc.returncode == 0:
-        mb = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()[:7]
-        return mb or main_head
+def resolve_commit(repo_path: Path, ref: str) -> str:
+    proc = _git_wt(repo_path, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    sha = proc.stdout.strip()
+    if proc.returncode or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
+        raise ValueError("Cannot resolve Git commit")
+    return sha
 
-    # Worktree is behind target_branch. Check dirty state first.
-    dirty = _git_wt(wt_path, "status", "--porcelain").stdout.strip()
-    if dirty:
-        mb = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()[:7]
-        return mb or git_head_info(wt_path).get("head_short", main_head)
 
-    # Count commits strictly ahead of target_branch
-    ahead_list = [
-        c.strip()
-        for c in _git_wt(wt_path, "rev-list", f"{target_branch}..HEAD").stdout.splitlines()
-        if c.strip()
-    ]
-    if not ahead_list:
-        _git_wt(wt_path, "reset", "--hard", target_branch)
-        return main_head
-
-    # Attempt clean rebase onto latest target_branch
-    rb = _git_wt(wt_path, "rebase", target_branch)
-    if rb.returncode == 0:
-        return main_head
-
-    # Rebase conflicted: abort and check if stale commits ONLY touched shared doc files
-    _git_wt(wt_path, "rebase", "--abort")
-    mb_full = _git_wt(wt_path, "merge-base", target_branch, "HEAD").stdout.strip()
-    diff_range = f"{mb_full}..HEAD" if mb_full else f"{target_branch}..HEAD"
-    touched = {
-        f.strip()
-        for f in _git_wt(wt_path, "diff", "--name-only", diff_range).stdout.splitlines()
-        if f.strip()
-    }
-    if not touched or touched.issubset(SHARED_DOC_FILES):
-        _git_wt(wt_path, "reset", "--hard", target_branch)
-        return main_head
-
-    return mb_full[:7] if mb_full else git_head_info(wt_path).get("head_short", main_head)
+def worktree_identity(repo_path: Path, worktree: Path, branch: str) -> bool:
+    git_dirs = [_git_wt(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                for path in (repo_path, worktree)]
+    top = _git_wt(worktree, "rev-parse", "--show-toplevel")
+    ref = _git_wt(worktree, "symbolic-ref", "-q", "HEAD")
+    return (not any(proc.returncode for proc in [*git_dirs, top, ref])
+            and Path(git_dirs[0].stdout.strip()).resolve() == Path(git_dirs[1].stdout.strip()).resolve()
+            and Path(top.stdout.strip()).resolve() == worktree.resolve()
+            and ref.stdout.strip() == f"refs/heads/{branch}")
 
 
 def slugify(value: str) -> str:
@@ -111,39 +91,38 @@ def ensure_worktree(
     worktree_root: Path = DEFAULT_WORKTREE_ROOT,
     *,
     target_branch: str = "main",
+    frozen_base_sha: str = "",
 ) -> tuple[Path, str, str]:
-    """Create or reuse an isolated Git Worktree synced to latest target_branch HEAD."""
+    """Create or reuse a registered, clean worktree pinned to the intended full baseline."""
     worktree_root.mkdir(parents=True, exist_ok=True)
-    slug = slugify(f"{domain_id}-{intent_id}")
+    identity = hashlib.sha256(f"{repo_path.resolve()}\0{domain_id}\0{intent_id}".encode()).hexdigest()[:16]
+    slug = f"{slugify(f'{domain_id}-{intent_id}')}-{identity}"
     wt_path = worktree_root / slug
     branch_name = f"forge/{slug}"
-    head = git_head_info(repo_path).get("head_short", "")
-
-    if wt_path.exists() and (wt_path / ".git").exists():
-        base = _sync_existing_worktree(repo_path, wt_path, target_branch=target_branch)
-        return wt_path, branch_name, base
-
-    # Check if branch exists already
-    branch_check = subprocess.run(
-        ["git", "-C", str(repo_path), "show-ref", "--verify", f"refs/heads/{branch_name}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if branch_check.returncode == 0:
-        cmd = ["git", "-C", str(repo_path), "worktree", "add", str(wt_path), branch_name]
-        reused = True
+    base = resolve_commit(repo_path, frozen_base_sha or f"refs/heads/{target_branch}")
+    if frozen_base_sha and frozen_base_sha != base:
+        raise ValueError("Frozen worktree base must be a full commit SHA")
+    if wt_path.exists():
+        if not worktree_identity(repo_path, wt_path, branch_name):
+            raise ValueError("Worktree repository or branch does not match intent")
+        dirty = _git_wt(wt_path, "status", "--porcelain")
+        if dirty.returncode or dirty.stdout:
+            raise ValueError("Worktree has local changes")
     else:
-        cmd = ["git", "-C", str(repo_path), "worktree", "add", "-b", branch_name, str(wt_path), "HEAD"]
-        reused = False
-
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to create worktree {wt_path}: {res.stderr.strip()}")
-    if reused:
-        base = _sync_existing_worktree(repo_path, wt_path, target_branch=target_branch)
-        return wt_path, branch_name, base
-    return wt_path, branch_name, head
+        ref = _git_wt(repo_path, "show-ref", "--verify", f"refs/heads/{branch_name}")
+        args = ([str(wt_path), branch_name] if ref.returncode == 0
+                else ["-b", branch_name, str(wt_path), base])
+        if _git_wt(repo_path, "worktree", "add", *args).returncode:
+            raise ValueError("Unable to create intent worktree")
+    head = resolve_commit(wt_path, "HEAD")
+    if _git_wt(wt_path, "merge-base", "--is-ancestor", base, head).returncode:
+        if frozen_base_sha:
+            raise ValueError("Existing worktree diverges from frozen base")
+        rebase = _git_wt(wt_path, "-c", "core.hooksPath=/dev/null", "rebase", base)
+        if rebase.returncode:
+            _git_wt(wt_path, "rebase", "--abort")
+            raise ValueError("Worktree rebase conflicts with the target baseline")
+    return wt_path, branch_name, base
 
 
 def build_worker_command(
@@ -167,8 +146,6 @@ def build_worker_command(
             "-C",
             str(work_dir),
         ]
-        if not read_only and git_common_dir is not None and git_common_dir.exists():
-            cmd.extend(["--add-dir", str(git_common_dir)])
         if model:
             cmd.extend(["-m", model])
         cmd.append("-")
@@ -185,8 +162,6 @@ def build_worker_command(
             "--permission-mode",
             perm,
         ]
-        if not read_only and git_common_dir is not None and git_common_dir.exists():
-            cmd.extend(["--add-dir", str(git_common_dir)])
         cmd.append("-")
         return cmd
     raise ValueError(f"Unsupported worker_kind: {worker_kind}")
@@ -203,95 +178,96 @@ def dispatch_worker(
     read_only: bool = False,
     detached: bool = True,
     worktree_root: Path = DEFAULT_WORKTREE_ROOT,
+    generation: int | None = None,
 ) -> dict[str, Any]:
     """Dispatch a scoped worker in a detached wrapper subprocess that updates forge.db upon exit."""
     detail = store.get_intent_detail(intent_id)
     domain_id = str(detail["domain_id"])
-    run_id = f"RUN-{uuid.uuid4().hex[:8]}"
+    run_id = f"RUN-{uuid.uuid4().hex}"
 
     logs_dir = store.db_path.parent / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = logs_dir / f"{run_id}.prompt.txt"
     log_path = logs_dir / f"{run_id}.log"
 
-    if use_worktree and not read_only:
-        work_dir, branch_name, base_commit = ensure_worktree(
-            store.repo_path, domain_id, intent_id, worktree_root=worktree_root
+    if not (use_worktree or read_only):
+        raise ValueError("Writable workers require an isolated worktree")
+    if worker_kind not in ("codex", "dsh"):
+        raise ValueError("Unsupported worker kind")
+    mode = "readonly" if read_only else "worktree"
+    target_branch = store.get_autopilot_state()["target_branch"]
+    store.claim_run(intent_id, detail["revision"], run_id=run_id, worker_kind=worker_kind, model=model,
+                    mode=mode, target_ref=f"refs/heads/{target_branch}", generation=generation, log_path=str(log_path))
+    try:
+        if read_only:
+            work_dir = store.repo_path
+            branch_name = ""
+            base_commit = resolve_commit(store.repo_path, "HEAD")
+        else:
+            work_dir, branch_name, base_commit = ensure_worktree(
+                store.repo_path, domain_id, intent_id, worktree_root=worktree_root, target_branch=target_branch,
+                frozen_base_sha=detail["frozen_base_sha"])
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        message = str(exc) if isinstance(exc, ValueError) else f"Worktree setup failed ({type(exc).__name__})"
+        store.finish_run(run_id, exit_code=1, stdout_tail=message, blocked=True)
+        store.record_fact(title=f"{intent_id} worktree blocked", body=message, fact_type="blocker", intent_id=intent_id)
+        raise
+
+    try:
+        wrapped_prompt = (
+            f"[Ayin Forge Worker Run: {run_id} | Intent: {intent_id} ({detail['title']}) | "
+            f"Domain: {domain_id} | Base Commit: {base_commit}]\n"
+            f"Allowed paths: {detail['scopes']}\n"
+            f"Goal: {detail['goal']}\n"
+            f"Acceptance Criteria:\n"
+            + "\n".join(f"- {c}" for c in detail["acceptance"])
+            + "\n\nTask Instructions:\n"
+            + prompt.strip()
+            + "\n"
         )
-        mode = "worktree"
-    else:
-        work_dir = store.repo_path
-        branch_name = git_head_info(store.repo_path).get("branch", "main")
-        base_commit = git_head_info(store.repo_path).get("head_short", "")
-        mode = "readonly" if read_only else "repo"
+        prompt_path.write_text(wrapped_prompt, encoding="utf-8")
 
-    wrapped_prompt = (
-        f"[Ayin Forge Worker Run: {run_id} | Intent: {intent_id} ({detail['title']}) | "
-        f"Domain: {domain_id} | Base Commit: {base_commit}]\n"
-        f"Goal: {detail['goal']}\n"
-        f"Acceptance Criteria:\n"
-        + "\n".join(f"- {c}" for c in detail["acceptance"])
-        + "\n\nTask Instructions:\n"
-        + prompt.strip()
-        + "\n"
-    )
-    prompt_path.write_text(wrapped_prompt, encoding="utf-8")
+        cmd = build_worker_command(
+            worker_kind, work_dir, prompt_path, model=model, read_only=read_only
+        )
+        cmd_preview = " ".join(cmd[:10]) + (" ..." if len(cmd) > 10 else "")
 
-    git_common = store.repo_path / ".git"
-    cmd = build_worker_command(
-        worker_kind, work_dir, prompt_path, model=model, read_only=read_only, git_common_dir=git_common
-    )
-    cmd_preview = " ".join(cmd[:10]) + (" ..." if len(cmd) > 10 else "")
+        runner_script = Path(__file__).resolve()
+        wrapper_cmd = [
+            sys.executable,
+            str(runner_script),
+            "--internal-run",
+            "--db",
+            str(store.db_path),
+            "--repo",
+            str(store.repo_path),
+            "--run-id",
+            run_id,
+            "--worker-kind",
+            worker_kind,
+            "--work-dir",
+            str(work_dir),
+            "--prompt-file",
+            str(prompt_path),
+            "--log-file",
+            str(log_path),
+            "--model",
+            model,
+            "--read-only" if read_only else "--writable",
+        ]
 
-    runner_script = Path(__file__).resolve()
-    wrapper_cmd = [
-        sys.executable,
-        str(runner_script),
-        "--internal-run",
-        "--db",
-        str(store.db_path),
-        "--repo",
-        str(store.repo_path),
-        "--run-id",
-        run_id,
-        "--worker-kind",
-        worker_kind,
-        "--work-dir",
-        str(work_dir),
-        "--prompt-file",
-        str(prompt_path),
-        "--log-file",
-        str(log_path),
-        "--model",
-        model,
-        "--read-only" if read_only else "--writable",
-    ]
-
-    if detached:
+        store.configure_run(run_id, str(work_dir), branch_name, base_commit, cmd_preview)
         proc = subprocess.Popen(
-            wrapper_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            wrapper_cmd, env=toolchain_env(worker=True),
+            stdout=subprocess.DEVNULL if detached else None,
+            stderr=subprocess.DEVNULL if detached else None,
+            start_new_session=detached,
         )
-        pid = proc.pid
-    else:
-        proc = subprocess.Popen(wrapper_cmd)
-        pid = proc.pid
-
-    store.create_worker_run(
-        run_id=run_id,
-        intent_id=intent_id,
-        worker_kind=worker_kind,
-        model=model,
-        mode=mode,
-        pid=pid,
-        worktree_path=str(work_dir),
-        branch_name=branch_name,
-        base_commit=base_commit,
-        command_preview=cmd_preview,
-        log_path=str(log_path),
-    )
+    except (OSError, ValueError) as exc:
+        store.finish_run(run_id, exit_code=127, stdout_tail=f"Worker launch failed ({type(exc).__name__})")
+        raise
+    pid = proc.pid
+    store.mark_run_started(run_id, pid)
 
     if not detached:
         proc.wait()
@@ -338,15 +314,17 @@ def _execute_internal_run(args: list[str]) -> int:
         prompt_file,
         model=ns.model,
         read_only=ns.read_only,
-        git_common_dir=repo_path / ".git",
     )
 
+    if not store.mark_run_started(ns.run_id, os.getpid()):
+        return 1
     exit_code = 1
     try:
         with prompt_file.open("r", encoding="utf-8") as fin, log_file.open("w", encoding="utf-8") as fout:
             proc = subprocess.run(
                 cmd,
                 cwd=str(work_dir),
+                env=toolchain_env(worker=True),
                 stdin=fin,
                 stdout=fout,
                 stderr=subprocess.STDOUT,
@@ -367,7 +345,11 @@ def _execute_internal_run(args: list[str]) -> int:
         check=False,
     )
     diff_stat = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
-    head_commit = git_head_info(work_dir).get("head_short", "")
+    try:
+        head_commit = resolve_commit(work_dir, "HEAD")
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        head_commit = ""
+        exit_code = exit_code or 1
 
     store.finish_worker_run(
         run_id=ns.run_id,
