@@ -8,14 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 type Source struct {
@@ -67,36 +65,6 @@ var uuid7 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab]
 var hash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var ErrConflict = errors.New("immutable event conflict")
 
-func Open(path, root, domain string) (*Store, error) {
-	if path == "" || path == ":memory:" || root == "" || (domain != "user" && domain != "system") {
-		return nil, errors.New("persistent database, object directory and domain required")
-	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(domain TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events(space TEXT NOT NULL,id TEXT NOT NULL,instance TEXT NOT NULL,epoch INTEGER NOT NULL,source_key TEXT NOT NULL,version TEXT NOT NULL,body BLOB NOT NULL,text TEXT NOT NULL,PRIMARY KEY(space,id),UNIQUE(instance,epoch,source_key,version)); CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(space UNINDEXED,id UNINDEXED,text); CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY,receipt TEXT NOT NULL,replicas BLOB NOT NULL);`)
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	var old string
-	err = db.QueryRow("SELECT domain FROM metadata LIMIT 1").Scan(&old)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, err = db.Exec("INSERT INTO metadata VALUES (?)", domain)
-	} else if err == nil && old != domain {
-		err = errors.New("database domain mismatch")
-	}
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &Store{db, root, domain}, nil
-}
 func (s *Store) Close() error { return s.db.Close() }
 func validTime(v string) bool { _, err := time.Parse(time.RFC3339Nano, v); return err == nil }
 func (s *Store) Put(ctx context.Context, e Envelope, text string) error {
@@ -138,14 +106,11 @@ func (s *Store) Put(ctx context.Context, e Envelope, text string) error {
 		if b.ID != b.Checksum || !hash.MatchString(b.ID) || b.Replicas == nil {
 			return errors.New("invalid object")
 		}
-		var receipt string
-		var replicas []byte
-		err = tx.QueryRowContext(ctx, "SELECT receipt,replicas FROM objects WHERE id=?", b.ID).Scan(&receipt, &replicas)
+		current, err := objectStatus(ctx, tx, b.ID, s.root)
 		if err != nil {
 			return err
 		}
-		want, _ := json.Marshal(b.Replicas)
-		if receipt != b.Receipt || string(replicas) != string(want) {
+		if current.Receipt != b.Receipt || !slices.Equal(current.Replicas, b.Replicas) {
 			return errors.New("receipt lacks evidence")
 		}
 	}
@@ -210,7 +175,7 @@ func (s *Store) Reference(ctx context.Context, id string) error {
 	if !hash.MatchString(id) {
 		return errors.New("invalid digest")
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO objects VALUES (?, 'reference_received', '[]') ON CONFLICT(id) DO NOTHING`, id)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO objects(id, receipt) VALUES (?, 'reference_received') ON CONFLICT(id) DO NOTHING`, id)
 	return err
 }
 
@@ -264,71 +229,6 @@ func (s *Store) PutOriginal(ctx context.Context, id string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE objects SET receipt='local_durable' WHERE id=? AND receipt!='independent_replica_verified'`, id)
+	_, err = s.db.ExecContext(ctx, `UPDATE objects SET receipt='local_durable' WHERE id=?`, id)
 	return err
-}
-
-// VerifyReplica checks the actual replica bytes; different paths alone do not
-// establish independence, so the caller supplies both failure domains.
-func (s *Store) VerifyReplica(ctx context.Context, id, path, localDomain, replicaDomain string) error {
-	if localDomain == "" || replicaDomain == "" || localDomain == replicaDomain || path == "" {
-		return errors.New("distinct failure domains required")
-	}
-	b, err := s.Status(ctx, id)
-	if err != nil {
-		return err
-	}
-	if b.Receipt != "local_durable" && b.Receipt != "independent_replica_verified" {
-		return errors.New("local durable original required")
-	}
-	localInfo, err := os.Stat(filepath.Join(s.root, id[7:]))
-	if err != nil {
-		return err
-	}
-	replicaInfo, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if os.SameFile(localInfo, replicaInfo) {
-		return errors.New("replica is the local original")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	if id != "sha256:"+hex.EncodeToString(sum[:]) {
-		return errors.New("replica checksum mismatch")
-	}
-	b.Replicas = append(b.Replicas, Replica{Location: path, FailureDomain: replicaDomain, VerifiedAt: time.Now().UTC().Format(time.RFC3339Nano)})
-	replicas, err := json.Marshal(b.Replicas)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `UPDATE objects SET receipt='independent_replica_verified',replicas=? WHERE id=?`, replicas, id)
-	return err
-}
-func (s *Store) Status(ctx context.Context, id string) (Blob, error) {
-	var b Blob
-	var replicas []byte
-	b.ID = id
-	b.Checksum = id
-	err := s.db.QueryRowContext(ctx, "SELECT receipt,replicas FROM objects WHERE id=?", id).Scan(&b.Receipt, &replicas)
-	if err != nil {
-		return b, err
-	}
-	if err = json.Unmarshal(replicas, &b.Replicas); err != nil {
-		return b, err
-	}
-	if b.Receipt == "local_durable" || b.Receipt == "independent_replica_verified" {
-		data, err := os.ReadFile(filepath.Join(s.root, id[7:]))
-		if err != nil {
-			return b, fmt.Errorf("original unavailable: %w", err)
-		}
-		sum := sha256.Sum256(data)
-		if id != "sha256:"+hex.EncodeToString(sum[:]) {
-			return b, errors.New("original corrupt")
-		}
-	}
-	return b, nil
 }

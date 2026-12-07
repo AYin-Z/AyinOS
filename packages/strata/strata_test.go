@@ -52,7 +52,7 @@ func TestRecordsAndReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, err = s.Status(ctx, id)
-	if err != nil || b.Receipt != "independent_replica_verified" || len(b.Replicas) != 1 {
+	if err != nil || b.Receipt != "local_durable" || len(b.Replicas) != 1 || b.Replicas[0].FailureDomain != unknownFailureDomain {
 		t.Fatalf("replica: %+v %v", b, err)
 	}
 	e := Envelope{SchemaVersion: "1.0", SpaceID: "test", EventID: "018f0000-0000-7000-8000-000000000001", EventType: "env.user.message", Source: Source{Instance: "test", Key: "key", Version: "1"}, OccurredAt: "2026-01-01T00:00:00Z", ReceivedAt: "2026-01-01T00:00:00Z", CommittedAt: "2026-01-01T00:00:00Z", PrivacyTier: "private", Modality: "text", Blobs: []Blob{b}}
