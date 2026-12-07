@@ -51,8 +51,12 @@ export function ForgeCardNode({ data, selected }: NodeProps<Node<ForgeNodeData>>
     >
       <Handle type="target" id="left" position={Position.Left} className="forge-handle" />
       <Handle type="target" id="right" position={Position.Right} className="forge-handle" />
+      <Handle type="target" id="top" position={Position.Top} className="forge-handle" />
+      <Handle type="target" id="bottom" position={Position.Bottom} className="forge-handle" />
       <Handle type="source" id="left" position={Position.Left} className="forge-handle" />
       <Handle type="source" id="right" position={Position.Right} className="forge-handle" />
+      <Handle type="source" id="top" position={Position.Top} className="forge-handle" />
+      <Handle type="source" id="bottom" position={Position.Bottom} className="forge-handle" />
 
       <div className="forge-card-head">
         <div className="forge-card-kind">

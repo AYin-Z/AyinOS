@@ -59,22 +59,51 @@ export function CurvedEdge({
   const sibIdx = data?.siblingIndex ?? 0;
   const sibCnt = data?.siblingCount ?? 1;
 
-  const sourceDirection = sourcePosition === Position.Left ? -1 : 1;
-  const targetDirection = targetPosition === Position.Left ? -1 : 1;
+  const isVertical =
+    sourcePosition === Position.Top ||
+    sourcePosition === Position.Bottom ||
+    targetPosition === Position.Top ||
+    targetPosition === Position.Bottom;
+
   const dx = Math.abs(targetX - sourceX);
   const dy = targetY - sourceY;
-  const bend = Math.max(32, dx * 0.48, Math.min(100, Math.abs(dy) * 0.20));
   const spread = (sibIdx - (sibCnt - 1) / 2) * 18;
-  const c1x = sourceX + sourceDirection * bend;
-  const c1y = sourceY + spread * 0.55;
-  const c2x = targetX + targetDirection * bend;
-  const c2y = targetY + (data?.targetOffset ?? 0) * 0.85;
+  const targetOff = data?.targetOffset ?? 0;
+
+  let c1x: number;
+  let c1y: number;
+  let c2x: number;
+  let c2y: number;
+  let labelX: number;
+  let labelY: number;
+
+  if (isVertical) {
+    const syDir = sourcePosition === Position.Top ? -1 : 1;
+    const tyDir = targetPosition === Position.Top ? -1 : 1;
+    const vBend = Math.max(36, Math.abs(dy) * 0.45, Math.min(96, dx * 0.25));
+    c1x = sourceX + spread * 0.65;
+    c1y = sourceY + syDir * vBend;
+    c2x = targetX + targetOff * 0.75;
+    c2y = targetY + tyDir * vBend;
+    const t = sibCnt > 1 ? (sibIdx % 2 === 0 ? 0.42 : 0.58) : 0.5;
+    const pt = cubicPoint(t, sourceX, sourceY, c1x, c1y, c2x, c2y, targetX, targetY);
+    labelX = pt.x;
+    labelY = pt.y;
+  } else {
+    const sourceDirection = sourcePosition === Position.Left ? -1 : 1;
+    const targetDirection = targetPosition === Position.Left ? -1 : 1;
+    const bend = Math.max(32, dx * 0.48, Math.min(100, Math.abs(dy) * 0.2));
+    c1x = sourceX + sourceDirection * bend;
+    c1y = sourceY + spread * 0.55;
+    c2x = targetX + targetDirection * bend;
+    c2y = targetY + targetOff * 0.85;
+    const t = sibCnt <= 1 ? 0.52 : sibIdx % 2 === 0 ? 0.62 : 0.76;
+    const pt = cubicPoint(t, sourceX, sourceY, c1x, c1y, c2x, c2y, targetX, targetY);
+    labelX = pt.x;
+    labelY = pt.y + targetOff * 0.18;
+  }
 
   const path = `M ${sourceX} ${sourceY} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${targetX} ${targetY}`;
-  const pt = cubicPoint(0.72, sourceX, sourceY, c1x, c1y, c2x, c2y, targetX, targetY);
-  const stagger = sibCnt > 1 && sibIdx % 2 === 0 ? 14 : 0;
-  const labelX = targetX + targetDirection * Math.max(44, (pt.x - targetX) * targetDirection + stagger);
-  const labelY = targetY + (pt.y - targetY) * 0.32 + (data?.targetOffset ?? 0);
 
   return (
     <>
@@ -84,12 +113,12 @@ export function CurvedEdge({
         markerEnd={markerEnd}
         style={{
           stroke: color,
-          strokeWidth: animated ? 2.1 : 1.65,
-          opacity: dimmed ? 0.14 : 0.82,
+          strokeWidth: animated ? 2.1 : data?.kind === 'contains' ? 1.2 : 1.65,
+          opacity: dimmed ? 0.12 : data?.kind === 'contains' ? 0.34 : 0.84,
           strokeDasharray: animated ? '6 4' : data?.kind === 'contains' ? '3 4' : undefined,
         }}
       />
-      {data?.label && !dimmed && (
+      {data?.label && !dimmed && data.kind !== 'contains' && (
         <EdgeLabelRenderer>
           <div
             className="curved-edge-label"

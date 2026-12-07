@@ -52,8 +52,15 @@ function assignEdgeLanes(
     const source = centers.get(edge.source);
     const target = centers.get(edge.target);
     const dx = (target?.x ?? 0) - (source?.x ?? 0);
-    edge.sourceHandle = dx < -64 ? 'left' : 'right';
-    edge.targetHandle = dx > 64 ? 'left' : 'right';
+    const dy = (target?.y ?? 0) - (source?.y ?? 0);
+    const mostlyVertical = Math.abs(dy) > Math.abs(dx) * 1.15 && Math.abs(dy) > 68;
+    if (mostlyVertical) {
+      edge.sourceHandle = dy >= 0 ? 'bottom' : 'top';
+      edge.targetHandle = dy >= 0 ? 'top' : 'bottom';
+    } else {
+      edge.sourceHandle = dx < -64 ? 'left' : 'right';
+      edge.targetHandle = dx > 64 ? 'left' : 'right';
+    }
     const groupKey = JSON.stringify([edge.target, edge.targetHandle]);
     const siblings = outgoing.get(edge.source) ?? [];
     siblings.push(edge);
@@ -280,8 +287,66 @@ export function buildExplorationGraph(
     }, 'proves');
   }
 
-  // Stage columns preserve sort_order even when orthogonal relations form cycles.
-  let x = 24;
+  // Plan A: Compact 3-per-row serpentine wrap for folded stages + dynamic topological horizontal swimlanes for expanded stages.
+  const FOLDED_PER_ROW = 3;
+  const FOLDED_COL_STEP = 344;
+  const FOLDED_ROW_STEP = 186;
+  const INTENT_COL_STEP = 344;
+  const INTENT_ROW_GAP = 26;
+  const EVIDENCE_GAP_X = 96;
+  const EVIDENCE_ROW_STEP = 114;
+  const STAGE_BAND_GAP = 64;
+  const ORIGIN_X = 24;
+
+  // Helper: compute internal longest-path topological rank for intents inside one expanded stage
+  const computeInternalRanks = (items: IntentItem[]): Map<string, number> => {
+    const idSet = new Set(items.map((i) => i.id));
+    const indeg = new Map<string, number>();
+    const out = new Map<string, string[]>();
+    for (const item of items) {
+      indeg.set(item.id, 0);
+      out.set(item.id, []);
+    }
+    for (const rel of logicalEdges) {
+      if (rel.kind !== 'depends' && rel.kind !== 'decomposes' && rel.kind !== 'repairs') continue;
+      if (!idSet.has(rel.from) || !idSet.has(rel.to) || rel.from === rel.to) continue;
+      // Avoid duplicate edges
+      const list = out.get(rel.from)!;
+      if (!list.includes(rel.to)) {
+        list.push(rel.to);
+        indeg.set(rel.to, (indeg.get(rel.to) ?? 0) + 1);
+      }
+    }
+    const queue = items.filter((i) => (indeg.get(i.id) ?? 0) === 0).map((i) => i.id);
+    const rank = new Map<string, number>();
+    for (const id of queue) rank.set(id, 0);
+    while (queue.length > 0) {
+      const u = queue.shift()!;
+      const ru = rank.get(u) ?? 0;
+      for (const v of out.get(u) ?? []) {
+        rank.set(v, Math.max(rank.get(v) ?? 0, ru + 1));
+        const rem = (indeg.get(v) ?? 1) - 1;
+        indeg.set(v, rem);
+        if (rem === 0) queue.push(v);
+      }
+    }
+    for (const item of items) {
+      if (!rank.has(item.id)) rank.set(item.id, 0);
+    }
+    return rank;
+  };
+
+  let cursorY = 24;
+  let foldedRunIndex = 0;
+  let foldedRowStartY = cursorY;
+
+  const flushFoldedRun = () => {
+    if (foldedRunIndex === 0) return;
+    const rowsUsed = Math.ceil(foldedRunIndex / FOLDED_PER_ROW);
+    cursorY = foldedRowStartY + rowsUsed * FOLDED_ROW_STEP + 24;
+    foldedRunIndex = 0;
+  };
+
   for (const stage of stages) {
     const id = `stage:${stage.id}`;
     const items = members.get(stage.id) ?? [];
@@ -305,31 +370,114 @@ export function buildExplorationGraph(
       dimmed: Boolean(opts.filterDomain && !items.some((item) => item.domain_id === opts.filterDomain)),
       stageId: stage.id, collapsible, expanded,
     });
-    stageNode.position = { x, y: 24 };
     logicalNodes.set(id, stageNode);
 
-    let y = 178;
-    for (const intent of items) {
-      const node = makeNode(`intent:${intent.id}`, {
-        kind: 'intent', code: intent.id, title: intent.title, badge: intent.domain_id,
-        priority: `P${intent.priority ?? 6}`,
-        subtitle: intent.summary_fact || intent.last_error || intent.worker_kind,
-        status: intent.status, intentId: intent.id, domainId: intent.domain_id,
-        dimmed: Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain),
-      });
-      node.position = { x: x + 310, y };
-      logicalNodes.set(node.id, node);
-      stageByNode.set(node.id, id);
-      const evidence = evidenceByIntent.get(intent.id) ?? [];
-      for (const [index, item] of evidence.entries()) {
-        item.position = { x, y: y + index * 132 };
-        item.data.dimmed = node.data.dimmed;
-        stageByNode.set(item.id, id);
+    if (!expanded || items.length === 0) {
+      // Compact 3-per-row true serpentine (Row 0 L->R, Row 1 R->L, Row 2 L->R...)
+      if (foldedRunIndex === 0) foldedRowStartY = cursorY;
+      const row = Math.floor(foldedRunIndex / FOLDED_PER_ROW);
+      const colInRow = foldedRunIndex % FOLDED_PER_ROW;
+      const col = row % 2 === 0 ? colInRow : FOLDED_PER_ROW - 1 - colInRow;
+      stageNode.position = {
+        x: ORIGIN_X + col * FOLDED_COL_STEP,
+        y: foldedRowStartY + row * FOLDED_ROW_STEP,
+      };
+      foldedRunIndex += 1;
+
+      // Keep hidden member nodes registered under stage for collapse projection
+      for (const intent of items) {
+        const node = makeNode(`intent:${intent.id}`, {
+          kind: 'intent', code: intent.id, title: intent.title, badge: intent.domain_id,
+          priority: `P${intent.priority ?? 6}`,
+          subtitle: intent.summary_fact || intent.last_error || intent.worker_kind,
+          status: intent.status, intentId: intent.id, domainId: intent.domain_id,
+          dimmed: Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain),
+        });
+        node.position = { ...stageNode.position };
+        logicalNodes.set(node.id, node);
+        stageByNode.set(node.id, id);
+        for (const ev of evidenceByIntent.get(intent.id) ?? []) {
+          ev.position = { ...stageNode.position };
+          ev.data.dimmed = node.data.dimmed;
+          stageByNode.set(ev.id, id);
+        }
       }
-      y += Math.max(156, evidence.length * 132);
+      continue;
     }
-    x += expanded && items.length ? 760 : 390;
+
+    // Expanded stage: flush any preceding folded serpentine block, then lay out as compact horizontal topological band
+    flushFoldedRun();
+    const bandTopY = cursorY;
+    const ranks = computeInternalRanks(items);
+    const byRank = new Map<number, IntentItem[]>();
+    for (const item of items) {
+      const r = ranks.get(item.id) ?? 0;
+      const list = byRank.get(r) ?? [];
+      list.push(item);
+      byRank.set(r, list);
+    }
+    const sortedRanks = [...byRank.keys()].sort((a, b) => a - b);
+    const intentStartX = ORIGIN_X + 320;
+    const intentPosY = new Map<string, number>();
+
+    let maxBandHeight = stageNode.height ?? 112;
+    let maxRightX = intentStartX;
+
+    for (const r of sortedRanks) {
+      const colItems = (byRank.get(r) ?? []).sort((a, b) => a.id.localeCompare(b.id));
+      const colX = intentStartX + r * INTENT_COL_STEP;
+      let colY = bandTopY;
+      for (const intent of colItems) {
+        const node = makeNode(`intent:${intent.id}`, {
+          kind: 'intent', code: intent.id, title: intent.title, badge: intent.domain_id,
+          priority: `P${intent.priority ?? 6}`,
+          subtitle: intent.summary_fact || intent.last_error || intent.worker_kind,
+          status: intent.status, intentId: intent.id, domainId: intent.domain_id,
+          dimmed: Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain),
+        });
+        node.position = { x: colX, y: colY };
+        logicalNodes.set(node.id, node);
+        stageByNode.set(node.id, id);
+        intentPosY.set(intent.id, colY);
+        const h = node.height ?? 124;
+        colY += h + INTENT_ROW_GAP;
+        maxRightX = Math.max(maxRightX, colX + (node.width ?? 272));
+      }
+      maxBandHeight = Math.max(maxBandHeight, colY - bandTopY - INTENT_ROW_GAP);
+    }
+
+    // On-demand right-side evidence column (ONLY allocates space when evidence actually exists!)
+    const allStageEvidence: Array<{ intentId: string; ev: Node<ForgeNodeData>; baseY: number }> = [];
+    for (const intent of items) {
+      const evs = evidenceByIntent.get(intent.id) ?? [];
+      const baseY = intentPosY.get(intent.id) ?? bandTopY;
+      const dimmed = Boolean(opts.filterDomain && intent.domain_id !== opts.filterDomain);
+      for (const ev of evs) {
+        ev.data.dimmed = dimmed;
+        stageByNode.set(ev.id, id);
+        allStageEvidence.push({ intentId: intent.id, ev, baseY });
+      }
+    }
+    if (allStageEvidence.length > 0) {
+      allStageEvidence.sort((a, b) => a.baseY - b.baseY || a.ev.id.localeCompare(b.ev.id));
+      const evX = maxRightX + EVIDENCE_GAP_X;
+      let evCursorY = bandTopY;
+      for (const entry of allStageEvidence) {
+        const y = Math.max(entry.baseY, evCursorY);
+        entry.ev.position = { x: evX, y };
+        evCursorY = y + EVIDENCE_ROW_STEP;
+      }
+      maxBandHeight = Math.max(maxBandHeight, evCursorY - bandTopY - 12);
+    }
+
+    // Vertically center the Stage header card alongside its expanded intent band
+    stageNode.position = {
+      x: ORIGIN_X,
+      y: bandTopY + Math.max(0, Math.round((maxBandHeight - (stageNode.height ?? 112)) / 2)),
+    };
+    cursorY = bandTopY + maxBandHeight + STAGE_BAND_GAP;
   }
+  flushFoldedRun();
 
   // Project hidden endpoints onto stage cards and omit relations internal to a folded card.
   const visibleId = (id: string) => {
