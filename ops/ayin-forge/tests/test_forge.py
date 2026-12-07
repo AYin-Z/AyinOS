@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import pty
+import pwd
 import sqlite3
 import subprocess
 import sys
@@ -276,17 +279,19 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertEqual(intent["status"], "awaiting_approval")
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), initial)
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", "", approved_by="owner", approval_channel="ui")
+            self.store.approve_candidate("protected", "", approved_by="owner", approval_channel="cli")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", "0" * 40, approved_by="owner", approval_channel="ui")
+            self.store.approve_candidate("protected", "0" * 40, approved_by="owner", approval_channel="cli")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="agent", approval_channel="ui")
+            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="agent", approval_channel="cli")
         with self.assertRaises(ValueError):
             self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="owner", approval_channel="mcp")
+        with self.assertRaises(ValueError):
+            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="owner", approval_channel="ui")
         approved = self.store.approve_candidate(
-            "protected", intent["candidate_sha"], approved_by="ayin", approval_channel="ui"
+            "protected", intent["candidate_sha"], approved_by="ayin", approval_channel="cli"
         )
-        self.assertEqual((approved["approved_by"], approved["approval_channel"]), ("ayin", "ui"))
+        self.assertEqual((approved["approved_by"], approved["approval_channel"]), ("ayin", "cli"))
         self.assertTrue(approved["approved_at"])
         self.write(Path(intent["worktree_path"]), "ops/ayin-forge/guard.py", "answer = 99\n")
         self.assertTrue(self.integrate("protected")[0])
@@ -576,10 +581,46 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertNotIn(secret, cand_log)
         self.assertIn("SAFE = True", cand_log)
 
-        self.store.approve_candidate("clean-history", cand_sha, approved_by="ayin", approval_channel="ui")
+        self.store.approve_candidate("clean-history", cand_sha, approved_by="ayin", approval_channel="cli")
         self.assertTrue(self.integrate("clean-history")[0])
         target_log = self.git(self.repo, "log", "-p", f"{base}..HEAD")
         self.assertNotIn(secret, target_log)
+
+    def test_f0_02_frozen_multiparent_candidate_rejected_and_sensitive_title_blocked(self) -> None:
+        # 1. Pre-upgrade frozen multi-parent candidate SHA must be rejected rather than reused blindly.
+        self.goal("legacy-cand", scopes=["ops/ayin-forge"])
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        wt, branch, _ = ensure_worktree(self.repo, "D0", "legacy-cand", self.root / "worktrees")
+        self.write(wt, "ops/ayin-forge/s1.py", "X = 1\n")
+        self.git(wt, "add", "ops/ayin-forge/s1.py")
+        self.git(wt, "commit", "-m", "intermediate commit 1")
+        self.write(wt, "ops/ayin-forge/s2.py", "Y = 2\n")
+        self.git(wt, "add", "ops/ayin-forge/s2.py")
+        self.git(wt, "commit", "-m", "intermediate commit 2")
+        deep_sha = self.git(wt, "rev-parse", "HEAD")
+        with closing(sqlite3.connect(self.store.db_path)) as conn:
+            conn.execute(
+                "UPDATE intents SET status='verifying', base_commit=?, candidate_base_sha=?, candidate_sha=?, "
+                "approved_candidate_sha=?, worktree_path=?, branch_name=? WHERE id='legacy-cand'",
+                (base, base, deep_sha, deep_sha, str(wt), branch),
+            )
+            conn.commit()
+        ok, summary, _, _ = self.integrate("legacy-cand")
+        self.assertFalse(ok)
+        self.assertIn("sole parent", summary)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
+
+        # 2. Sensitive text in intent title must be rejected before entering Git commit history.
+        secret_title = "Deploy key sk-" + "SensitiveTitleToken1234567890"
+        self.store.upsert_intent(
+            intent_id="bad-title", domain_id="D0", milestone="S1", stage_id="S1", scopes=["business/a"], gate_id="pass",
+            title=secret_title, goal="test", depends_on=[],
+        )
+        self.candidate("bad-title", "business/a/ok.txt", "clean content\n")
+        ok2, summary2, _, _ = self.integrate("bad-title")
+        self.assertFalse(ok2)
+        self.assertIn("Commit message failed sanitization gate", summary2)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
 
     def test_f0_03_approval_enforced_at_mcp_and_cli_boundaries(self) -> None:
         self.goal("boundary", scopes=["ops/ayin-forge"])
@@ -588,15 +629,23 @@ class ForgeIntegrationTests(unittest.TestCase):
         detail = self.store.get_intent_detail("boundary")
         self.assertEqual(detail["status"], "awaiting_approval")
 
-        # 1. CLI without --sha must fail
         cli_path = FORGE_DIR / "cli.py"
+        # 1. CLI without --sha must fail
         no_sha = subprocess.run(
             [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path), "approve-candidate", "boundary"],
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(no_sha.returncode, 0)
 
-        # 2. Agent-facing MCP tool forge_approve_candidate must reject approval
+        # 2. CLI with --sha on non-TTY stdin (agent subprocess pipe) must fail
+        non_tty = subprocess.run(
+            [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path),
+             "approve-candidate", "boundary", "--sha", detail["candidate_sha"]],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(non_tty.returncode, 0)
+
+        # 3. Both agent MCP tool AND shared-transport UI MCP tool must reject approval
         html_file = self.root / "board.html"
         html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
         mcp = create_server(self.repo, self.store.db_path, html_file)
@@ -604,21 +653,32 @@ class ForgeIntegrationTests(unittest.TestCase):
         async def _check_mcp() -> None:
             with self.assertRaises(Exception):
                 await mcp.call_tool("forge_approve_candidate", {"intent_id": "boundary", "candidate_sha": detail["candidate_sha"]})
-            # App-only UI channel with wrong SHA fails
             with self.assertRaises(Exception):
-                await mcp.call_tool("forge_ui_approve_candidate", {"intent_id": "boundary", "candidate_sha": "0" * 40})
-            # App-only UI channel with exact full SHA succeeds and persists approver metadata
-            await mcp.call_tool(
-                "forge_ui_approve_candidate",
-                {"intent_id": "boundary", "candidate_sha": detail["candidate_sha"], "approved_by": "ayin"},
-            )
+                await mcp.call_tool("forge_ui_approve_candidate", {"intent_id": "boundary", "candidate_sha": detail["candidate_sha"]})
 
         asyncio.run(_check_mcp())
+        self.assertEqual(self.store.get_intent_detail("boundary")["status"], "awaiting_approval")
+
+        # 4. Interactive human TTY CLI with exact full SHA succeeds and derives OS approver identity
+        master_fd, slave_fd = pty.openpty()
+        try:
+            tty_ok = subprocess.run(
+                [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path),
+                 "approve-candidate", "boundary", "--sha", detail["candidate_sha"]],
+                stdin=slave_fd, capture_output=True, text=True, check=False,
+                env={**os.environ, "USER": "spoofed_user"},
+            )
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+        self.assertEqual(tty_ok.returncode, 0, tty_ok.stderr)
+        expected_user = pwd.getpwuid(os.getuid()).pw_name
         updated = self.store.get_intent_detail("boundary")
         self.assertEqual(updated["status"], "verifying")
-        self.assertEqual(updated["approved_by"], "ayin")
-        self.assertEqual(updated["approval_channel"], "ui")
+        self.assertEqual(updated["approved_by"], expected_user)
+        self.assertEqual(updated["approval_channel"], "cli")
         self.assertEqual(updated["approved_candidate_sha"], detail["candidate_sha"])
+        self.assertTrue(self.integrate("boundary")[0])
 
     def test_p1_planner_patch_cannot_override_caller_graph_revision(self) -> None:
         self.goal("rev-root")
@@ -696,15 +756,24 @@ class ForgeIntegrationTests(unittest.TestCase):
             )
             conn.commit()
 
-        s1 = ForgeStore(legacy_db, self.repo)
+        s1 = ForgeStore(legacy_db, self.repo, gate_registry={"clean": ((sys.executable, "-c", "pass"),)})
         snap1 = s1.get_snapshot(include_fs_scan=False, include_git_info=False)
-        s2 = ForgeStore(legacy_db, self.repo)
+        s2 = ForgeStore(legacy_db, self.repo, gate_registry={"clean": ((sys.executable, "-c", "pass"),)})
         snap2 = s2.get_snapshot(include_fs_scan=False, include_git_info=False)
         self.assertEqual(snap1["graph_revision"], snap2["graph_revision"])
         self.assertEqual(s2.get_intent_detail("LEG-1")["verification_source"], "legacy")
         self.assertEqual(s2.get_intent_detail("LEG-1")["receipts"], [])
         self.assertIn("F-OLD", {b["id"] for b in snap2["active_blockers"]})
         self.assertTrue({"M0", "M1"}.issubset({st["id"] for st in snap2["stages"]}))
+        # Unconfigured legacy downstream stays queued until assigned a registered gate and scope,
+        # then unlocks to ready against its legacy-verified upstream LEG-1.
+        self.assertEqual(s2.get_intent_detail("LEG-2")["status"], "queued")
+        s2.resolve_fact("F-OLD", "human:cli")
+        s2.upsert_intent(
+            intent_id="LEG-2", domain_id="D0", milestone="M1", stage_id="M1", scopes=["business/a"], gate_id="clean",
+            title="Downstream", goal="Pending", depends_on=["LEG-1"],
+        )
+        self.assertEqual(s2.get_intent_detail("LEG-2")["status"], "ready")
 
 
 if __name__ == "__main__":

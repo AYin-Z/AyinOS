@@ -1334,11 +1334,12 @@ class ForgeStore:
         if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
             raise ValueError("Protected-path approval requires an explicit full candidate SHA")
         channel = str(approval_channel or "").strip().lower()
-        if channel not in ("ui", "cli"):
-            raise ValueError("Protected-path approval requires an independent human channel (ui or cli)")
+        if channel != "cli":
+            raise ValueError("Protected-path approval requires the out-of-band human CLI channel ('cli')")
         actor = str(approved_by or "").strip()
-        if not actor or actor.lower() in {"agent", "planner", "worker", "codex", "dsh", "mcp", "system", "bot", "service"}:
-            raise ValueError("Protected-path approval requires a human approver identity")
+        forbidden = {"agent", "planner", "worker", "codex", "dsh", "mcp", "system", "bot", "service"}
+        if not actor or actor.lower() in forbidden or any(actor.lower().startswith(p + ":") for p in forbidden):
+            raise ValueError("Protected-path approval requires a human OS approver identity")
         now = utc_now_iso()
         with self._connect() as conn:
             changed = conn.execute(

@@ -16,9 +16,9 @@
 - **Stage `M6`（`M6-A/B/C/D`，`f0464f2`..`2fb71a9`）**：通过 `ayin-forge` v0.4（默认 `gpt-6.2-sol`，升格 `gpt-6.2-astra`）一次跑通全部 4 个整改包（0 次重试），其中 `M6-D` 现场实测受保护脚本触发 `awaiting_approval` 并由用户人工放行。
 - **第二轮独立复审（[astra-v0.1-reaudit-verdict.md](../audits/astra-v0.1-reaudit-verdict.md)）与收尾闭环**：初审 23 项 0 未解决，给出 `CONDITIONAL-GO`；本次收尾提交已彻底关闭最后 3 项卡点 + 3 项 P1 遗留：
   1. **业务垂直入口（[offline_test.go](../../packages/web/offline_test.go)）**：全面切换至 `StartGatedRun` / `PassRunGate` / `DispatchWithResult`，并增加缺门禁被拒、非人类验收被拒、L2 未批 `NotClaimed` 与批准后回执落盘的正反断言；
-  2. **候选 ref 净树切断历史（[autopilot.py](../../ops/ayin-forge/autopilot.py)）**：`_candidate()` 始终基于受信任 `base` 直接 `commit-tree` 生成纯净单提交树，彻底切断工蜂中间历史中曾提交后删的未扫描内容，并规范合入提交主题；
-  3. **人工显式全长 SHA 审批边界（[store.py](../../ops/ayin-forge/store.py)、[server.py](../../ops/ayin-forge/server.py)、[cli.py](../../ops/ayin-forge/cli.py)）**：`forge_approve_candidate` 对 Agent 严格禁调，UI/CLI 必须传完整 40/64 位 `candidate_sha` 及人类 `approved_by` 与渠道（`ui`/`cli`）并落库留痕；
-  4. **3 项 P1 加固**：[recovery_test.go](../../tests/resilience/recovery_test.go) 落地单调撤销水位防回滚（`published.json` 随 `Renameat2` 原子切流）；[planner.py](../../ops/ayin-forge/planner.py) 禁止 patch 覆盖调用方 `expected_graph_revision`；[test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 补齐自包含旧库结构升级单测（不再依赖外部文件）。
+  2. **候选 ref 净树切断历史与提交消息脱敏（[autopilot.py](../../ops/ayin-forge/autopilot.py)）**：`_candidate()` 始终基于受信任 `base` 直接 `commit-tree` 生成纯净单提交树，复用已冻候选时强制复验单父链与提交消息脱敏，且所有 `_commit_tree` 写入均经敏感文本检查；
+  3. **带外交互终端人工显式全长 SHA 审批边界（[store.py](../../ops/ayin-forge/store.py)、[server.py](../../ops/ayin-forge/server.py)、[cli.py](../../ops/ayin-forge/cli.py)、[main.tsx](../../ops/ayin-forge/ui/src/main.tsx)）**：共享 MCP 传输上的 `forge_approve_candidate` 与 `forge_ui_approve_candidate` 均硬禁受保护路径审批；仅允许本地交互终端（TTY）运行 `cli.py approve-candidate <id> --sha <全长SHA>`，并由 `pwd.getpwuid(os.getuid())` 服务端推导审批人身份落库留痕（看板抽屉提供一键复制命令）；
+  4. **3 项 P1 加固**：[recovery_test.go](../../tests/resilience/recovery_test.go) 以 `unix.Flock` 串行化 `published.json` 单调撤销水位检查与 `Renameat2` 原子切流并附 `-race` 并发竞争回归；[planner.py](../../ops/ayin-forge/planner.py) 禁止 patch 覆盖调用方 `expected_graph_revision`；[test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 补齐自包含旧库迁移与下游解锁单测（共 22 项单测）。
 - **次日启动提醒**：在 Antigravity 插件管理中开关重载一次 `ayin-forge` 以使常驻 MCP 进程加载最新后端审批门禁与 schema 字段。
 
 ---

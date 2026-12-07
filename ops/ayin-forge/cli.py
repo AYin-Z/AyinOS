@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
+import pwd
+import sys
 from pathlib import Path
 
 from autopilot import reconcile_pending_integrations, start_autopilot_daemon, stop_autopilot_daemon
@@ -74,10 +75,9 @@ def main() -> None:
     p_requeue.add_argument("--keep-retries", action="store_true")
     p_requeue.add_argument("--reason", default="")
 
-    approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate by explicit full SHA")
+    approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate by explicit full SHA (interactive human TTY only)")
     approve.add_argument("intent_id")
     approve.add_argument("--sha", required=True, help="Explicit full candidate commit SHA")
-    approve.add_argument("--by", default=os.environ.get("USER") or getpass.getuser() or "owner", help="Human approver identity")
     resolve = sub.add_parser("resolve-fact", help="Resolve an active blocker or hint")
     resolve.add_argument("fact_id")
     resolve.add_argument("--ref", default="human:cli")
@@ -159,12 +159,15 @@ def main() -> None:
         )
         print(json.dumps({"id": res["id"], "status": res["status"], "retry_count": res["retry_count"]}, ensure_ascii=False))
     elif args.cmd == "approve-candidate":
+        if not sys.stdin.isatty():
+            raise SystemExit("approve-candidate requires an interactive human terminal (TTY)")
+        os_user = pwd.getpwuid(os.getuid()).pw_name
         print(
             json.dumps(
                 store.approve_candidate(
                     args.intent_id,
                     args.sha,
-                    approved_by=args.by,
+                    approved_by=os_user,
                     approval_channel="cli",
                 ),
                 ensure_ascii=False,

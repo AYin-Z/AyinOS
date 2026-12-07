@@ -277,10 +277,10 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
 
     @mcp.tool()
     def forge_approve_candidate(intent_id: str, candidate_sha: str) -> str:
-        """Rejected on agent MCP channel: protected-path approval requires human UI or CLI."""
+        """Rejected on MCP server: protected-path approval requires the local interactive CLI."""
         raise ValueError(
-            "Protected-path approval cannot be granted via the agent MCP tool; "
-            f"approve {intent_id} ({candidate_sha or 'missing sha'}) from the human UI drawer or CLI."
+            "Protected-path approval is disabled on the MCP server; run in a local human terminal: "
+            f"python3 ops/ayin-forge/cli.py approve-candidate {intent_id} --sha {candidate_sha or '<full-candidate-sha>'}"
         )
 
     @mcp.tool()
@@ -297,16 +297,11 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
     def forge_ui_approve_candidate(
         intent_id: str,
         candidate_sha: str,
-        approved_by: str = "owner",
     ) -> types.CallToolResult:
-        store.approve_candidate(
-            intent_id,
-            candidate_sha,
-            approved_by=approved_by,
-            approval_channel="ui",
+        raise ValueError(
+            "Protected-path approval cannot be granted over the shared MCP transport; run in a local human terminal: "
+            f"python3 ops/ayin-forge/cli.py approve-candidate {intent_id} --sha {candidate_sha or '<full-candidate-sha>'}"
         )
-        return types.CallToolResult(content=[types.TextContent(type="text", text=f"Approved {intent_id}")],
-                                    structuredContent=_enriched_snapshot())
 
     @mcp.tool(name="forge_autopilot_stop", title="Pause Autonomous ARTEX Autopilot")
     def forge_autopilot_stop() -> str:

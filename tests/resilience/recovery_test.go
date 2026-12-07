@@ -185,6 +185,34 @@ func TestEmptyDirectoryRecovery(t *testing.T) {
 		})
 	}
 
+	t.Run("concurrent-race-preserves-monotonic-watermark", func(t *testing.T) {
+		raceTarget := filepath.Join(t.TempDir(), "active")
+		gen1Ready := make(chan struct{})
+		releaseGen1 := make(chan struct{})
+		gen1ErrCh := make(chan error, 1)
+		go func() {
+			gen1ErrCh <- restoreFiles(t.Context(), backup, raceTarget, revocations, func(point string) {
+				if point == "before-publish" {
+					close(gen1Ready)
+					<-releaseGen1
+				}
+			})
+		}()
+		<-gen1Ready
+		if err := restoreFiles(t.Context(), next, raceTarget, newFeed, nil); err != nil {
+			close(releaseGen1)
+			t.Fatalf("concurrent gen2 publish failed: %v", err)
+		}
+		publishedGen2 := directoryDigests(t, raceTarget)
+		close(releaseGen1)
+		if err := <-gen1ErrCh; !errors.Is(err, errStaleRevocation) {
+			t.Fatalf("stale concurrent gen1 publish was not rejected under lock: %v", err)
+		}
+		if got := directoryDigests(t, raceTarget); !maps.Equal(got, publishedGen2) {
+			t.Fatal("stale concurrent gen1 publish mutated published gen2 target")
+		}
+	})
+
 }
 
 type snapshot struct {
@@ -358,6 +386,16 @@ func restoreFiles(ctx context.Context, backup, target, revocations string, inter
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	lockPath := filepath.Join(parent, "."+filepath.Base(target)+".publish.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	defer unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
 	if err := checkPublishedWatermark(target, m, feed); err != nil {
 		return err
 	}

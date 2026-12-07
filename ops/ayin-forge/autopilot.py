@@ -100,7 +100,20 @@ def _target_ref(repo: Path, branch: str) -> str:
     return ref
 
 
+def _require_clean_message(message: str) -> str:
+    if any(sensitive_matches(message)):
+        raise IntegrationRejected("Commit message failed sanitization gate")
+    return message
+
+
+def _verify_single_parent(repo: Path, commit_sha: str, expected_parent: str) -> None:
+    parents = _text(_git(repo, "rev-list", "--parents", "-n", "1", commit_sha)).split()
+    if parents != [commit_sha, expected_parent]:
+        raise IntegrationRejected("Candidate commit does not have trusted base as its sole parent")
+
+
 def _commit_tree(repo: Path, tree: str, parent: str, message: str, *, deterministic: bool = False) -> str:
+    _require_clean_message(message)
     env = toolchain_env()
     env.update(GIT_AUTHOR_NAME="Ayin Forge", GIT_AUTHOR_EMAIL="forge@localhost",
                GIT_COMMITTER_NAME="Ayin Forge", GIT_COMMITTER_EMAIL="forge@localhost")
@@ -128,6 +141,8 @@ def _candidate(store: ForgeStore, item: dict[str, Any], workspace: Path) -> tupl
     base = resolve_commit(store.repo_path, baseline)
     if item["candidate_base_sha"] and item["candidate_sha"]:
         sha = resolve_commit(store.repo_path, item["candidate_sha"])
+        _verify_single_parent(store.repo_path, sha, base)
+        _require_clean_message(_text(_git(store.repo_path, "show", "-s", "--format=%B", sha)))
         return sha, base, _git(store.repo_path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                                 "--full-index", "--binary", base, sha).stdout
     if not item["worktree_path"]:
@@ -445,11 +460,12 @@ def verify_and_integrate_intent(
                             store.await_approval(iid, item["revision"], candidate, baseline)
                             return False, "Candidate awaits protected-path approval", "", paths
                         tree_sha = _text(_git(tree, "write-tree"))
+                        clean_title = " ".join(str(item["title"]).split())
                         merged = _commit_tree(
                             tree,
                             tree_sha,
                             base,
-                            f"feat({iid.lower()}): {item['title']}\n\nCandidate: {candidate}",
+                            f"feat({iid.lower()}): {clean_title}\n\nCandidate: {candidate}",
                         )
                     finally:
                         _git(store.repo_path, "worktree", "remove", "--force", str(tree), required=False)

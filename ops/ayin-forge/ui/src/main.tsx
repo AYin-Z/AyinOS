@@ -612,26 +612,23 @@ function AyinForgeApp() {
 
   const updateIntent = async (
     detail: IntentDetail,
-    operation: { status: (typeof MANUAL_STATUSES)[number] } | { candidate_sha: string },
+    operation: { status: (typeof MANUAL_STATUSES)[number] },
   ) => {
     if (writeInFlight.current) return;
     ++snapshotRequest.current;
     writeInFlight.current = true;
     setWriting(true);
     try {
-      const approval = 'candidate_sha' in operation;
       const result = await app.callServerTool({
-        name: approval ? 'forge_ui_approve_candidate' : 'forge_ui_set_status',
+        name: 'forge_ui_set_status',
         arguments: { intent_id: detail.id, ...operation },
       });
       const content = toolContent(result);
-      const next = approval
-        ? content as ForgeSnapshot | undefined
-        : (content as { snapshot?: ForgeSnapshot } | undefined)?.snapshot;
+      const next = (content as { snapshot?: ForgeSnapshot } | undefined)?.snapshot;
       if (!next || !Array.isArray(next.stages)) throw new Error('服务端未返回快照');
       setSnapshot(next);
       if (selectedIntent.current === detail.id) await fetchIntentDetail(detail.id);
-      notify(approval ? '候选已批准，等待门禁验证' : '状态已更新');
+      notify('状态已更新');
     } catch (err) {
       notify(`操作失败 · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -1044,13 +1041,36 @@ function AyinForgeApp() {
                 </section>
 
                 {selectedDetail.status === 'awaiting_approval' && Boolean(selectedDetail.pending_approval)
-                  && selectedDetail.candidate_sha && (
-                    <button type="button" className="icon-btn warn" disabled={writing || !detailIsCurrent}
-                      onClick={() => void updateIntent(selectedDetail, { candidate_sha: selectedDetail.candidate_sha })}>
-                      <ShieldCheck size={13} />
-                      批准受保护路径候选
-                    </button>
-                  )}
+                  && selectedDetail.candidate_sha && (() => {
+                    const cliCmd = `python3 ops/ayin-forge/cli.py approve-candidate ${selectedDetail.id} --sha ${selectedDetail.candidate_sha}`;
+                    return (
+                      <div className="info-card" style={{ borderColor: 'var(--warn)' }}>
+                        <div className="section-label" style={{ color: 'var(--warn)' }}>
+                          <ShieldCheck size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+                          受保护路径需本地终端人工审批（MCP 通道禁批）
+                        </div>
+                        <pre className="log-pre" style={{ userSelect: 'all', marginTop: 6 }}>{cliCmd}</pre>
+                        <div className="chip-row" style={{ marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="icon-btn warn"
+                            disabled={!detailIsCurrent}
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(cliCmd).then(
+                                () => notify('已复制终端审批命令，请在本地终端执行'),
+                                () => notify('请手动选中上方命令并在本地终端执行'),
+                              );
+                            }}
+                          >
+                            复制终端审批命令
+                          </button>
+                          <button type="button" className="icon-btn" onClick={() => void fetchSnapshot()}>
+                            审批后刷新
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                 <section>
                   <div className="section-label">门禁回执 ({selectedDetail.receipts.length})</div>
