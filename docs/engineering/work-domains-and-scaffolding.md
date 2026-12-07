@@ -23,19 +23,22 @@
 
 ---
 
-## 2. 借鉴 ARTEX 的「检查点自治施工脚手架」设计
+## 2. 借鉴 ARTEX 的统一编排基座：`ayin-forge`（开发脚手架 = 带外蜂群基座）
 
-### 2.1 对 ARTEX 意图链编排的源码借鉴与取舍
+> **Canonical Implementation 收敛裁决**：**“开发期的检查点自治施工脚手架”与“运行期的带外维护蜂群 Agent（Worker Bee Swarm）”本质上是同一个工程问题**（输入分别是 `Version Checkpoint` 与 `代表大会 RFC`，执行过程完全一致：按依赖拆原子 Intent → 独立 Worktree 并发执行 → 跨 Worker Trace 互查 → 真实测试门禁 → 写回 Verified Fact → 灰度/合入）。因此两者统一复用同一套极简编排引擎 **`ayin-forge`**（归口 `ops/`，物理隔离于主运行面），绝不造两套平行编排器。
 
-基于本地 [ARTEX](file:///home/ayin/Current_Works/ARTEX/README.md) 架构实读，其最值得 AyinOS 施工脚手架吸收的 **4 项精髓**是：
-1. **双图分离（静态真值图 × 动态推进图）**：ARTEX 用共享“资产图”记事实、独立“探索图”记 `goal → intent → fact → finding` 推进链；映射到 AyinOS 施工，即 **“施工域与契约图（静态真值）” × “版本检查点意图链（`Checkpoint → Intent → Verified Fact`）”**；
+### 2.1 对 ARTEX 意图链编排的源码借鉴与取舍（借架构，不 Fork 整仓）
+
+基于本地 [ARTEX](file:///home/ayin/Current_Works/ARTEX/README.md) 架构实读，其最值得 `ayin-forge` 吸收的 **4 项精髓**是：
+1. **双图分离（静态真值图 × 动态推进图）**：ARTEX 用共享“资产图”记事实、独立“探索图”记 `goal → intent → fact → finding` 推进链；映射到 `ayin-forge`，即 **“施工域/资产契约图（静态真值）” × “任务意图推进图（`Checkpoint/RFC → Intent → Verified Fact`）”**；
 2. **事件驱动 + 无状态 Planner + 共享依赖 Todolist**：Planner 每次唤醒都是全新短上下文会话（彻底杜绝长对话失忆与上下文腐化），只读当前依赖 DAG 与最新已验证 Fact，只把**前置条件已被测试/构建真实满足**的下一步 `Intent` 放进 Frontier 队列；
-3. **Worker 单意图即领即走**：每个施工 Worker 只领 1 条有严格边界的 `Intent`，在隔离 Worktree 内实现、跑真实测试、写回结构化证据（commit SHA、diff 摘要、验证输出、新发现阻塞）即退出；
-4. **跨 Worker 过程级检索（`search_all_worker_traces`）**：当 Worker B 碰到某个环境坑或接口细节时，可直接检索同检查点内其他 Worker 的过程 Trace，不必人工充当传声筒或重复踩坑。
+3. **Worker 单意图即领即走**：每个施工/维护工蜂只领 1 条有严格边界的 `Intent`，在隔离 Worktree 内实现、跑真实测试、写回结构化证据（commit SHA、diff 摘要、验证输出、新发现阻塞）即退出；
+4. **跨 Worker 过程级检索（`search_all_worker_traces`）**：当工蜂 B 碰到某个环境坑或接口细节时，可直接检索同任务内其他工蜂的过程 Trace，不必人工充当传声筒或重复踩坑。
 
-**同时必须避开的两大坑（轻量取舍）**：
-- **不为了脚手架先造一套重型平台**：脚手架必须极薄，避免陷入“还没写 AyinOS 业务代码，先花两个月写复杂编排平台”的本末倒置；
-- **绝不走“满地过程 Markdown”的老路**：历史原型 `ayin-control-core` 根目录散落了 40+ 份 `IMPLEMENTATION-*-RESULT.md` 与 `PARENT-*-REVIEW.md`，严重污染仓库可读性。
+**为什么只吸收其架构模式，而不直接拿 ARTEX 整仓做带外蜂群底座？**
+- **避免 L3 重型渗透测试包袱**：ARTEX 为 AGPL-3.0 协议且深度绑定渗透测试领域（Kali / MITM 代理 / CA 证书 / 漏洞实体 Schema / `norma SDK`），直接二开违背 `ADR-0002` 的“严控 L3 Fork”原则；
+- **严守带外层极简铁律（“谁来修工蜂？”）**：带外维护引擎必须比主运行面更简单、更低熵、更迟钝——用极简自研 `ayin-forge` 提炼上述 5 个核心原语，并直接挂接无 LLM `Ops Surface`（`guard/intercept` 权限门禁），远比维护一个魔改渗透框架稳健得多；
+- **绝不走“满地过程 Markdown”的老路**：历史原型 `ayin-control-core` 根目录散落了 40+ 份过程报告，严重污染仓库可读性。
 
 ### 2.2 落地形态：薄 Git 声明 + 本地 SQLite 过程账本
 

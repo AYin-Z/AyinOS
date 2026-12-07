@@ -133,7 +133,7 @@ flowchart LR
 - **全局可追溯状态面（`ayin-lens` Telemetry & State Plane）** 是整套自维护的神经中枢：全网服务状态、运行报错、API 异常、采集器哈希漂移（如微信同步断链）、以及用户被迫手动救火的介入记录，全部携带唯一 `trace_id` 流入 `env.system.*` 事件源，再由三速闭环消费：
   - **L1 反射弧（毫秒~秒级、无 LLM）**：消费致命故障事件，执行确定性重启、摘除与自动回滚保险丝；
   - **L2 迭代代表大会（民主集中制）**：自动汇聚各节点痛点卡（**人类注意力损耗权重最高**）并支持用户随时发起议题，集中裁决限额 Top-N 唯一 RFC，重大边界由人类拍板；
-  - **L3 可维护操作面 + 工蜂执行器**：先固化无 LLM 的确定性 `Ops Surface`（从 `/srv/ops` 与 `/srv/dsh-bridge` 演进），工蜂凭 `trace_id` 追溯因果、在独立 Worktree 写补丁、跑一致性/回归测试并经灰度发布。工蜂自身禁止自动重构。
+  - **L3 可维护操作面 + 统一带外蜂群基座（`ayin-forge`）**：先固化无 LLM 的确定性 `Ops Surface`（从 `/srv/ops` 与 `/srv/dsh-bridge` 演进），再在其上运行借鉴 ARTEX 双图意图链的极简编排引擎 **`ayin-forge`**（同时统一承担开发期检查点脚手架与运行期带外蜂群调度，详见 [work-domains-and-scaffolding.md](../engineering/work-domains-and-scaffolding.md)），调度锁定版本的工蜂凭 `trace_id` 追溯因果、在独立 Worktree 并发修补、跑一致性/回归测试并经灰度发布。`ayin-forge` 与 `Ops Surface` 自身禁止自动重构。
 
 ### 3.5 开源供应链三档集成与前沿研究定期吸收（赋能 RSI）
 - **开源纳管与追更**：外部 Harness/采集器/组件统一登记于 `registry/`，强制按 **`L1 黑盒包装（Wrap，优先 ACP/MCP） > L2 声明式补丁（Patch） > L3 深度二开（Fork，严控）`** 纳管；纳新与追更必须在无私网、零凭据隔离沙箱跑通确定性协议一致性测试集（Conformance Suite）后才产出实测 Feature Card 入网。

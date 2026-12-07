@@ -17,4 +17,4 @@
 | [ADR-0003](0003-control-plane-consolidation-and-hermes-decoupling.md) | 控制面重构自研路线与 Hermes 功能解耦前置 | Accepted | 2026-12-07 |
 | [ADR-0004](0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) | 本地 GPU 按需调度策略与 V1 主从节点拓扑 | Accepted | 2026-12-07 |
 
-> 注：`OD-02`（记忆底座迁移成本与多模态兼容性）及“个人资产图（Asset Graph）”方案将在完成对应评估后固化为后续编号 ADR。
+> 注：待拍板的 `OD-02`（记忆与可观测性）、`OD-04` 后续（Personal Asset Graph Schema）及 `OD-05`（微内核语言栈与飞书多身份落地形态）将在确认后依次固化为 `ADR-0005`、`ADR-0006`、`ADR-0007`。

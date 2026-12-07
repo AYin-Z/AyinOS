@@ -9,9 +9,9 @@
 
 | 节点标识 | 形态与位置 | 硬件 / 系统关键指标 | 网络与访问现状 | 在 AyinOS 中的自然角色 |
 |---|---|---|---|---|
-| **`ayin-server`** | 主力桌面级 Linux 服务器 | Ubuntu 26.04 LTS (Linux 7.0)；Intel Core Ultra 5 245K (14C)；**45 GiB RAM**；**RTX 5060 Ti 16 GB VRAM**；1.8 TB NVMe（`/` 961G 已用 78%，剩 207G；另有 885G NTFS） | EasyTier `10.126.126.4`；Mihomo 已切 AyinLink 严格 `SG-Agent-Pool`；Cloudflare Tunnel + Authelia + FRP 应急口 + 校园 `aTrust` | **唯一常驻核心 Full Node**、本地隐私推理中枢、事件湖与记忆主库 |
-| **`ayin-win1`** | 主力 Windows PC（一号机） | Windows 桌面；本地挂载大容量数据盘；运行 WSL/Hyper-V、aTrust、FlClash（待切 AyinLink 原生 Mihomo 模式 A） | EasyTier `10.126.126.2`（P2P 在线）；`ayin-server → ayin-win1` 免密管理员 SSH 已通 | **主力桌面 GUI 节点** + **WeChat/Magic 本地采集源** + 离线降级工作台 |
-| **`ayin-win2`** | 便携 Windows PC（二号机） | Windows 便携终端；已运行 Magic 采集桥 | 已有 Relay 连接；EasyTier 安装待在 AyinLink P2 解开 `desktop_push_file` 原生审批阻塞 | **便携 Windows 节点** + Magic 采集源 |
+| **`ayin-server`** | 主力桌面级 Linux 服务器 | Ubuntu 26.04 LTS (Linux 7.0)；Intel Core Ultra 5 245K (14C)；**45 GiB RAM**；**RTX 5060 Ti 16 GB VRAM**；1.8 TB NVMe（`/` 961G 已用 78%，剩 207G；另有 885G 未挂载 NTFS） | EasyTier `10.126.126.4`；Mihomo 已切 AyinLink 严格 `SG-Agent-Pool`；Cloudflare Tunnel + Authelia + FRP 应急口 + 校园 `aTrust` | **V1 唯一权威主控节点（Primary Full Node）**、事件湖与记忆主库、按需本地 GPU 算力宿主 |
+| **`ayin-win1`** | 主力 Windows PC（一号机） | Windows 11 25H2 桌面；本地挂载大容量数据盘（`E:\AyinData`）；运行 WSL/Hyper-V、aTrust、FlClash（待切 AyinLink 原生 Mihomo 模式 A） | EasyTier `10.126.126.2`（P2P 在线，63ms）；`ayin-server → ayin-win1` 免密管理员 SSH 已通 | **主力桌面 GUI 节点**（登录态浏览器 / Computer Use 手脚）+ **WeChat/Magic 本地采集源** + 离线降级工作台 |
+| **`ayin-win2`** | 便携 Windows PC（二号机） | **ONEXPLAYER X1 i**（Win11 Pro 25H2）；已运行 Magic 采集桥 | 已有 Relay 连接；EasyTier（预留 `.3`）待在 AyinLink P2 解开 `desktop_push_file` 原生审批阻塞 | **便携 Windows 节点** + 一键直连 Hub 开发 + Magic 采集源 |
 | **Android 手机** | 个人随身终端 | Android 16 手机（注：聚伟 A80 手表已核销为`热应激预警系统`项目资产，非个人终端） | 手机已配 Paseo 移动控制与永久 Relay Bridge；手机日历/通知写入尚未在生产验证 | **移动端轻入口 / 审批触达端** |
 | **国内 ECS** | 轻量公网云服务器 | 极轻资源：最低可用内存约 **1.2 GiB**，根分区剩余约 **7.3 GiB**，公网按流量计费 | 运行 EasyTier 中继与 FRP 服务端（注：历史报告提示需补全守护、快照与失联告警） | **带外网络中继 + 极轻外部失联心跳/告警探针**（严禁放重运行时） |
 | **来源待查海外 VPS** | 历史应急 SOCKS 节点 | 建于 `2026-10-30`，主人无印象，待溯源核销 | 经由本机 `vps-socks-relay.service` 接入 | 待确认归属后决定保留或停用 |
@@ -40,18 +40,18 @@
 
 ### B. Agent 运行时与多入口编排（成熟度：高但碎片化严重）
 - **`ayin-paseo`**（`/srv/apps/ayin-paseo`，监听 `127.0.0.1:6767`）：多 Harness 守护进程 + 移动端控制 + MCP 注入，已配置 4 个跨厂商 Profile（Antigravity `gemini-4-neon-high`、Codex `gpt-6.2-astra` / `gpt-6.2-sol`、DSH `deepseek-v4-flash`）。
-- **`hermes-agent` 生态**：`hermes-gateway`（飞书/微信/TG/Napcat）、`hermes-feishu-card`、`hermes-dashboard`、`hermes-web-ui`、`hermes-terminal`、`acp-bridge`（`stdio-to-ws` 桥接 `hermes-acp` 监听 `3099`）、8 个 Profile（含 `code-worker` / `ops-worker` / `researcher` / `security` / `writer` / `game-dev` / `carnice`）。
-- **`ayin-control-core` & `ayin-autoloop`**（`/home/ayin/Current_Works/coworking/ayin-control-core`，运行在 `/srv/apps/ayin-control`、`ayin-autoloop`）：PG 事务级任务状态机、预算预留锁、`awaiting_acceptance` 门禁、隔离工程审查纵切原型（隔离 257/257 测试通过）。
-- **其他并发入口**：`dsh-web` + `/srv/dsh-bridge`（grokbot 只读优先桥）、`cloudcli`（Claude Code Web）、`wemux`、`ayin-portal`、`codex-relay`。
+- **`hermes-agent` 生态**：`hermes-gateway`（飞书/微信/TG/Napcat + 16 个启用 cron，其中 12 个无模型脚本）、`hermes-feishu-card`、`hermes-dashboard`（`0.0.0.0:9119 --insecure` 闲置）、`hermes-web-ui`（后台多拉起 3 个僵尸 Profile 网关）、`hermes-terminal`、`acp-bridge`（`3099`）、`default` + 8 个 Profile（`zhanwei-sentinel` 复用在主网关内；其余 `code-worker` / `ops-worker` / `researcher` / `security` / `writer` / `game-dev` / `carnice` 均处于空转或休眠）。另有 36 个 systemd 单元硬编码引用 `~/.hermes/`。
+- **`ayin-control-core` & `ayin-autoloop`**（`/home/ayin/Current_Works/coworking/ayin-control-core`、`/srv/apps/ayin-control`、`/srv/apps/ayin-autoloop`）：`ayin-control-core` 当前**已停机**（`0 MiB`，隔离 257/257 测试通过，是核心确定性原语的主要复用源）；`ayin-autoloop-hub` 当前由 Paseo 发布目录拉起，但 99.89% 为空心跳。
+- **其他并发入口**：`dsh-web` + `/srv/dsh-bridge`（grokbot 只读优先白名单桥，Ops Surface L1 原型）、`cloudcli`、`wemux`（worker 陷 WSS 报错死循环）、`ayin-portal`、`codex-relay`。
 
 ### C. 全源采集与记忆（成熟度：极高，但协议未统一）
-- **`ayin-wechat`**（`/home/ayin/Current_Works/ayin-wechat`，运行在 `/srv/apps/ayin-wechat`）：全账号持续同步已启，归档 1,493,779 条消息（979 会话），含身份变化映射、每日预算控流、受控两会话 MemOS 桥接与 6 个只读 MCP 工具。
-- **`ayin-magic`**（`/home/ayin/Current_Works/ayin-magic`，运行在 `/srv/apps/ayin-magic`）：PC1/PC2 跨机去重录音采集、不可变原件、版本绑定用户纠错、任务账本、课程锚定、Wiki 视图与只读/受控 MCP。
-- **`MemOS` 栈**（`/srv/apps/memos`）：`memos-api-docker` + `neo4j-docker` + `qdrant-docker` + `redis-docker` + `memory-graph-api` + `memos-path-bridge` + `memreranker-proxy` + 带断点检查点的 Dream Batching。
+- **`ayin-wechat`**（`/home/ayin/Current_Works/ayin-wechat`，运行在 `/srv/apps/ayin-wechat`）：全账号持续只读同步已启，截至 2026-12-07 实测归档 **1,525,627 条消息（986 会话、380,728 媒体链接）**，含身份变化映射与 6 个只读 MCP 工具（受控 MemOS 同步因 `simple_struct.py` 哈希漂移已于 11-24 起 Fail-Closed 暂停；个人微信双向接入列为远期研究、不入一期）。
+- **`ayin-magic`**（`/home/ayin/Current_Works/ayin-magic`，运行在 `/srv/apps/ayin-magic`）：PC1/PC2 跨机去重录音采集（123 份文档 / 282 版本）、不可变原件、版本绑定用户纠错、任务账本、课程锚定、Wiki 视图与只读/受控 MCP。
+- **`MemOS` 栈**（`/srv/apps/memos`）：`memos-api-docker` + `neo4j-docker` + `qdrant-docker` + `redis-docker`（0 键空转）+ `memory-graph-api` + `memos-path-bridge`（僵尸）+ `memreranker-proxy`（`0.0.0.0:8001` 外发云端），四容器合计占 10.46 GiB RAM+Swap。
 - **记忆健康度测试**：`hermes-memory-rot-test`。
 
 ### D. 可观测性与全机运维治理（成熟度：高，待原语化封装）
-- **观测**：本机 `Langfuse`（已接入 Hermes 及 `memory_provenance` 埋点）、`ayinserver-status-mcp`、`io-watch`。
+- **观测**：本机 `Langfuse`（**已核销从未真正投产**；6 个容器已于 `2026-12-07 08:44` 优雅停机，仍占 36.1 GB NVMe 磁盘）、`ayinserver-status-mcp`、`io-watch`。
 - **运维规范与备份**：`/srv/ops/` 全套 SOP、`inventory/`、`filesystem-check.py`、每日 03:30 本地 Restic + 06:00 夸克网盘异地镜像（已抽样验证恢复）。
 
 ### E. 个人高频业务场景背景（影响时间流与优先级设计）

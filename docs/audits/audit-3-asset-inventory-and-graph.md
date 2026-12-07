@@ -135,7 +135,7 @@
 | `/srv/apps` | **58 GiB** | **`freevideo` 独占 49 GiB**（`prepared` 22G + `models` 15G + `envs` 11G）；其余 20 个服务合计 ~9 GiB（`wemux` 3.6G、`ayin-autoloop` 2.5G、`ayin-control` 814M、`ayin-paseo` 723M、`hermes-relay` 420M 等） | 全量纳入每日备份 → **`freevideo` 49 GiB 大模型/产物混入应用目录，建议后续按 SOP 迁离或剥离模型** |
 | `/home/ayin/Current_Works` | **54 GiB** | 现役与待复核项目工作区（含 60+ 项目目录） | 纳入每日备份；旧 Syncthing 双向同步已暂停 |
 | `/home/ayin` 工具与缓存层 | **~41 GiB** | `.hermes`（13G）、`.local`（11G）、`miniconda3`（8.0G）、`.cache`（6.3G）、`.npm`（1.9G）、`comfy`（566M）、`wiki`（259M） | `.hermes`/配置入备；缓存排除 |
-| `/srv/data` | **27 GiB+** | `ayin-wechat`（24 GiB，含 149 万+消息归档与媒体）、`ayin-magic`（1.1 GiB）、`ayin-control`（838 MiB）、`class-mansys`（303 MiB+，root MySQL 子目录未计入）等（共 9 个 root 子目录不可读） | 纳入 root 阶段 Restic；部分数据库另有每日逻辑导出 |
+| `/srv/data` | **27 GiB+** | `ayin-wechat`（24 GiB，截至 12-07 实测 1,525,627 条消息归档与媒体）、`ayin-magic`（1.1 GiB）、`ayin-control`（838 MiB）、`class-mansys`（303 MiB+，root MySQL 子目录未计入）等（共 9 个 root 子目录不可读） | 纳入 root 阶段 Restic；部分数据库另有每日逻辑导出 |
 | `/home/ayin/Scratch` | **16 GiB+** | 临时实验/验收证据目录（5 个 root 子目录未计入；46 个目录超 30 天未动） | **不纳入**日常成果备份 |
 | `/home/ayin/Worktrees` | **15 GiB** | 并行开发 Git Worktrees | 纳入每日备份 |
 | `/home/ayin/Archives` | **4.6 GiB** | 2026 年归档项目与 Git bundle 留档 | 纳入每日备份 |
@@ -161,7 +161,7 @@
 | 分类域 | 外部平台 / 生态 | 交互方向与能力范围 | 宿主机承载服务 / 接口（实测） | 隐私 / 出口与风险注记 |
 |---|---|---|---|---|
 | **即时通讯与社交通道** | **飞书（Feishu）** | 双向对话交互、流式卡片回复、个人 Beta 作用域桥接、自检通知 | `hermes-gateway`、`hermes-feishu-card`、`ayin-personal-beta` | 耦合于 Hermes Gateway（Audit-1 重点解耦对象） |
-| | **微信（WeChat 个人归档）** | 单向只读全账号持续采集（979 会话 / 149 万+消息，原件留 PC1 `E:\`）、两会话受控 MemOS 桥接、6 个只读 MCP 查询工具 | PC1 `Ayin-WeChat-TwoConversations` + `/srv/apps/ayin-wechat` + `integration--ayin-wechat-memos.timer` | **Tier-0 极高敏私有数据**；全账号模型处理已关闭，每日估算预算预留 ¥1。**【2026-12-07 批注】**：个人微信双向/主动接入纳入远期专项研究（见 `strategic-horizons.md`），**明确不加入一期工程建设** |
+| | **微信（WeChat 个人归档）** | 单向只读全账号持续采集（截至 12-07 实测 986 会话 / 1,525,627 条消息 / 380,728 媒体链接，原件留 PC1 `E:\`）、两会话受控 MemOS 桥接（11-24 起因哈希漂移暂停）、6 个只读 MCP 查询工具 | PC1 `Ayin-WeChat-TwoConversations` + `/srv/apps/ayin-wechat` + `integration--ayin-wechat-memos.timer` | **Tier-0 极高敏私有数据**；全账号模型处理已关闭，每日估算预算预留 ¥1。**【2026-12-07 批注】**：个人微信双向/主动接入纳入远期专项研究（见 `strategic-horizons.md`），**明确不加入一期工程建设** |
 | | **微信（iLink 机器人）** | 班级管理系统双向长轮询对话与主动事务通知 | `class-mansys-ilink`、`class-mansys-channel-notify` | 面向班级业务作用域，独立于个人归档 |
 | | **QQ（NapCat）** | 双向消息网关（白名单约束） | Docker `napcat`（host 网络）+ `hermes-gateway` | 原路径回退保留；需防账号风控 |
 | | **知乎（Zhihu）** | 经反检测浏览器发布文章/回答 + 4 个只读检索/热榜 MCP 工具 | `zhihu-publish` + `camofox` + Hermes MCP（`zhihu-*`） | 涉及外部内容发布，需人工验收门禁 |
@@ -210,7 +210,7 @@
 5. **高价值外部 SaaS / 订阅 / 数据源盲区**：
    - 除已接入的微信、讯飞 Magic、飞书、QQ、163 邮箱、知乎、GitHub、校网外，还有哪些**核心个人数据源与付费订阅**（如 Notion/Obsidian/Flomo、主用邮箱、B 站/RSS/播客、银行/账单、日历/待办 SaaS、OpenAI/Claude/Gemini/DeepSeek/Cursor 等账号与套餐配额边界）需纳入 Asset Graph 的 `ExternalChannel / SaaS` 层（仅登记类别、配额与信任域，不存凭据）？
 6. **本次只读盘点发现的现役漂移项（需确认是否纳入后续清理工单）**：
-   - `langfuse-*` 全部 6 个容器已于约 4 小时前退出（`web`/`worker` 为退出码 137），系有意停机还是内存/OOM 触发？
+   - `langfuse-*` 全部 6 个容器停机：**【Audit-2 + 用户已核销】** 已实证为 `2026-12-07 08:44:25 CST` 优雅 `SIGTERM` 停机（`OOMKilled=false`），且用户确认 Langfuse 从未真正投产（待 ADR-0005 决定回收 36.1 GB 磁盘）。
    - `/etc/cloudflared/config.yml`（25 条 ingress）与实际运行的 `/home/ayin/.cloudflared/config.yml`（3 条 ingress）存在配置分叉，哪份是当前权威生产配置？
    - 16 个 2026-12-03 已归档项目未更新 `inventory/projects/*.json`、8 个运行中用户服务未登记 `inventory/services/`、`/srv/apps/freevideo`（49 GiB 含 15 GiB 模型）混入日常 `/srv/apps` 备份范围。
 
@@ -386,7 +386,7 @@ AyinOS/registry/assets/
     ram_gib: 23
     vram_mib: 15008
   target_lifecycle_policy: on_demand_with_idle_unload  # ADR-0004
-  current_observed_policy: always_on_legacy            # 事实与目标分离，供治理追踪
+  current_observed_policy: temporary_experiment_20261207  # 用户 12-07 上午临时实验，无长期本地主力依赖
   refs:
     ops_ref: /srv/ops/inventory/resources/existing-models.json
 
@@ -413,9 +413,9 @@ AyinOS/registry/assets/
   raw_archive_authority: node:ayin-win1
   server_mirror_node: node:ayin-server
   scale_snapshot:
-    conversations: 979
-    messages: 1493779
-    snapshot_date: "2026-11-11"
+    conversations: 986
+    messages: 1525627
+    snapshot_date: "2026-12-07"
   downstream_gate:
     memos_bridge_scope: two_conversations_only
     daily_budget_cny: 1.0
@@ -495,11 +495,11 @@ AyinOS/registry/assets/
 flowchart TB
     subgraph TZ_CORE["Trust Zone: Core Local Host (ayin-server)"]
         SRV["ayin-server (Primary Full Node / Ubuntu 26.04 / 14C / 45G RAM / 10.126.126.4)"]
-        GPU["RTX 5060 Ti (16G VRAM / basalt 15G resident)"]
+        GPU["RTX 5060 Ti (16G VRAM / basalt 15G temp experiment)"]
         STORE_ROOT["Local NVMe ext4 (961G / 78% used / 207G free)"]
         STORE_RESTIC["Local Restic Repo (/backups 122G / same SSD)"]
-        SVC_CTRL["Control Planes (ayin-paseo / hermes / ayin-control / wemux / dsh)"]
-        SVC_INGEST["Collectors and Memory (ayin-wechat / ayin-magic / MemOS / Langfuse Exited)"]
+        SVC_CTRL["Control Planes (ayin-paseo / hermes / ayin-control stopped / wemux / dsh)"]
+        SVC_INGEST["Collectors and Memory (ayin-wechat 1.525M / ayin-magic / MemOS / Langfuse Exited)"]
         SVC_BIZ["Apps and Campus (cyberswat / class-mansys / campus-mutual / freevideo)"]
         MIHOMO["AyinLink Mihomo (SG-Agent-Pool fail-closed REJECT)"]
         ATRUST["atrust-vpn Container (Loopback SOCKS 1080)"]
@@ -509,23 +509,23 @@ flowchart TB
         WIN1["ayin-win1 PC1 (Win11 25H2 / EasyTier 10.126.126.2 / E: Archive)"]
         WIN2["ayin-win2 PC2 (ONEXPLAYER X1 i / Win11 Pro / Reserved .3)"]
         PHONE["Android 16 Phone (Hermesrelay WSS + Sideload Calendar + Paseo)"]
-        WATCH["JuWei A80 Watch (Android 8.1 Go / 4G LTE / Project IoT)"]
     end
 
     subgraph TZ_CLOUD["Trust Zone: Cloud Relays, Egress and Elastic Compute"]
         ECS["ali-relay / Aliyun ECS (cn-beijing / 1.2G free RAM / PayByTraffic)"]
-        VPS_SOCKS["Overseas VPS (vps-socks-relay / US Emergency SOCKS5)"]
-        TOKYO["tokyo-relay -> tokyo-forum (SSH Config Only / Unverified)"]
+        VPS_SOCKS["Overseas VPS (vps-socks-relay / Owner No Recollection - Audit)"]
         AUTODL["AutoDL Cloud GPU (On-Demand Training)"]
         CF["Cloudflare Edge (Tunnel + Access)"]
         QUARK["Quark Cloud Drive (Offsite Restic Mirror / 21394 objs)"]
     end
 
-    subgraph TZ_EXT["Trust Zone: External Channels, SaaS and Campus"]
+    subgraph TZ_EXT["Trust Zone: External Channels, Community and Project Assets"]
         AI_STRICT["Strict-Region AI Providers (OpenAI / Gemini / Claude / Antigravity)"]
         AI_CN["Domestic AI and Channels (DeepSeek / Feishu / QQ / WeChat iLink / Zhihu / GitHub)"]
         IFLYTEK["iFlytek Magic Cloud (Voice Notes Source)"]
         CAMPUS["Campus Intranet Systems"]
+        TOKYO["tokyo-relay -> tokyo-forum (Hermes Community Asset - Non-Personal)"]
+        WATCH["JuWei A80 Watch (Heat-Stress Project Asset - Non-Personal)"]
         HEAT_SRV["Heat-Stress Project Servers (EMQX / Model / Django)"]
     end
 

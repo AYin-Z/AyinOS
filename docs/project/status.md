@@ -21,6 +21,7 @@
   - [Audit-1：Hermes 与存量控制面解耦审计](../audits/audit-1-hermes-and-control-planes.md)
   - [Audit-2：记忆底座迁移成本、多模态兼容性与可观测性审计](../audits/audit-2-memory-multimodal-and-observability.md)
   - [Audit-3：全域个人资产盘点与 Personal Asset Graph 提案](../audits/audit-3-asset-inventory-and-graph.md)
+- [x] **M0.8 V3 架构与工程基线收敛 + 全仓“项目之宪”一致性清理**：完成 V3 三图总纲、施工域与统一 `ayin-forge` 编排设计、远期战略边界落盘、2026 前沿记忆/可观测调研、[飞书开放平台深度调研](../architecture/feishu-platform-capabilities-2026.md)，并完成全仓 30 份文档 0 死链 0 口径漂移统一清理。
 
 ---
 
@@ -32,7 +33,7 @@
 | **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **Audit-2（修订版）+ 2026 前沿调研已就绪**：认同 **Option C（混合绞杀演进）** 总路径（先建不可变事件湖 + 多模态索引 + 纠错账本 + 隐私门禁），待拍板语义层走 **C1（可插拔前沿开源引擎）** 还是 **C2（全自研 + 评测门禁）**，以及 `ayin-lens` 选型（原生 OTel/SQLite 溯源账本 + 可选临时 Phoenix，退役未投产 Langfuse）。 | `证据与前沿调研就绪，待拍板` → 拟固化为 **ADR-0005** |
 | **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
 | **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已按用户批注核销 4 项归属（A80 手表=项目资产、东京双机=Hermes 社区资产、额外 Win Relay=代维第三方、`vps-socks-relay`=无印象待溯源），剩余少量外部盲区确认后立 ADR-0006。 | `拓扑已拍板，部分盲区已核销` → 拟固化为 **ADR-0006** |
-| **OD-05** | 自研微内核交互模型、技术栈与旁路秘书边界 | 待对齐：单入口反面痛点、微内核栈（Go + Web/TS + Python vs 全栈 TS；SQLite WAL vs PG）、旁路秘书默认托管 vs 平级模式。 | `讨论中` → 拟固化为 **ADR-0007** |
+| **OD-05** | 自研微内核技术栈与飞书多身份落地形态 | **交互模型与飞书能力边界已对齐**（参谋交互层 Envoy Council + 飞书长连接/CardKit/话题群/`[Ayin 拟定]`辅助日历，详见 [feishu-platform-capabilities-2026.md](../architecture/feishu-platform-capabilities-2026.md)）；**待拍板**：微内核与 `ayin-node` 语言栈（Go 单二进制 + Web/TS + Python 外环 vs 全栈 TS）及账本存储（SQLite WAL vs PG），以及确认飞书混合多身份（3–4 核心 App + 长尾卡片 Header）方案。 | `调研就绪，选型待拍板` → 拟固化为 **ADR-0007** |
 
 ---
 

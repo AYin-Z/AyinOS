@@ -63,6 +63,7 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 - **施工域划分、高自动脚手架与文档保鲜规范**：[docs/engineering/work-domains-and-scaffolding.md](docs/engineering/work-domains-and-scaffolding.md)
 - **2026 社区与商业竞品调研**：[docs/architecture/market-research-2026.md](docs/architecture/market-research-2026.md)
 - **2026 前沿记忆与轻量可观测性专题调研**：[docs/architecture/memory-and-observability-frontier-2026.md](docs/architecture/memory-and-observability-frontier-2026.md)
+- **飞书开放平台技术能力与约束调研（主 IM / 日历 / 智囊团基线）**：[docs/architecture/feishu-platform-capabilities-2026.md](docs/architecture/feishu-platform-capabilities-2026.md)
 - **架构决策记录（ADR）**：[docs/adr/README.md](docs/adr/README.md)
 - **Phase 0.5 只读实证审计报告**：[docs/audits/README.md](docs/audits/README.md)
 
