@@ -450,13 +450,13 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/check_repo.py",
     },
     "M3-1": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-astra",
         "prompt": (
             "按 `docs/specs/01-auth-and-action-ledger.md`、`docs/specs/02-session-handoff.md` 与 `tests/baselines/control-core-v0.1-baseline.json`，"
             "在 `packages/axis/` 与 `packages/gate/` 用 Go（独立 SQLite WAL，可用 modernc.org/sqlite 纯 Go 驱动免 CGO 坑）实现单事务动作账本、轻量个人多级审批（L0/L1/L2）、基础会话交接状态机及基线重放测试。"
             "专注干净核心业务，严禁修改 `packages/strata/` 或 `packages/lens/` 以保证与 M3-2 零冲突。"
         ),
-        "verify_cmd": "cd packages/axis && go vet ./... && go test -race ./...",
+        "verify_cmd": "python3 ops/scripts/run_go_tests.py --module packages/axis",
     },
     "M3-2": {
         "model": "gpt-6.1-terra",
@@ -468,7 +468,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py --module packages/strata --module packages/lens",
     },
     "M3-3": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-astra",
         "prompt": (
             "串起完整端到端垂直业务闭环：在 `adapters/feishu/` 实现离线飞书兼容入站（持久化 ACK + 双层去重 + 月配额账本），在 `packages/vessel/` 实现 1 个受限本地适配器，"
             "在 `packages/web/` 提供极简状态页，串联已有 Go 模块 `packages/axis`（module ayinos/axis）、`packages/strata`（module ayinos/strata）、`packages/lens`（module ayinos/lens）跑通一条完整的离线端到端集成测试（零触碰现役服务与端口）。"
@@ -477,7 +477,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-1": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-astra",
         "prompt": (
             "独立统一安全对抗加固轮：对照 `docs/audits/astra-design-review-v0.1.md` 在已跑通的垂直闭环上集中补齐："
             "Tier-0 四出口拦截、服务身份禁代签验收、外派群隔离策略、故障风暴聚合限流，并编写对应红队自动化测试全部跑绿。"
@@ -486,7 +486,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-2": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-astra",
         "prompt": (
             "全套断电、热切、满盘与空目录灾备恢复实战演练：在 `tests/resilience/` 编写并跑通丢回执重启对账、热切脏文件交接、限盘保审批、对象发布中断/坏原件/旧快照防复活及空目录独立恢复测试，并记录实测指标。"
             "新建 Go 测试模块请使用相对路径 `replace` 引用仓内模块，宿主侧验收前会自动同步 `go.sum`。"
@@ -1151,6 +1151,11 @@ class ForgeStore:
             )
         return self.get_intent_detail(intent_id)
 
+    def count_intent_runs(self, intent_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM worker_runs WHERE intent_id = ?", (intent_id,)).fetchone()
+            return int(row[0]) if row else 0
+
     def requeue_intent(
         self,
         intent_id: str,
@@ -1158,6 +1163,7 @@ class ForgeStore:
         reset_retries: bool = True,
         clear_error: bool = False,
         reason: str = "",
+        escalate_model: str = "",
     ) -> dict[str, Any]:
         """Safely move a blocked/failed intent back into queued/ready so autopilot can retry it."""
         now = utc_now_iso()
@@ -1169,16 +1175,18 @@ class ForgeStore:
                 return self.get_intent_detail(intent_id)
             next_retry = 0 if reset_retries else int(row["retry_count"])
             next_err = "" if clear_error else str(row["last_error"] or "")
+            next_model = escalate_model or str(row["assigned_model"] or "")
             conn.execute(
                 """
                 UPDATE intents
                 SET status = 'queued',
                     retry_count = ?,
                     last_error = ?,
+                    assigned_model = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (next_retry, next_err, now, intent_id),
+                (next_retry, next_err, next_model, now, intent_id),
             )
             self._recompute_ready_states(conn, now)
         if reason.strip():

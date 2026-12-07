@@ -258,11 +258,19 @@ def apply_planner_mutation(store: ForgeStore, mutation: dict[str, Any]) -> dict[
         if not item or item.get("status") not in ("blocked", "failed"):
             skipped.append(f"skip-requeue:{iid}")
             continue
+        # Circuit breaker: prevent infinite Planner requeue loops on the same intent (cap total runs at 5)
+        total_runs = store.count_intent_runs(iid)
+        if total_runs >= 5:
+            skipped.append(f"skip-requeue-cap:{iid}:runs={total_runs}")
+            continue
         try:
+            # Auto-escalate codex model to gpt-6.2-astra when Planner requeues a previously failed fast-model intent
+            escalate = "gpt-6.2-astra" if item.get("worker_kind") == "codex" else ""
             store.requeue_intent(
                 iid,
                 reset_retries=bool(rq.get("reset_retries", True)),
                 reason=str(rq.get("reason") or ""),
+                escalate_model=escalate,
             )
             requeued_intents.append(iid)
         except (KeyError, ValueError) as exc:

@@ -352,6 +352,13 @@ class ForgeStoreTests(unittest.TestCase):
         self.assertIn("packages/axis", child["verify_cmd"])
         self.assertEqual(self.store.get_intent_detail("M3-1")["status"], "ready")
         self.assertEqual(self.store.get_intent_detail("M3-1")["retry_count"], 0)
+        self.assertEqual(self.store.get_intent_detail("M3-1")["assigned_model"], "gpt-6.2-astra")
+
+        from autopilot import select_worker_model
+        m0, e0 = select_worker_model({"worker_kind": "codex", "assigned_model": "gpt-6.1-terra", "retry_count": 0}, prior_runs=0)
+        self.assertEqual((m0, e0), ("gpt-6.1-terra", False))
+        m1, e1 = select_worker_model({"worker_kind": "codex", "assigned_model": "gpt-6.1-terra", "retry_count": 1}, prior_runs=1)
+        self.assertEqual((m1, e1), ("gpt-6.2-astra", True))
 
     def test_auto_reverify_blocked_parent_and_worktree_doc_reset(self) -> None:
         import subprocess

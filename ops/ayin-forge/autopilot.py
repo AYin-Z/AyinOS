@@ -127,7 +127,23 @@ def sync_go_modules(wt: Path, changed_files: list[str], verify_cmd: str, intent_
     return synced_files
 
 
-def build_stateless_prompt(store: ForgeStore, intent: dict[str, Any]) -> str:
+DEFAULT_FAST_MODEL = "gpt-6.1-terra"
+DEFAULT_ESCALATION_MODEL = "gpt-6.2-astra"
+
+
+def select_worker_model(item: dict[str, Any], *, prior_runs: int = 0) -> tuple[str, bool]:
+    """Select worker model with automatic retry escalation (fast -> high-reasoning)."""
+    worker_kind = str(item.get("worker_kind") or "codex")
+    if worker_kind != "codex":
+        return str(item.get("assigned_model") or ""), False
+    assigned = str(item.get("assigned_model") or DEFAULT_FAST_MODEL)
+    retries = int(item.get("retry_count") or 0)
+    if (retries >= 1 or prior_runs >= 1) and assigned == DEFAULT_FAST_MODEL:
+        return DEFAULT_ESCALATION_MODEL, True
+    return assigned, False
+
+
+def build_stateless_prompt(store: ForgeStore, intent: dict[str, Any], *, escalated: bool = False) -> str:
     """Assemble compact stateless prompt with upstream verified facts (no bloated raw logs)."""
     parts: list[str] = []
     upstream_facts = store.get_upstream_facts(intent["id"])
@@ -150,6 +166,12 @@ def build_stateless_prompt(store: ForgeStore, intent: dict[str, Any]) -> str:
 
     if intent.get("last_error"):
         parts.append(f"\n【上一次尝试失败原因（请针对修复）】\n{intent['last_error']}")
+
+    if escalated:
+        parts.append(
+            "\n【重试升档执行要求】前一次轻模型中途停步未能跑通全部验收项，本次已自动升级为高推理模型。"
+            "请基于当前工作树已有代码，一次性补齐所有剩余功能与测试用例，亲自执行完整验收命令确认 100% 全绿后再结束（禁止只修局部就提前退出）。"
+        )
 
     doc_rule = ""
     if str(intent.get("milestone") or "").upper() != "M5":
@@ -469,8 +491,9 @@ def step_autopilot(
         )
         slots = max(0, max_parallel - running_count)
         for item in ready_list[:slots]:
-            prompt = build_stateless_prompt(store, item)
-            model = str(item.get("assigned_model") or ("gpt-6.1-terra" if item["worker_kind"] == "codex" else ""))
+            prior_runs = store.count_intent_runs(str(item["id"]))
+            model, escalated = select_worker_model(item, prior_runs=prior_runs)
+            prompt = build_stateless_prompt(store, item, escalated=escalated)
             res = dispatcher(
                 store,
                 intent_id=item["id"],
@@ -482,7 +505,8 @@ def step_autopilot(
                 detached=True,
                 worktree_root=worktree_root,
             )
-            events.append(f"自动派发 {item['id']} ({res['worker_kind']} · {res['run_id']})")
+            esc_tag = f"↑{model}" if escalated else (model or res["worker_kind"])
+            events.append(f"自动派发 {item['id']} ({res['worker_kind']}/{esc_tag} · {res['run_id']})")
             running_count += 1
 
     # 5. Determine terminal / paused state
