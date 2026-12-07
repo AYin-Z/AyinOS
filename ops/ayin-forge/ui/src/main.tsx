@@ -54,6 +54,8 @@ import {
   type ForgeSnapshot,
   type IntentDetail,
   type SearchHit,
+  type StageItem,
+  type TypedEdgeItem,
 } from './types';
 
 type TabId = 'explore' | 'domains' | 'feed';
@@ -283,8 +285,74 @@ function toolContent(result: Awaited<ReturnType<typeof app.callServerTool>>): un
   return result.structuredContent;
 }
 
+function normalizeSnapshot(raw: unknown): { snap: ForgeSnapshot | null; staleServer: boolean } {
+  if (!raw || typeof raw !== 'object') return { snap: null, staleServer: false };
+  const sc = raw as Partial<ForgeSnapshot>;
+  if (Array.isArray(sc.stages)) return { snap: sc as ForgeSnapshot, staleServer: false };
+  if (!Array.isArray(sc.domains) || !Array.isArray(sc.intents)) return { snap: null, staleServer: false };
+  const stageMap = new Map<string, StageItem>();
+  for (const intent of sc.intents) {
+    const sid = intent.stage_id || intent.milestone || 'M0';
+    let st = stageMap.get(sid);
+    if (!st) {
+      const ord = Number.parseInt(sid.replace(/\D+/g, ''), 10);
+      st = {
+        id: sid,
+        title: sid,
+        sort_order: Number.isFinite(ord) ? ord : 99,
+        status: 'verified',
+        counts: { total: 0, verified: 0 },
+        member_intent_ids: [],
+      };
+      stageMap.set(sid, st);
+    }
+    st.member_intent_ids.push(intent.id);
+    st.counts.total += 1;
+    if (intent.status === 'verified') st.counts.verified += 1;
+    else st.status = 'active';
+  }
+  const stages = [...stageMap.values()].sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id));
+  const typed_edges: TypedEdgeItem[] = [
+    ...stages.flatMap((s) =>
+      s.member_intent_ids.map((id) => ({ id: `c:${s.id}:${id}`, from: s.id, to: id, kind: 'contains' as const })),
+    ),
+    ...(sc.edges ?? []).map((e) => ({ id: `d:${e.from}:${e.to}`, from: e.from, to: e.to, kind: 'depends' as const })),
+  ];
+  const intents = sc.intents.map((i) => ({
+    ...i,
+    stage_id: i.stage_id || i.milestone,
+    relation_kind: i.relation_kind || (i.parent_intent_id ? 'subtask' : 'root'),
+    revision: i.revision ?? 1,
+    active_run_id: i.active_run_id ?? null,
+    superseded_by: i.superseded_by ?? null,
+    gate_id: i.gate_id ?? '',
+    candidate_sha: i.candidate_sha ?? '',
+    scopes: i.scopes ?? [],
+    pending_approval: i.pending_approval ?? 0,
+    verification_source: i.verification_source ?? 'legacy',
+  }));
+  const facts: FactItem[] = (sc.facts ?? sc.recent_facts ?? []).map((f) => ({
+    ...f,
+    lifecycle: f.lifecycle ?? 'active',
+  }));
+  return {
+    staleServer: true,
+    snap: {
+      ...(sc as ForgeSnapshot),
+      graph_revision: sc.graph_revision ?? 0,
+      stages,
+      intents,
+      typed_edges,
+      facts,
+      active_blockers: sc.active_blockers ?? [],
+      gate_receipts: sc.gate_receipts ?? [],
+    },
+  };
+}
+
 function AyinForgeApp() {
   const [snapshot, setSnapshot] = useState<ForgeSnapshot | null>(null);
+  const [staleServer, setStaleServer] = useState<boolean>(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('explore');
   const [filterDomain, setFilterDomain] = useState<string | null>(null);
@@ -366,14 +434,17 @@ function AyinForgeApp() {
         arguments: {},
       });
       if (request !== snapshotRequest.current) return;
-      const sc = toolContent(res) as ForgeSnapshot | undefined;
-      if (sc && Array.isArray(sc.stages)) {
+      const { snap: sc, staleServer: isStale } = normalizeSnapshot(toolContent(res));
+      if (sc) {
+        setStaleServer(isStale);
         setSnapshot(sc);
         if (sc.autopilot?.target_milestone) setTargetMilestone(sc.autopilot.target_milestone);
         if (sc.autopilot?.mode === 'static' || sc.autopilot?.mode === 'planner') {
           setAutopilotMode(sc.autopilot.mode);
         }
         if (selectedIntent.current) void fetchIntentDetail(selectedIntent.current);
+      } else {
+        setBootError('MCP 服务端返回了不兼容的快照结构，请在插件管理重新启用 ayin-forge 后再打开。');
       }
     } catch (err) {
       if (request !== snapshotRequest.current) return;
@@ -385,8 +456,9 @@ function AyinForgeApp() {
     let alive = true;
     app.ontoolresult = (result) => {
       if (!alive) return;
-      const sc = result.structuredContent as ForgeSnapshot | undefined;
-      if (sc && Array.isArray(sc.stages)) {
+      const { snap: sc, staleServer: isStale } = normalizeSnapshot(result.structuredContent);
+      if (sc) {
+        setStaleServer(isStale);
         if (sc.filters?.domain_id) setFilterDomain(sc.filters.domain_id);
         if (sc.filters?.domain_id || sc.filters?.milestone) {
           void fetchSnapshot();
@@ -766,8 +838,11 @@ function AyinForgeApp() {
             </button>
             {menuOpen && (
               <div className="dropdown-menu">
-                <div className="dropdown-group-label">推进目标里程碑</div>
-                {(['M2', 'M3', 'M4', 'M5'] as const).map((m) => (
+                <div className="dropdown-group-label">推进目标阶段</div>
+                {(snapshot.stages.length > 0
+                  ? snapshot.stages.map((s) => s.id)
+                  : ['M2', 'M3', 'M4', 'M5', 'M6']
+                ).map((m) => (
                   <button
                     key={m}
                     type="button"
@@ -839,6 +914,11 @@ function AyinForgeApp() {
 
       <div className="sub-strip">
         <div className="sub-strip-left">
+          {staleServer && (
+            <span className="pill warn" title="当前 MCP 后端仍为旧进程，请在插件管理关闭再启用 ayin-forge 以加载 v0.4 后端">
+              MCP 为旧版进程 · 请重载插件
+            </span>
+          )}
           {isAutopilotRunning && <span className="live-dot" />}
           <span
             className={`pill${isAutopilotRunning ? ' run' : snapshot.autopilot?.status === 'completed' ? ' ok' : ''}`}
