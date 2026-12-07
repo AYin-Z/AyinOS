@@ -1,0 +1,153 @@
+package web_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ayinos/axis"
+	"ayinos/feishu"
+	"ayinos/lens"
+	"ayinos/strata"
+	"ayinos/vessel"
+	"ayinos/web"
+)
+
+func TestOfflineBusinessLoop(t *testing.T) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	raw := `{"schema":"2.0","header":{"tenant_key":"tenant","event_id":"delivery1","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_id":{"open_id":"owner"}},"message":{"message_id":"message1","message_type":"text","content":"{\"text\":\"timetable\"}"}}}`
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	inbox, err := feishu.Open(path("inbox"), 1)
+	check(err)
+	ack, err := inbox.Receive(ctx, []byte(raw), now)
+	check(err)
+	check(inbox.Close())
+	inbox, err = feishu.Open(path("inbox"), 1)
+	check(err)
+	defer inbox.Close()
+	alias := strings.Replace(raw, "delivery1", "delivery2", 1)
+	for _, delivery := range []string{raw, alias} {
+		replay, err := inbox.Receive(ctx, []byte(delivery), now)
+		check(err)
+		if replay != ack {
+			t.Fatal("unstable ACK")
+		}
+	}
+	conflict := strings.Replace(alias, "message1", "message2", 1)
+	if _, err = inbox.Receive(ctx, []byte(conflict), now); !errors.Is(err, feishu.ErrConflict) {
+		t.Fatalf("delivery reuse: %v", err)
+	}
+	next := strings.Replace(conflict, "delivery2", "delivery3", 1)
+	overflow, err := inbox.Receive(ctx, []byte(next), now)
+	check(err)
+	if !ack.ReplyReserved || overflow.ReplyReserved {
+		t.Fatal("monthly reply limit not enforced")
+	}
+	fresh := strings.NewReplacer("delivery3", "delivery4", "message2", "message3").Replace(next)
+	renewed, err := inbox.Receive(ctx, []byte(fresh), now.AddDate(0, 1, 0))
+	check(err)
+	if !renewed.ReplyReserved {
+		t.Fatal("new month has no reply budget")
+	}
+
+	ledger, err := axis.Open(path("axis"))
+	check(err)
+	defer ledger.Close()
+	check(ledger.InitBudget(ctx, 8))
+	task, query, err := inbox.Book(ctx, ack, ledger)
+	check(err)
+	replay, _, err := inbox.Book(ctx, ack, ledger)
+	check(err)
+	if task != replay {
+		t.Fatal("duplicate task")
+	}
+	run := task + "-run"
+	check(ledger.StartRun(ctx, task, run, 1))
+	check(ledger.MarkRunStarted(ctx, run))
+	archive, err := strata.Open(path("strata"), path("objects"), "user")
+	check(err)
+	defer archive.Close()
+	original := []byte("timetable Monday")
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(original))
+	check(archive.PutOriginal(ctx, digest, original))
+	blob, err := archive.Status(ctx, digest)
+	check(err)
+	stamp := now.Format(time.RFC3339)
+	source := strata.Envelope{SchemaVersion: "1.0", SpaceID: "local", EventID: "018f0000-0000-7000-8000-000000000001", EventType: "env.user.note", Source: strata.Source{Instance: "fixture", Key: "timetable", Version: "revision-one"}, OccurredAt: stamp, ReceivedAt: stamp, CommittedAt: stamp, PrivacyTier: "private", Modality: "text", Blobs: []strata.Blob{blob}}
+	check(archive.Put(ctx, source, string(original)))
+	source.EventID = "018f0000-0000-7000-8000-000000000002"
+	source.CorrectsVersion = source.Source.Version
+	source.Source.Version = "revision-two"
+	check(archive.Put(ctx, source, "timetable Tuesday"))
+	traces, err := lens.Open(path("lens"))
+	check(err)
+	defer traces.Close()
+	owner := `["tenant","owner"]` // simulated trusted fixture identity, separate from message text
+	lookup := vessel.NewLookup(archive, run, "local", query, source.EventID)
+	routine, err := ledger.Prepare(ctx, axis.Action{Key: lookup.Key(), Hash: lookup.Intent(), Run: run, Principal: "local-worker", ActorType: "agent", Source: "offline", Authorization: "local-search", Policy: "v1", Level: "L1"})
+	check(err)
+	policy := axis.ApprovalPolicy{Version: "v1", Owner: owner, Routine: map[string]map[string]bool{"local-worker": {lookup.Intent(): true}}}
+	check(ledger.ApplyPolicy(ctx, routine.Key, policy, ""))
+	check(ledger.Dispatch(ctx, routine.Key, 0, routine.Authorization, lookup))
+	action, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, axis.Action{Key: task + "-publish", Run: run, Principal: owner, ActorType: "human", Source: "offline", Authorization: "local-receipt", Policy: "v1", Level: "L2", Amount: 1})
+	check(err)
+	provider, err := vessel.Open(path("receipts"), action.Key)
+	check(err)
+	defer provider.Close()
+	if _, err = provider.Execute(ctx, "other"); err == nil {
+		t.Fatal("unscoped execution")
+	}
+	check(ledger.Dispatch(ctx, action.Key, 0, action.Authorization, provider))
+	receipt, err := provider.Query(ctx, action.Key)
+	check(err)
+	if receipt != "" {
+		t.Fatal("premature dispatch")
+	}
+	for _, stage := range []string{"review", "test", "build", "publish", "verify"} {
+		check(ledger.PassGate(ctx, task, "local-worker", stage, "independent-reviewer"))
+	}
+
+	if err = ledger.ApplyPolicy(ctx, action.Key, policy, "other"); err == nil {
+		t.Fatal("unauthorized decision")
+	}
+	check(ledger.ApplyPolicy(ctx, action.Key, policy, owner))
+	check(ledger.Dispatch(ctx, action.Key, 0, action.Authorization, provider))
+	receipt, err = provider.Query(ctx, action.Key)
+	check(err)
+	if receipt == "" {
+		t.Fatal("missing receipt")
+	}
+	actual := int64(1)
+	check(ledger.CompleteRun(ctx, run, "succeeded", receipt, &actual))
+	if err = ledger.Accept(ctx, task, owner, receipt, false); err == nil {
+		t.Fatal("unsigned acceptance")
+	}
+	check(ledger.Accept(ctx, task, owner, receipt, true))
+	status, err := web.OpenStatus(path("axis"), traces)
+	check(err)
+	defer status.Close()
+	response := httptest.NewRecorder()
+	status.ServeHTTP(response, httptest.NewRequest("GET", "/status?action="+action.Key, nil))
+	if response.Code != 200 {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	for _, value := range []string{"accepted", source.EventID, "revision-two", "owner", receipt} {
+		if !strings.Contains(response.Body.String(), value) {
+			t.Errorf("missing %q in status", value)
+		}
+	}
+}
