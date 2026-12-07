@@ -222,7 +222,7 @@ func replay(t *testing.T, c baselineCase) {
 		if s.Action != "" || s.ApprovalRevision != 0 {
 			_, e = l.Prepare(ctx, a)
 			must(t, e)
-			must(t, l.ApplyPolicy(ctx, a.Key, ApprovalPolicy{Version: a.Policy}, ""))
+			must(t, l.ApplyPolicy(ctx, a.Key, ApprovalPolicy{Version: a.Policy}, Identity{}))
 			if s.Action == "unknown" {
 				claimed, e := l.ClaimDispatch(ctx, a.Key, a.Epoch, a.Authorization)
 				must(t, e)
@@ -325,7 +325,11 @@ func replay(t *testing.T, c baselineCase) {
 			if actor == "verified_owner" {
 				actor = "owner"
 			}
-			err = l.Accept(ctx, "task", actor, op.Artifact, op.Actor == "verified_owner" || op.Actor == "other_human")
+			kind := "service"
+			if op.Actor == "verified_owner" || op.Actor == "other_human" {
+				kind = "human"
+			}
+			err = l.Accept(ctx, "task", op.Artifact, AuthenticatedIdentity(actor, kind))
 		case "gate":
 			if op.Status != "passed" {
 				t.Fatal("unknown gate status")

@@ -39,7 +39,7 @@ func TestConcurrentPrepareDispatchAndRecovery(t *testing.T) {
 	if _, err = l.Prepare(ctx, a); !errors.Is(err, ErrConflict) {
 		t.Fatalf("conflict: %v", err)
 	}
-	if err = l.Approve(ctx, "key", "v1", false); err != nil {
+	if err = l.Approve(ctx, "key", "v1"); err != nil {
 		t.Fatal(err)
 	}
 	claimed := make([]bool, count)
@@ -101,7 +101,7 @@ func TestResolveSettlesReservationAtomically(t *testing.T) {
 			if _, err = l.Prepare(ctx, a); err != nil {
 				t.Fatal(err)
 			}
-			if err = l.Approve(ctx, a.Key, a.Policy, false); err != nil {
+			if err = l.Approve(ctx, a.Key, a.Policy); err != nil {
 				t.Fatal(err)
 			}
 			if ok, err := l.ClaimDispatch(ctx, a.Key, a.Epoch, a.Authorization); err != nil || !ok {

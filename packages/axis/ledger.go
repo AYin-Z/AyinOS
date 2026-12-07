@@ -81,6 +81,12 @@ func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
 
 // Prepare atomically creates the pending dispatch and its budget reservation.
 func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
+	if a.Source == SourceExternalGroup {
+		return Action{}, ErrTransition
+	}
+	if a.Source == SourceWebContent {
+		a.Level = "L2"
+	}
 	if a.Key == "" || a.Hash == "" || a.Principal == "" || a.Source == "" || a.Authorization == "" || a.Policy == "" || a.Epoch < 0 || a.Amount < 0 || (a.ActorType != "human" && a.ActorType != "agent" && a.ActorType != "service") || (a.Level != "L0" && a.Level != "L1" && a.Level != "L2") {
 		return Action{}, errors.New("invalid action")
 	}
@@ -153,9 +159,9 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 }
 
 // Approve accepts a decision only after the caller has applied the versioned policy.
-// For L2, verifiedHuman is a trusted identity result, not a user-supplied claim.
-func (l *Ledger) Approve(ctx context.Context, key, policy string, verifiedHuman bool) error {
-	res, err := l.db.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE business_key=? AND policy=? AND state='pending' AND decision='pending' AND (level != 'L2' OR (actor_type='human' AND ?=1))`, key, policy, verifiedHuman)
+// L2 decisions use ApplyPolicy with a transport-authenticated identity.
+func (l *Ledger) Approve(ctx context.Context, key, policy string) error {
+	res, err := l.db.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE business_key=? AND policy=? AND state='pending' AND decision='pending' AND source NOT IN ('web-content','external-group') AND level!='L2'`, key, policy)
 	if err != nil {
 		return err
 	}
@@ -172,6 +178,8 @@ func (l *Ledger) Approve(ctx context.Context, key, policy string, verifiedHuman 
 // ClaimDispatch durably claims a single outbound attempt before any external call.
 func (l *Ledger) ClaimDispatch(ctx context.Context, key string, epoch int64, authorization string) (bool, error) {
 	res, err := l.db.ExecContext(ctx, `UPDATE actions SET state='dispatched' WHERE business_key=? AND state='pending' AND decision='approved' AND epoch=? AND authorization=?
+ AND source != 'external-group'
+ AND (source != 'web-content' OR (level='L2' AND EXISTS(SELECT 1 FROM approval_bindings WHERE action=actions.id AND decider!='')))
  AND NOT EXISTS(SELECT 1 FROM session_actions sa JOIN sessions s ON s.id=sa.session WHERE sa.action=actions.id AND (s.active=0 OR s.epoch!=actions.epoch OR s.executor!=sa.executor))
  AND NOT EXISTS(SELECT 1 FROM run_actions ra JOIN runs r ON r.id=ra.run JOIN task_versions v ON v.task=r.task
  LEFT JOIN approval_bindings b ON b.action=ra.action WHERE ra.action=actions.id AND (r.state!='running' OR b.revision IS NOT v.revision))`, key, epoch, authorization)

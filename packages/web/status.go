@@ -36,20 +36,23 @@ func PrepareReference(ctx context.Context, l *axis.Ledger, archive *strata.Store
 		return axis.Action{}, err
 	}
 	space, eventID := citation.Space, citation.Event
-	record, err := archive.Get(ctx, space, eventID)
+	record, err := archive.PublicProjection(space).Get(ctx, eventID)
 	if err != nil {
 		return axis.Action{}, err
 	}
-	reference, _ := json.Marshal([]string{space, eventID, record.Envelope.Source.Version})
+	reference, err := json.Marshal([]string{space, eventID, record.Envelope.Source.Version})
+	if err != nil {
+		return axis.Action{}, err
+	}
 	action.Hash = fmt.Sprintf("%x", sha256.Sum256(reference))
 	prepared, err := l.Prepare(ctx, action)
 	if err != nil {
 		return axis.Action{}, err
 	}
-	trace := lens.Trace{ID: prepared.ID, Domain: "offline-reference", Reference: eventID, Detail: string(reference), RecordedAt: time.Now()}
+	trace := lens.Trace{ID: prepared.ID, Domain: "public-reference-v1", Reference: lookup.ID, RecordedAt: time.Now()}
 	if err = traces.Put(ctx, trace); err != nil {
 		existing, readErr := traces.Get(ctx, prepared.ID)
-		if readErr != nil || existing.Domain != trace.Domain || existing.Detail != trace.Detail || existing.Reference != eventID {
+		if readErr != nil || existing.Domain != trace.Domain || existing.Detail != trace.Detail || existing.Reference != lookup.ID {
 			return axis.Action{}, err
 		}
 	}
@@ -57,11 +60,15 @@ func PrepareReference(ctx context.Context, l *axis.Ledger, archive *strata.Store
 }
 
 type Status struct {
-	db     *sql.DB
-	traces *lens.Store
+	db      *sql.DB
+	traces  *lens.Store
+	archive *strata.Store
 }
 
-func OpenStatus(axisPath string, traces *lens.Store) (*Status, error) {
+func OpenStatus(axisPath string, traces *lens.Store, archive *strata.Store) (*Status, error) {
+	if traces == nil || archive == nil {
+		return nil, errors.New("status requires trace and archive stores")
+	}
 	abs, err := filepath.Abs(axisPath)
 	if err != nil {
 		return nil, err
@@ -71,7 +78,7 @@ func OpenStatus(axisPath string, traces *lens.Store) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Status{db, traces}, nil
+	return &Status{db: db, traces: traces, archive: archive}, nil
 }
 func (s *Status) Close() error { return s.db.Close() }
 
@@ -88,11 +95,11 @@ func (s *Status) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var v struct{ Task, State, Event, Version, Approver, Receipt, Accepted string }
-	var id, hash string
-	err := s.db.QueryRowContext(r.Context(), `SELECT tasks.id,tasks.state,a.id,a.hash,coalesce(b.decider,''),a.receipt,coalesce(ac.decider,'')
+	var id, hash, run string
+	err := s.db.QueryRowContext(r.Context(), `SELECT tasks.id,tasks.state,a.id,a.hash,runs.id,coalesce(b.decider,''),a.receipt,coalesce(ac.decider,'')
  FROM actions a JOIN run_actions ra ON ra.action=a.id JOIN runs ON runs.id=ra.run JOIN tasks ON tasks.id=runs.task
  LEFT JOIN approval_bindings b ON b.action=a.id LEFT JOIN deliveries d ON d.run=runs.id LEFT JOIN acceptances ac ON ac.artifact=d.artifact
- WHERE a.business_key=?`, r.URL.Query().Get("action")).Scan(&v.Task, &v.State, &id, &hash, &v.Approver, &v.Receipt, &v.Accepted)
+ WHERE a.business_key=?`, r.URL.Query().Get("action")).Scan(&v.Task, &v.State, &id, &hash, &run, &v.Approver, &v.Receipt, &v.Accepted)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -102,12 +109,42 @@ func (s *Status) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trace, err := s.traces.Get(r.Context(), id)
-	var ref []string
-	if err != nil || trace.Domain != "offline-reference" || fmt.Sprintf("%x", sha256.Sum256([]byte(trace.Detail))) != hash || json.Unmarshal([]byte(trace.Detail), &ref) != nil || len(ref) != 3 || ref[1] != trace.Reference {
+	var citation vessel.Citation
+	if err != nil {
 		http.Error(w, "引用尚未核实", 503)
 		return
 	}
-	v.Event, v.Version = ref[1], ref[2]
+	switch trace.Domain {
+	case "public-reference-v1":
+		var citationJSON string
+		err = s.db.QueryRowContext(r.Context(), `SELECT a.receipt FROM actions a JOIN run_actions ra ON ra.action=a.id
+ WHERE a.id=? AND ra.run=? AND a.state='confirmed' AND a.level='L1' AND a.authorization='local-search'`, trace.Reference, run).Scan(&citationJSON)
+		if err != nil || json.Unmarshal([]byte(citationJSON), &citation) != nil {
+			http.Error(w, "引用尚未核实", 503)
+			return
+		}
+	case "offline-reference":
+		var legacy []string
+		if json.Unmarshal([]byte(trace.Detail), &legacy) != nil || len(legacy) != 3 || trace.Reference != legacy[1] {
+			http.Error(w, "引用尚未核实", 503)
+			return
+		}
+		citation = vessel.Citation{Space: legacy[0], Event: legacy[1]}
+	default:
+		http.Error(w, "引用尚未核实", 503)
+		return
+	}
+	record, err := s.archive.PublicProjection(citation.Space).Get(r.Context(), citation.Event)
+	if err != nil {
+		http.Error(w, "引用尚未核实", 503)
+		return
+	}
+	reference, err := json.Marshal([]string{citation.Space, citation.Event, record.Envelope.Source.Version})
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(reference)) != hash {
+		http.Error(w, "引用尚未核实", 503)
+		return
+	}
+	v.Event, v.Version = citation.Event, record.Envelope.Source.Version
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = page.Execute(w, v)
 }

@@ -38,7 +38,7 @@ func (p *Lookup) Query(ctx context.Context, key string) (string, error) {
 	}
 	records, err := p.archive.Search(ctx, p.space, p.query, 100)
 	if err != nil {
-		return "", err
+		return "", strata.ErrProjection
 	}
 	for _, r := range records {
 		if r.Envelope.EventID == p.event {

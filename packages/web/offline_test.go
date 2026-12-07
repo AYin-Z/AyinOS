@@ -87,7 +87,7 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	blob, err := archive.Status(ctx, digest)
 	check(err)
 	stamp := now.Format(time.RFC3339)
-	source := strata.Envelope{SchemaVersion: "1.0", SpaceID: "local", EventID: "018f0000-0000-7000-8000-000000000001", EventType: "env.user.note", Source: strata.Source{Instance: "fixture", Key: "timetable", Version: "revision-one"}, OccurredAt: stamp, ReceivedAt: stamp, CommittedAt: stamp, PrivacyTier: "private", Modality: "text", Blobs: []strata.Blob{blob}}
+	source := strata.Envelope{SchemaVersion: "1.0", SpaceID: "local", EventID: "018f0000-0000-7000-8000-000000000001", EventType: "env.user.note", Source: strata.Source{Instance: "fixture", Key: "timetable", Version: "revision-one"}, OccurredAt: stamp, ReceivedAt: stamp, CommittedAt: stamp, PrivacyTier: "public", Modality: "text", Blobs: []strata.Blob{blob}}
 	check(archive.Put(ctx, source, string(original)))
 	source.EventID = "018f0000-0000-7000-8000-000000000002"
 	source.CorrectsVersion = source.Source.Version
@@ -101,7 +101,7 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	routine, err := ledger.Prepare(ctx, axis.Action{Key: lookup.Key(), Hash: lookup.Intent(), Run: run, Principal: "local-worker", ActorType: "agent", Source: "offline", Authorization: "local-search", Policy: "v1", Level: "L1"})
 	check(err)
 	policy := axis.ApprovalPolicy{Version: "v1", Owner: owner, Routine: map[string]map[string]bool{"local-worker": {lookup.Intent(): true}}}
-	check(ledger.ApplyPolicy(ctx, routine.Key, policy, ""))
+	check(ledger.ApplyPolicy(ctx, routine.Key, policy, axis.Identity{}))
 	check(ledger.Dispatch(ctx, routine.Key, 0, routine.Authorization, lookup))
 	action, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, axis.Action{Key: task + "-publish", Run: run, Principal: owner, ActorType: "human", Source: "offline", Authorization: "local-receipt", Policy: "v1", Level: "L2", Amount: 1})
 	check(err)
@@ -121,10 +121,10 @@ func TestOfflineBusinessLoop(t *testing.T) {
 		check(ledger.PassGate(ctx, task, "local-worker", stage, "independent-reviewer"))
 	}
 
-	if err = ledger.ApplyPolicy(ctx, action.Key, policy, "other"); err == nil {
+	if err = ledger.ApplyPolicy(ctx, action.Key, policy, axis.AuthenticatedIdentity("other", "human")); err == nil {
 		t.Fatal("unauthorized decision")
 	}
-	check(ledger.ApplyPolicy(ctx, action.Key, policy, owner))
+	check(ledger.ApplyPolicy(ctx, action.Key, policy, axis.AuthenticatedIdentity(owner, "human")))
 	check(ledger.Dispatch(ctx, action.Key, 0, action.Authorization, provider))
 	receipt, err = provider.Query(ctx, action.Key)
 	check(err)
@@ -133,11 +133,11 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	}
 	actual := int64(1)
 	check(ledger.CompleteRun(ctx, run, "succeeded", receipt, &actual))
-	if err = ledger.Accept(ctx, task, owner, receipt, false); err == nil {
+	if err = ledger.Accept(ctx, task, receipt, axis.AuthenticatedIdentity(owner, "service")); err == nil {
 		t.Fatal("unsigned acceptance")
 	}
-	check(ledger.Accept(ctx, task, owner, receipt, true))
-	status, err := web.OpenStatus(path("axis"), traces)
+	check(ledger.Accept(ctx, task, receipt, axis.AuthenticatedIdentity(owner, "human")))
+	status, err := web.OpenStatus(path("axis"), traces, archive)
 	check(err)
 	defer status.Close()
 	response := httptest.NewRecorder()
@@ -150,4 +150,26 @@ func TestOfflineBusinessLoop(t *testing.T) {
 			t.Errorf("missing %q in status", value)
 		}
 	}
+	trace, err := traces.Get(ctx, action.ID)
+	check(err)
+	if trace.Reference != routine.ID || trace.Detail != "" {
+		t.Fatalf("trace carried archive metadata: %+v", trace)
+	}
+
+	// A private correction must also close the exit for a previously rendered reference.
+	const marker = "SYNTHETIC_PRIVATE_CORRECTION"
+	source.EventID = "018f0000-0000-7000-8000-000000000003"
+	source.CorrectsVersion = source.Source.Version
+	source.Source.Version = marker
+	source.PrivacyTier = "private"
+	check(archive.Put(ctx, source, marker))
+	response = httptest.NewRecorder()
+	status.ServeHTTP(response, httptest.NewRequest("GET", "/status?action="+action.Key, nil))
+	if response.Code != 503 || strings.Contains(response.Body.String(), marker) || strings.Contains(response.Body.String(), "revision-two") {
+		t.Fatalf("status exposed restricted lineage: %d %s", response.Code, response.Body.String())
+	}
+	if _, err = web.PrepareReference(ctx, ledger, archive, traces, routine.Key, action); !errors.Is(err, strata.ErrProjection) {
+		t.Fatalf("restricted lineage reached reference preparation: %v", err)
+	}
+
 }

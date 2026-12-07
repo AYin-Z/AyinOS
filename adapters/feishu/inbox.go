@@ -20,6 +20,7 @@ type event struct {
 	Schema string
 	Header struct {
 		Tenant string `json:"tenant_key"`
+		App    string `json:"app_id"`
 		ID     string `json:"event_id"`
 		Type   string `json:"event_type"`
 	}
@@ -31,6 +32,7 @@ type event struct {
 		}
 		Message struct {
 			ID      string `json:"message_id"`
+			Chat    string `json:"chat_id"`
 			Content string
 			Type    string `json:"message_type"`
 		}
@@ -39,6 +41,7 @@ type event struct {
 type Inbox struct {
 	db    *sql.DB
 	limit int
+	group GroupBinding
 }
 type ACK struct {
 	Tenant, Message string
@@ -46,6 +49,25 @@ type ACK struct {
 }
 
 func Open(path string, monthlyLimit int) (*Inbox, error) {
+	return open(path, monthlyLimit, GroupBinding{})
+}
+
+// GroupBinding comes from the server's configuration for one offline ingress.
+// External groups only get a project read command, with no personal action tools.
+type GroupBinding struct {
+	App, Tenant, Chat, Space string
+}
+
+func OpenProject(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
+	if group.App == "" || group.Tenant == "" || group.Chat == "" || group.Space == "" {
+		return nil, ErrScope
+	}
+	return open(path, monthlyLimit, group)
+}
+
+var ErrScope = errors.New("offline ingress outside configured scope")
+
+func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 	if path == "" || monthlyLimit < 1 {
 		return nil, errors.New("persistent inbox and positive quota required")
 	}
@@ -65,7 +87,13 @@ func Open(path string, monthlyLimit int) (*Inbox, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Inbox{db, monthlyLimit}, nil
+	if err = bindScope(db, group); err != nil {
+		if closeErr := db.Close(); closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
+		return nil, err
+	}
+	return &Inbox{db: db, limit: monthlyLimit, group: group}, nil
 }
 func (i *Inbox) Close() error { return i.db.Close() }
 
@@ -77,6 +105,14 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 		return ACK{}, err
 	}
 	h, m, s := e.Header, e.Event.Message, e.Event.Sender.ID.Open
+	if i.group == (GroupBinding{}) {
+		// The legacy offline fixture has no group routing information.
+		if m.Chat != "" || h.App != "" {
+			return ACK{}, ErrScope
+		}
+	} else if h.App != i.group.App || h.Tenant != i.group.Tenant || m.Chat != i.group.Chat {
+		return ACK{}, ErrScope
+	}
 	var content struct{ Text string }
 	if e.Schema != "2.0" || h.Type != "im.message.receive_v1" || h.Tenant == "" || h.ID == "" || s == "" || m.ID == "" || m.Type != "text" || json.Unmarshal([]byte(m.Content), &content) != nil || content.Text == "" || at.IsZero() {
 		return ACK{}, errors.New("invalid offline text event")
@@ -123,6 +159,9 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 
 // Book replays a committed message safely across the inbox/axis boundary.
 func (i *Inbox) Book(ctx context.Context, ack ACK, l *axis.Ledger) (task, query string, err error) {
+	if i.group != (GroupBinding{}) {
+		return "", "", ErrScope
+	}
 	var sender string
 	err = i.db.QueryRowContext(ctx, "SELECT sender,body FROM messages WHERE tenant=? AND message=?", ack.Tenant, ack.Message).Scan(&sender, &query)
 	if err != nil {
@@ -132,4 +171,52 @@ func (i *Inbox) Book(ctx context.Context, ack ACK, l *axis.Ledger) (task, query 
 	owner, _ := json.Marshal([]string{ack.Tenant, sender})
 	task, err = l.CreateTaskOnce(ctx, string(key), string(owner), query)
 	return
+}
+
+type ProjectCommand struct {
+	Space, Query  string
+	ReplyReserved bool
+}
+
+// ProjectQuery returns a committed command scoped to the configured project.
+func (i *Inbox) ProjectQuery(ctx context.Context, ack ACK) (ProjectCommand, error) {
+	if i.group == (GroupBinding{}) || ack.Tenant != i.group.Tenant {
+		return ProjectCommand{}, ErrScope
+	}
+	cmd := ProjectCommand{Space: i.group.Space}
+	err := i.db.QueryRowContext(ctx, "SELECT body,reserved FROM messages WHERE tenant=? AND message=?", ack.Tenant, ack.Message).Scan(&cmd.Query, &cmd.ReplyReserved)
+	if err != nil {
+		return ProjectCommand{}, ErrScope
+	}
+	return cmd, nil
+}
+
+func bindScope(db *sql.DB, group GroupBinding) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("CREATE TABLE IF NOT EXISTS inbox_scope(id INTEGER PRIMARY KEY CHECK(id=1), app TEXT, tenant TEXT, chat TEXT, space TEXT)"); err != nil {
+		return err
+	}
+	var stored GroupBinding
+	err = tx.QueryRow("SELECT app,tenant,chat,space FROM inbox_scope WHERE id=1").Scan(&stored.App, &stored.Tenant, &stored.Chat, &stored.Space)
+	if errors.Is(err, sql.ErrNoRows) {
+		var legacyMessages bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM messages)").Scan(&legacyMessages); err != nil {
+			return err
+		}
+		if legacyMessages && group != (GroupBinding{}) {
+			return ErrScope
+		}
+		if _, err = tx.Exec("INSERT INTO inbox_scope VALUES(1,?,?,?,?)", group.App, group.Tenant, group.Chat, group.Space); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if stored != group {
+		return ErrScope
+	}
+	return tx.Commit()
 }

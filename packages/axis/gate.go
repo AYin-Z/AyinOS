@@ -43,12 +43,12 @@ type ApprovalPolicy struct {
 }
 
 // ApplyPolicy leaves L2 pending until the configured owner confirms it.
-func (l *Ledger) ApplyPolicy(ctx context.Context, key string, policy ApprovalPolicy, human string) error {
+func (l *Ledger) ApplyPolicy(ctx context.Context, key string, policy ApprovalPolicy, decider Identity) error {
 	a, e := l.Get(ctx, key)
 	if e != nil {
 		return e
 	}
-	if a.Policy != policy.Version {
+	if a.Policy != policy.Version || a.Source == SourceExternalGroup || (a.Source == SourceWebContent && a.Level != "L2") {
 		return ErrTransition
 	}
 	switch a.Level {
@@ -58,7 +58,7 @@ func (l *Ledger) ApplyPolicy(ctx context.Context, key string, policy ApprovalPol
 			return ErrTransition
 		}
 	case "L2":
-		if human == "" || human != policy.Owner {
+		if !decider.human() || decider.id != policy.Owner {
 			return ErrTransition
 		}
 	default:
@@ -81,7 +81,7 @@ func (l *Ledger) ApplyPolicy(ctx context.Context, key string, policy ApprovalPol
 		return ErrTransition
 	}
 	if a.Level == "L2" {
-		if _, e = tx.ExecContext(ctx, "UPDATE approval_bindings SET decider=? WHERE action=?", human, a.ID); e != nil {
+		if _, e = tx.ExecContext(ctx, "UPDATE approval_bindings SET decider=? WHERE action=?", decider.id, a.ID); e != nil {
 			return e
 		}
 	}

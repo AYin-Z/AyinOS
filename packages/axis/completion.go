@@ -125,8 +125,8 @@ func (l *Ledger) RecoverDelivery(ctx context.Context, run string) error {
 	return e
 }
 
-func (l *Ledger) Accept(ctx context.Context, task, actor, artifact string, verifiedHuman bool) error {
-	if !verifiedHuman {
+func (l *Ledger) Accept(ctx context.Context, task, artifact string, actor Identity) error {
+	if !actor.human() {
 		return errors.New("TRUSTED_HUMAN_REQUIRED")
 	}
 	tx, e := l.db.BeginTx(ctx, nil)
@@ -138,13 +138,13 @@ func (l *Ledger) Accept(ctx context.Context, task, actor, artifact string, verif
 	if e = tx.QueryRowContext(ctx, `SELECT owner,state FROM tasks WHERE id=?`, task).Scan(&owner, &state); e != nil {
 		return e
 	}
-	if actor != owner {
+	if actor.id != owner {
 		return errors.New("TASK_OWNER_REQUIRED")
 	}
 	if state != "awaiting_acceptance" {
 		return ErrTransition
 	}
-	r, e := tx.ExecContext(ctx, `INSERT INTO acceptances SELECT artifact,? FROM deliveries JOIN runs ON runs.id=deliveries.run WHERE runs.task=? AND artifact=? AND runs.rowid=(SELECT max(rowid) FROM runs WHERE task=?)`, actor, task, artifact, task)
+	r, e := tx.ExecContext(ctx, `INSERT INTO acceptances SELECT artifact,? FROM deliveries JOIN runs ON runs.id=deliveries.run WHERE runs.task=? AND artifact=? AND runs.rowid=(SELECT max(rowid) FROM runs WHERE task=?)`, actor.id, task, artifact, task)
 	if e != nil {
 		return e
 	}

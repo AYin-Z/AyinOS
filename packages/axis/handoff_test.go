@@ -21,7 +21,7 @@ func TestHandoffPersistsAndFencesWriters(t *testing.T) {
 	a := Action{Session: "session", Executor: "old", Key: "old-action", Hash: "intent", Principal: "owner", ActorType: "human", Source: "session", Authorization: "grant", Policy: "v1", Level: "L0", Epoch: 1, Amount: 10}
 	_, err = l.Prepare(ctx, a)
 	must(t, err)
-	must(t, l.ApplyPolicy(ctx, a.Key, ApprovalPolicy{Version: a.Policy}, ""))
+	must(t, l.ApplyPolicy(ctx, a.Key, ApprovalPolicy{Version: a.Policy}, Identity{}))
 	h := Handoff{ID: "handoff", Session: "session", OldExecutor: "old", NewExecutor: "new", OldEpoch: 1, NewEpoch: 2}
 	if err = l.BeginHandoff(ctx, h); err != nil {
 		t.Fatal(err)
