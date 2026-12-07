@@ -249,10 +249,13 @@
 3. **Langfuse 拍板处置**：导出所需历史元数据（如有需要）→ 正式移除 6 个已停容器及 **`30.91 GB` 卷 + `5.17 GB` 镜像**，并同步更新 `health-v2` 巡检白名单消除 47 次无效告警；同时缓解 `MEMORY.md` / `USER.md` 仅剩 10–11 字符的写入锁死问题。
 4. **评估微信同步阻断**：无需再在 MemOS 上继续叠第 22 个补丁修复 `simple_struct.py` 哈希；保持 `ayin-wechat` 全账号 SQLite 采集独立运行，待 Stage 1 直接接入 `ayin-strata`。
 
-### Stage 1 · 建立 `ayin-strata` 统一网关、事件湖与多模态资产索引（绞杀层上线）
-1. 在 `ayin-strata` 落地四张核心契约表（SQLite WAL 或复用现有 PostgreSQL）：`events`（不可变事件湖 + `privacy_tier`）、`media_assets` & `media_spans`（内容寻址 + 时间戳 + 热/温/冷位置，预留智能眼镜 `clip/keyframe/scene` 层级）、`graph_nodes` & `graph_edges`（双时态有类型图谱）、`corrections`（版本绑定用户纠错账本）+ `vector_outbox`（与 Qdrant 强对账）。
-2. 在现有 `qdrant-docker` 创建新的标准化多模态集合（启用 `int8` 标量量化、`on_disk: true`、Named Vectors：`text` / `visual` / `audio_summary`），严格实现 **0 幽灵向量** 事务对账。
-3. 提供统一 `ayin-strata` MCP 与 HTTP 兼容薄层，率先将低耦合写入方切换过来：`codex-memory-worker` → `ayin-magic` → `ayin-wechat` → `ayin-autoloop` → `dsh-web`。
+### Stage 1 · 建立高抽象度“感知事件源”、`ayin-strata` 统一网关与多模态资产索引（绞杀层上线）
+1. **拉高事件源抽象层（目标：“感知用户的感知”）**：事件层不能只按微信/录音做表结构设计，而应抽象为模态无关的 **Universal Sensory Envelope（通用感知事件信封）**，确保对未来一切已知与未知传感器的最大兼容性：
+   - 统一承载听觉流（录音/通话）、视觉流（屏幕/拍照/未来智能眼镜连续视野）、社交与信息流（微信/飞书/邮件/日历）、数字行动流（Git/命令/浏览）、生理与空间情境流，以及与个人记忆物理分域的系统状态/报错流（`env.system.*` 驱动带外自维护）；
+   - 核心信封仅钉死极简通用字段：`event_id`、`stream_domain`、`modality`、`occurred_at`、`ingested_at`、`source_ref`、`owner_id / space_id`、`privacy_tier`、`payload_ref`（支持内联或内容寻址 Blob + 任意时空跨度 `span`）、`raw_hash` 与 `provenance`，具体解析与多模态衍生全部由下游可插拔处理器异步完成。
+2. 在 `ayin-strata` 落地核心契约表（SQLite WAL 或复用现有 PostgreSQL）：`events`（上述通用不可变事件湖）、`media_assets` & `media_spans`（内容寻址 + 时间戳/帧跨度 + 热/温/冷位置）、`graph_nodes` & `graph_edges`（双时态有类型图谱）、`corrections`（版本绑定用户纠错账本）+ `vector_outbox`（与 Qdrant 强对账）。
+3. 在现有 `qdrant-docker` 创建新的标准化多模态集合（启用 `int8` 标量量化、`on_disk: true`、Named Vectors：`text` / `visual` / `audio_summary`），严格实现 **0 幽灵向量** 事务对账。
+4. 提供统一 `ayin-strata` MCP 与 HTTP 兼容薄层，率先将低耦合写入方切换过来：`codex-memory-worker` → `ayin-magic` → `ayin-wechat` → `ayin-autoloop` → `dsh-web`。
 
 ### Stage 2 · 历史清洗迁移 + 本地按需 GPU 提炼闭环
 1. 只读导出 Neo4j `34,124` 条 `hermes` 活跃记忆：
