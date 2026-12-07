@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`Phase 0.5 完成 → 等待 ADR-0005 / ADR-0006 及自研控制面基线拍板，进入 Phase 1（V3 架构冻结与 Specs）`
+- **当前阶段**：`Phase 0.5 草案收口 → 等待用户批注拍板 ADR-0005/0006/0007 与 Checkpoint v0.1 施工计划，经 GPTAstra 复审后进入 Phase 1`
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -30,10 +30,10 @@
 | 编号 | 决策主题 | 当前结论 / 审计建议 | 状态 / 落盘 |
 |---|---|---|---|
 | **OD-01** | 现役四套控制面收口与单入口路线 | 复用可用部件，大刀阔斧定制二开/自研 AyinOS 统一控制面与单入口；Audit-1 已完成 Hermes 解耦盘点与复用模块清单。 | `已拍板` → [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md)（待补交互模型与微内核语言栈拍板） |
-| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **Audit-2（修订版）+ 2026 前沿调研已就绪**：认同 **Option C（混合绞杀演进）** 总路径（先建不可变事件湖 + 多模态索引 + 纠错账本 + 隐私门禁），待拍板语义层走 **C1（可插拔前沿开源引擎）** 还是 **C2（全自研 + 评测门禁）**，以及 `ayin-lens` 选型（原生 OTel/SQLite 溯源账本 + 可选临时 Phoenix，退役未投产 Langfuse）。 | `证据与前沿调研就绪，待拍板` → 拟固化为 **ADR-0005** |
+| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **Audit-2（修订版）+ 2026 前沿调研已收敛为 Proposed 草案**：采纳 **Option C（混合绞杀演进）**（先收数据主权层，保留 Qdrant，C2 起步 + 预留 C1 插槽 + 黄金评测硬门禁），主链路自建极轻 OTel `ayin-lens`，Wave 0 退役未投产 Langfuse。 | `Proposed 草案待批注` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md) |
 | **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
-| **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已按用户批注核销 4 项归属（A80 手表=项目资产、东京双机=Hermes 社区资产、额外 Win Relay=代维第三方、`vps-socks-relay`=无印象待溯源），剩余少量外部盲区确认后立 ADR-0006。 | `拓扑已拍板，部分盲区已核销` → 拟固化为 **ADR-0006** |
-| **OD-05** | 自研微内核技术栈与飞书多身份落地形态 | **交互模型与飞书能力边界已对齐**（参谋交互层 Envoy Council + 飞书长连接/CardKit/话题群/`[Ayin 拟定]`辅助日历，详见 [feishu-platform-capabilities-2026.md](../architecture/feishu-platform-capabilities-2026.md)）；**待拍板**：微内核与 `ayin-node` 语言栈（Go 单二进制 + Web/TS + Python 外环 vs 全栈 TS）及账本存储（SQLite WAL vs PG），以及确认飞书混合多身份（3–4 核心 App + 长尾卡片 Header）方案。 | `调研就绪，选型待拍板` → 拟固化为 **ADR-0007** |
+| **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已按用户批注核销 4 项归属，三源分治零双写、7 实体 × 8 有向边 Schema 与脱敏门禁已成文。 | `Proposed 草案待批注` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md) |
+| **OD-05** | 自研微内核技术栈、飞书落地与演进分诊台 | 建议 **Go 单二进制微内核/`ayin-node`/`ayin-forge` + TS/React 可视化与 AGY MCP App + Python 外环 + SQLite WAL**；飞书走长连接 + 话题群 + CardKit v1 + 混合多身份 + `[Ayin 拟定]` 辅助日历；L2 将“代表大会”重构为「演进分诊台 / RFC Arbiter」。 | `Proposed 草案待批注` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
 
 ---
 
@@ -55,9 +55,9 @@
 
 ## 4. 下一阶段路线（Phase 1）
 
-1. 完成 **OD-05（单入口交互与微内核栈）**、**ADR-0005（记忆与观测）** 与 **ADR-0006（个人资产图与盲区核销）** 拍板；
-2. 执行 `AGENTS.md 1.1` 规定的**前项目散落组件归拢台账**，并冻结 **AyinOS V3 架构总图**、**六大施工域与轻量施工脚手架**（[work-domains-and-scaffolding.md](../engineering/work-domains-and-scaffolding.md)）及分波次减熵计划（Wave 0 止血 → Wave 1 依赖剥离 → Wave 2 控制面与记忆切流）；
-3. 起草 `docs/specs/` 核心协议规范并启动检查点自治开发。
+1. 用户逐一批注并拍板 [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md)、[ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md)、[ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) 与 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md)；
+2. 修订定稿后由 **GPTAstra** 对全套设计执行一轮对抗式架构复审，排查前期遗漏会导致后期灾难的隐性缺陷并吸收修正；
+3. 按 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 进入 `M1`（搭通 `ayin-forge` + Antigravity MCP App 双图可视化插件）→ `M2`（履行 `AGENTS.md 1.1` 散落组件归拢台账 + 冻结 `docs/specs/` + 自动化门禁）→ `M3~M5`（`D1~D5` 隔离 Worktree 并行自治施工与人类交付包生成）。
 
 ## 5. 远期专题候选（明确不纳入 Phase 1）
 

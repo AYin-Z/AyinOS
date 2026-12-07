@@ -61,6 +61,7 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 - **现役资产收敛矩阵**：[docs/architecture/consolidation-map.md](docs/architecture/consolidation-map.md)
 - **远期战略构想与预留边界**：[docs/architecture/strategic-horizons.md](docs/architecture/strategic-horizons.md)
 - **施工域划分、高自动脚手架与文档保鲜规范**：[docs/engineering/work-domains-and-scaffolding.md](docs/engineering/work-domains-and-scaffolding.md)
+- **第一期施工计划（Checkpoint v0.1 草案）**：[docs/engineering/checkpoint-v0.1-plan.md](docs/engineering/checkpoint-v0.1-plan.md)
 - **2026 社区与商业竞品调研**：[docs/architecture/market-research-2026.md](docs/architecture/market-research-2026.md)
 - **2026 前沿记忆与轻量可观测性专题调研**：[docs/architecture/memory-and-observability-frontier-2026.md](docs/architecture/memory-and-observability-frontier-2026.md)
 - **飞书开放平台技术能力与约束调研（主 IM / 日历 / 智囊团基线）**：[docs/architecture/feishu-platform-capabilities-2026.md](docs/architecture/feishu-platform-capabilities-2026.md)
