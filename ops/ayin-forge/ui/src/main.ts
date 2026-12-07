@@ -758,14 +758,24 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot(): Promise<void> {
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (!snapshot) {
-    await fetchSnapshot();
-  } else {
-    render();
+  try {
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (!snapshot) {
+      await fetchSnapshot();
+    } else {
+      render();
+    }
+  } catch (err) {
+    const root = document.getElementById('root');
+    if (root) {
+      root.innerHTML = `<div class="boot" style="flex-direction:column;gap:8px;padding:24px">
+        <div style="color:var(--err);font-weight:700">Ayin Forge 连接失败</div>
+        <pre class="log-pre">${esc(err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err))}</pre>
+      </div>`;
+    }
   }
 }
 

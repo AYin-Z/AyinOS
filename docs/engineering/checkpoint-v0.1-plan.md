@@ -14,8 +14,9 @@
 
 到达 `Checkpoint v0.1` 时，按 **`M0 施工插件 → M1 归拢基线 → M2 冻结骨架契约 → M3 业务垂直闭环 → M4 统一安全与容灾对抗加固 → M5 独立验收与交付包`** 交付：
 
-0. **M0 · 极简 ARTEX 施工插件 `ayin-forge`（AGY 插件 + 侧边栏双图 MCP App）**：
-   - 纯开发期极薄核心（不定义运行期发布权、不持生产凭据）：SQLite WAL 意图链与 `D0–D5` 施工域图谱（`.local-state/forge.db`，不入 Git）+ FTS5 跨工蜂 Trace 检索 + 隔离 Worktree 派发 `codex`/`dsh` 工人 + 每次合并绑定基线提交并重跑真实测试；
+0. **M0 · 极简 ARTEX 施工插件 `ayin-forge`（后期带外维护层与自进化操作面原型 + AGY 双图 MCP App）**：
+   - **定位**：`ayin-forge` 既是当前开发期的并行施工指挥台，也是**后期 AyinOS 带外维护层（OOB Maintenance Plane）与受控自修改/自进化（RSI）的直接原型操作面**——未来 Ayin 自身发起的报错修补、外环适配器演化与架构迭代均复用这一套操作面；在 `v0.1` 阶段保持零生产凭据、不触碰现役服务，后续在 `M4/v0.2` 叠加运行期发布分权。
+   - **核心能力**：SQLite WAL 意图链与 `D0–D5` 施工域图谱（`.local-state/forge.db`，不入 Git）+ FTS5 跨工蜂 Trace 检索 + 隔离 Worktree 派发 `codex`/`dsh` 工人 + 每次合并绑定基线提交并重跑真实测试；
    - Antigravity 右侧边栏与左侧全局页均支持打开 **`Ayin Forge`** 双图可视化面板（施工域覆盖图 × ARTEX 意图推进链），实时看节点状态、Diff、测试证据并一键跳转打开工作区文件。
 1. **M1 · 散落组件归拢与行为基线完结**（履行 `AGENTS.md 1.1`）：
    - 补齐 `consolidation-map.md` 中所有前项目散落组件（含 `ayinserver-status-mcp`、`dsh-memos-plugin`、`hermes-memory-rot-test`、`~/.hermes/scripts/` 非 Hermes 脚本 vs 宿主运维脚本、`ayin-control-core`、`ayin-autoloop`、`ayin-paseo`、`wemux`）的调用方、四类处置与迁移单；
