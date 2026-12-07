@@ -191,6 +191,14 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         hits = store.search_traces(query, limit=limit)
         return json.dumps({"query": query, "count": len(hits), "hits": hits}, ensure_ascii=False, indent=2)
 
+    @mcp.tool(name="forge_get_intent", title="Inspect Single Intent & Worker Runs")
+    def forge_get_intent(intent_id: str) -> str:
+        """Inspect one intent's acceptance criteria, dependencies, facts, and recent worker run status/tail."""
+        detail = store.get_intent_detail(intent_id)
+        for run in detail.get("runs", []):
+            run["pid_alive"] = is_pid_alive(int(run.get("pid") or 0)) if run.get("status") == "running" else False
+        return json.dumps(detail, ensure_ascii=False, indent=2)
+
     # --- App-only tools (invisible to LLM context, callable directly by the MCP App UI) ---
 
     @mcp.tool(name="forge_ui_snapshot", meta=APP_ONLY_META)

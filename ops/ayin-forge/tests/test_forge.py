@@ -100,6 +100,40 @@ class ForgeStoreTests(unittest.TestCase):
         self.assertIn("--ignore-user-config", cmd)
         self.assertIn("read-only", cmd)
         self.assertIn("gpt-6.1-terra", cmd)
+        dsh_cmd = build_worker_command(
+            "dsh", self.repo, pf, read_only=False, git_common_dir=self.repo / ".git"
+        )
+        self.assertIn("headless", dsh_cmd)
+        self.assertIn("--approval-policy", dsh_cmd)
+        self.assertIn("never", dsh_cmd)
+        self.assertIn("--add-dir", dsh_cmd)
+        self.assertEqual(dsh_cmd[-1], "-")
+
+    def test_real_worktree_lifecycle(self) -> None:
+        import subprocess
+        from worker import ensure_worktree
+
+        repo = Path(self.tmp.name) / "repo"
+        wt_root = Path(self.tmp.name) / "wts"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        wt_path, branch, base = ensure_worktree(repo, "D1", "M1-1", worktree_root=wt_root)
+        self.assertTrue((wt_path / "README.md").exists())
+        self.assertEqual(branch, "forge/d1-m1-1")
+        self.assertTrue(len(base) >= 7)
+
+        # Calling again reuses the existing worktree idempotently
+        wt_path2, branch2, _ = ensure_worktree(repo, "D1", "M1-1", worktree_root=wt_root)
+        self.assertEqual(wt_path, wt_path2)
+        self.assertEqual(branch, branch2)
+
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_path)], check=True)
 
     def test_mcp_server_tools_and_ui_resource(self) -> None:
         html_file = Path(self.tmp.name) / "board.html"

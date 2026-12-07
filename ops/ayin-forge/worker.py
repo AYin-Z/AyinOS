@@ -76,6 +76,7 @@ def build_worker_command(
     prompt_file: Path,
     model: str = "",
     read_only: bool = False,
+    git_common_dir: Path | None = None,
 ) -> list[str]:
     if worker_kind == "codex":
         codex_bin = shutil.which("codex") or "/home/ayin/.local/bin/codex"
@@ -90,14 +91,28 @@ def build_worker_command(
             "-C",
             str(work_dir),
         ]
+        if not read_only and git_common_dir is not None and git_common_dir.exists():
+            cmd.extend(["--add-dir", str(git_common_dir)])
         if model:
             cmd.extend(["-m", model])
         cmd.append("-")
         return cmd
     if worker_kind == "dsh":
         dsh_bin = shutil.which("dsh") or "/home/ayin/.local/bin/dsh"
-        prompt_text = prompt_file.read_text(encoding="utf-8")
-        return [dsh_bin, "-p", prompt_text]
+        perm = "read-only" if read_only else "workspace-write"
+        cmd = [
+            dsh_bin,
+            "--profile",
+            "headless",
+            "--approval-policy",
+            "never",
+            "--permission-mode",
+            perm,
+        ]
+        if not read_only and git_common_dir is not None and git_common_dir.exists():
+            cmd.extend(["--add-dir", str(git_common_dir)])
+        cmd.append("-")
+        return cmd
     raise ValueError(f"Unsupported worker_kind: {worker_kind}")
 
 
@@ -146,8 +161,11 @@ def dispatch_worker(
     )
     prompt_path.write_text(wrapped_prompt, encoding="utf-8")
 
-    cmd = build_worker_command(worker_kind, work_dir, prompt_path, model=model, read_only=read_only)
-    cmd_preview = " ".join(cmd[:8]) + (" ..." if len(cmd) > 8 else "")
+    git_common = store.repo_path / ".git"
+    cmd = build_worker_command(
+        worker_kind, work_dir, prompt_path, model=model, read_only=read_only, git_common_dir=git_common
+    )
+    cmd_preview = " ".join(cmd[:10]) + (" ..." if len(cmd) > 10 else "")
 
     runner_script = Path(__file__).resolve()
     wrapper_cmd = [
@@ -233,11 +251,19 @@ def _execute_internal_run(args: list[str]) -> int:
     parser.add_argument("--writable", action="store_true")
     ns = parser.parse_args(args)
 
-    store = ForgeStore(db_path=Path(ns.db), repo_path=Path(ns.repo))
+    repo_path = Path(ns.repo)
+    store = ForgeStore(db_path=Path(ns.db), repo_path=repo_path)
     work_dir = Path(ns.work_dir)
     prompt_file = Path(ns.prompt_file)
     log_file = Path(ns.log_file)
-    cmd = build_worker_command(ns.worker_kind, work_dir, prompt_file, model=ns.model, read_only=ns.read_only)
+    cmd = build_worker_command(
+        ns.worker_kind,
+        work_dir,
+        prompt_file,
+        model=ns.model,
+        read_only=ns.read_only,
+        git_common_dir=repo_path / ".git",
+    )
 
     exit_code = 1
     try:
@@ -245,7 +271,7 @@ def _execute_internal_run(args: list[str]) -> int:
             proc = subprocess.run(
                 cmd,
                 cwd=str(work_dir),
-                stdin=fin if ns.worker_kind == "codex" else subprocess.DEVNULL,
+                stdin=fin,
                 stdout=fout,
                 stderr=subprocess.STDOUT,
                 text=True,
