@@ -1,0 +1,135 @@
+"""Unit & contract tests for ayin-forge core (store, DAG, FTS5, worktree helper, MCP server)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+FORGE_DIR = Path(__file__).resolve().parents[1]
+if str(FORGE_DIR) not in sys.path:
+    sys.path.insert(0, str(FORGE_DIR))
+
+from server import APP_URI, create_server
+from store import ForgeStore
+from worker import build_worker_command, slugify
+
+
+class ForgeStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "forge.db"
+        self.repo = Path("/home/ayin/Current_Works/AyinOS")
+        self.store = ForgeStore(db_path=self.db, repo_path=self.repo)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_seed_idempotent_and_ready_progression(self) -> None:
+        self.assertTrue(self.store.seed_v01_if_empty())
+        self.assertFalse(self.store.seed_v01_if_empty())
+
+        snap = self.store.get_snapshot()
+        self.assertEqual(len(snap["domains"]), 6)
+        self.assertGreaterEqual(len(snap["intents"]), 12)
+
+        # M0-1 starts running; M0-2 depends on M0-1 so stays queued until M0-1 verified
+        m02 = self.store.get_intent_detail("M0-2")
+        self.assertEqual(m02["status"], "queued")
+
+        self.store.set_intent_status("M0-1", "verified", summary_fact="Core tested")
+        m02_after = self.store.get_intent_detail("M0-2")
+        self.assertEqual(m02_after["status"], "ready")
+
+    def test_cycle_detection_rejects_cyclic_dependency(self) -> None:
+        self.store.seed_v01_if_empty()
+        with self.assertRaises(ValueError):
+            self.store.upsert_intent(
+                intent_id="M0-1",
+                domain_id="D0",
+                milestone="M0",
+                title="Cycle test",
+                goal="Should fail",
+                depends_on=["M0-2"],
+            )
+
+    def test_fts5_trace_and_fact_search(self) -> None:
+        self.store.seed_v01_if_empty()
+        self.store.record_fact(
+            title="CAS 四档回执契约",
+            body="blob_id 与本地目录及异地副本解耦校验完成",
+            fact_type="contract",
+            intent_id="M2-1",
+            evidence_ref="docs/specs/memory.md",
+        )
+        self.store.create_worker_run(
+            run_id="RUN-test01",
+            intent_id="M1-2",
+            worker_kind="codex",
+            model="gpt-6.2-astra",
+            mode="readonly",
+            pid=0,
+            worktree_path=str(self.repo),
+            branch_name="main",
+            base_commit="d77ac82",
+            command_preview="codex exec ...",
+            log_path="",
+        )
+        self.store.finish_worker_run(
+            run_id="RUN-test01",
+            exit_code=0,
+            diff_stat="0 files changed",
+            stdout_tail="extracted 257 baseline tests",
+            full_trace_text="Successfully extracted 257 baseline idempotency lock cases from ayin-control-core.",
+        )
+
+        hits_fact = self.store.search_traces("blob_id")
+        self.assertTrue(any(h["kind"] == "fact" for h in hits_fact))
+
+        hits_run = self.store.search_traces("idempotency")
+        self.assertTrue(any(h["kind"] == "worker_run" and h["intent_id"] == "M1-2" for h in hits_run))
+
+    def test_worker_command_and_slugify(self) -> None:
+        self.assertEqual(slugify("D2 / M3-1 Core!"), "d2-m3-1-core")
+        pf = Path(self.tmp.name) / "p.txt"
+        pf.write_text("hello", encoding="utf-8")
+        cmd = build_worker_command("codex", self.repo, pf, model="gpt-6.1-terra", read_only=True)
+        self.assertIn("--ignore-user-config", cmd)
+        self.assertIn("read-only", cmd)
+        self.assertIn("gpt-6.1-terra", cmd)
+
+    def test_mcp_server_tools_and_ui_resource(self) -> None:
+        html_file = Path(self.tmp.name) / "board.html"
+        html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+        mcp = create_server(self.repo, self.db, html_file)
+
+        async def _verify() -> None:
+            tools = await mcp.list_tools()
+            tool_map = {t.name: t for t in tools}
+            self.assertIn("open_forge_board", tool_map)
+            self.assertIn("forge_ui_snapshot", tool_map)
+            self.assertEqual(tool_map["open_forge_board"].meta["ui"]["resourceUri"], APP_URI)
+            entrypoints = tool_map["open_forge_board"].meta["com.google.antigravity/ui"]["entrypoints"]
+            self.assertEqual({e["type"] for e in entrypoints}, {"aux_pane", "global"})
+            self.assertEqual(tool_map["forge_ui_snapshot"].meta["ui"]["visibility"], ["app"])
+
+            resources = await mcp.list_resources()
+            res_map = {str(r.uri): r for r in resources}
+            self.assertIn(APP_URI, res_map)
+            self.assertEqual(res_map[APP_URI].mimeType, "text/html;profile=mcp-app")
+
+            brief_res = await mcp.call_tool("forge_get_brief", {})
+            # FastMCP call_tool returns list[Content] or tuple(content, structured)
+            raw_content = brief_res[0] if isinstance(brief_res, tuple) else brief_res
+            brief = json.loads(raw_content[0].text)
+            self.assertIn("summary", brief)
+            self.assertEqual(brief["summary"]["total_intents"], 12)
+
+        asyncio.run(_verify())
+
+
+if __name__ == "__main__":
+    unittest.main()

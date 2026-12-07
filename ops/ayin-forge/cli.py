@@ -1,0 +1,101 @@
+"""Command-line interface for ayin-forge (used by humans, scripts, and CI)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from store import ForgeStore
+from worker import dispatch_worker
+
+DEFAULT_REPO = "/home/ayin/Current_Works/AyinOS"
+DEFAULT_DB = "/home/ayin/Current_Works/AyinOS/.local-state/forge.db"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="ayin-forge", description="ARTEX-inspired dual-graph forge CLI")
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--db", default=DEFAULT_DB)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="Initialize forge.db and seed v0.1 AyinOS graph if empty")
+    sub.add_parser("brief", help="Print compact Planner brief JSON")
+    sub.add_parser("snapshot", help="Print full snapshot JSON")
+
+    p_detail = sub.add_parser("detail", help="Show single intent detail")
+    p_detail.add_argument("intent_id")
+
+    p_status = sub.add_parser("set-status", help="Update an intent status")
+    p_status.add_argument("intent_id")
+    p_status.add_argument("status")
+    p_status.add_argument("--fact", default=None)
+    p_status.add_argument("--commit", default=None)
+
+    p_fact = sub.add_parser("fact", help="Record a verified fact")
+    p_fact.add_argument("--intent", default="")
+    p_fact.add_argument("--domain", default="")
+    p_fact.add_argument("--type", default="artifact")
+    p_fact.add_argument("--title", required=True)
+    p_fact.add_argument("--body", required=True)
+    p_fact.add_argument("--ref", default="")
+
+    p_search = sub.add_parser("search", help="FTS5 cross-worker trace & fact search")
+    p_search.add_argument("query")
+    p_search.add_argument("--limit", type=int, default=15)
+
+    p_run = sub.add_parser("dispatch", help="Dispatch isolated worker for an intent")
+    p_run.add_argument("intent_id")
+    p_run.add_argument("--worker", default="codex", choices=["codex", "dsh"])
+    p_run.add_argument("--model", default="")
+    p_run.add_argument("--prompt", required=True)
+    p_run.add_argument("--readonly", action="store_true")
+    p_run.add_argument("--sync", action="store_true")
+
+    args = parser.parse_args()
+    store = ForgeStore(db_path=Path(args.db), repo_path=Path(args.repo))
+
+    if args.cmd == "init":
+        seeded = store.seed_v01_if_empty()
+        print(json.dumps({"seeded": seeded, "db": str(store.db_path)}, ensure_ascii=False))
+    elif args.cmd == "brief":
+        store.seed_v01_if_empty()
+        print(json.dumps(store.get_planner_brief(), ensure_ascii=False, indent=2))
+    elif args.cmd == "snapshot":
+        store.seed_v01_if_empty()
+        print(json.dumps(store.get_snapshot(), ensure_ascii=False, indent=2))
+    elif args.cmd == "detail":
+        print(json.dumps(store.get_intent_detail(args.intent_id), ensure_ascii=False, indent=2))
+    elif args.cmd == "set-status":
+        res = store.set_intent_status(
+            args.intent_id, args.status, summary_fact=args.fact, head_commit=args.commit
+        )
+        print(json.dumps({"id": res["id"], "status": res["status"]}, ensure_ascii=False))
+    elif args.cmd == "fact":
+        res = store.record_fact(
+            title=args.title,
+            body=args.body,
+            fact_type=args.type,
+            intent_id=args.intent,
+            domain_id=args.domain,
+            evidence_ref=args.ref,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.cmd == "search":
+        print(json.dumps(store.search_traces(args.query, limit=args.limit), ensure_ascii=False, indent=2))
+    elif args.cmd == "dispatch":
+        res = dispatch_worker(
+            store,
+            intent_id=args.intent_id,
+            prompt=args.prompt,
+            worker_kind=args.worker,
+            model=args.model,
+            use_worktree=not args.readonly,
+            read_only=args.readonly,
+            detached=not args.sync,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
