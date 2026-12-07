@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`ADR-0001 ~ 0007 用户方向拍板完成 → 正在执行 GPTAstra 对抗式工程复审，完成后进入 Phase 1（M1 ayin-forge）`
+- **当前阶段**：`GPTAstra 对抗式工程复审完成（7 P0 / 8 P1 / v0.1 瘦身重排建议）→ 等待用户对 v0.1 瘦身范围一键确认后吸收补丁并开工 M1`
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -22,6 +22,7 @@
   - [Audit-2：记忆底座迁移成本、多模态兼容性与可观测性审计](../audits/audit-2-memory-multimodal-and-observability.md)
   - [Audit-3：全域个人资产盘点与 Personal Asset Graph 提案](../audits/audit-3-asset-inventory-and-graph.md)
 - [x] **M0.8 V3 架构与工程基线收敛 + 全仓“项目之宪”一致性清理**：完成 V3 三图总纲、施工域与统一 `ayin-forge` 编排设计、远期战略边界落盘、2026 前沿记忆/可观测调研、[飞书开放平台深度调研](../architecture/feishu-platform-capabilities-2026.md)，并完成全仓 30 份文档 0 死链 0 口径漂移统一清理。
+- [x] **M0.9 用户 ELI5 核心拍板 + GPTAstra 对抗式红队复审完成**：用户正式拍板 `ADR-0005/0006/0007` 核心方向并确立 `Human View`（[docs/guide/README.md](../guide/README.md)）vs `Agent View` 双视图拓扑；`gpt-6.2-astra` 完成全仓只读对抗复审并归档至 [astra-design-review-v0.1.md](../audits/astra-design-review-v0.1.md)（命中 7 项 P0 红线、8 项 P1 契约盲区与 `v0.1` 瘦身重排方案）。
 
 ---
 
@@ -55,8 +56,9 @@
 
 ## 4. 下一阶段路线（Phase 1）
 
-1. **当前执行中**：由 **GPTAstra** 对全套底层设计方案执行“前期遗漏致后期灾难”专项对抗式架构复审，归档审查报告并把关键隐患翻译为 ELI5 摘要确认；
-2. 吸收复审补丁后冻结 V3 工程基线，按 [Checkpoint v0.1 施工计划](../engineering/checkpoint-v0.1-plan.md) 进入 `M1`（搭通 `ayin-forge` + Antigravity MCP App 双图可视化插件）→ `M2`（履行 `AGENTS.md 1.1` 散落组件归拢台账 + 冻结 `docs/specs/` + 自动化门禁）→ `M3~M5`（`D1~D5` 隔离 Worktree 并行自治施工与人类交付包生成）。
+1. **待用户 10 秒确认**：确认是否采纳 [GPTAstra 复审](../audits/astra-design-review-v0.1.md) 的 `Checkpoint v0.1` 瘦身重排建议（先做“归拢基线 → 冻结最小跨域契约 → 跑通一条断电可恢复垂直核心闭环 → 故障演练验收”，将 `ayin-forge` 侧边栏插件与多维驾驶舱按实测收益后移至 `v0.2`）；
+2. 吸收全部 7 项 P0 与 8 项 P1 工程硬修复（含 SQLite 分 4 库、Tier-0 终点拦截、热切交接契约、Win1 沙箱/独立确认、飞书月配额账本、自维护 OS 权限分权与文档承诺一致性校核）至对应 ADR / `docs/guide/` / 施工计划；
+3. 正式进入 `v0.1 / M1`（散落组件归拢台账 + 抽取旧 `ayin-control-core` 257 项行为基线样例）→ `M2`（冻结 4 组最小跨域契约）→ `M3~M5`（单条可恢复闭环与故障演练）。
 
 ## 5. 远期专题候选（明确不纳入 Phase 1）
 
