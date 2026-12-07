@@ -143,6 +143,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS traces_fts USING fts5(
     tokenize='unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS autopilot_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    status TEXT NOT NULL DEFAULT 'idle',
+    target_milestone TEXT NOT NULL DEFAULT 'M3',
+    target_branch TEXT NOT NULL DEFAULT 'main',
+    max_parallel INTEGER NOT NULL DEFAULT 2,
+    max_retries INTEGER NOT NULL DEFAULT 2,
+    pid INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    last_event TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_intents_domain ON intents(domain_id);
 CREATE INDEX IF NOT EXISTS idx_intents_milestone ON intents(milestone);
 CREATE INDEX IF NOT EXISTS idx_runs_intent ON worker_runs(intent_id);
@@ -402,6 +415,78 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 ]
 
 
+DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
+    "M2-1": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "只锁定 4 组最小跨域结构契约与 JSON Schema 到 `docs/specs/`（严禁堆繁琐安全补丁，聚焦干净结构骨架）：\n"
+            "1. `docs/specs/01-auth-and-action-ledger.md`（principal/actor_type、L0/L1/L2 轻量个人多级审批、可选 auth_proof 远期位、单事务 action_id/预算冻结/unknown 对账）；\n"
+            "2. `docs/specs/02-session-handoff.md`（停接新活→盘点在途与脏文件哈希→收回旧写权→新执行器接管）；\n"
+            "3. `docs/specs/03-sensory-envelope-and-memory.md`（覆盖 ADR-0005 全部 8 条超大规模不可逆不变量与 CAS 四档回执）；\n"
+            "4. `docs/specs/04-storage-and-recovery-manifest.md`（axis/strata/lens/forge 四域分库边界与版本化恢复清单）；\n"
+            "同步更新 `docs/specs/README.md` 索引。仅修改 `docs/specs/` 目录下文件。"
+        ),
+        "verify_cmd": "python3 -c \"import pathlib; req=['01-auth-and-action-ledger.md','02-session-handoff.md','03-sensory-envelope-and-memory.md','04-storage-and-recovery-manifest.md']; miss=[f for f in req if not (pathlib.Path('docs/specs')/f).exists()]; assert not miss, f'Missing: {miss}'; print('SPECS_OK:', len(req))\"",
+    },
+    "M2-2": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "依据 `docs/specs/` 冻结的 4 组契约，在 `tests/conformance/` 构造一组跨语言（Go/Python）合成样例 JSON 与校验脚本，"
+            "覆盖重复提交、异载荷冲突、迟到纠错、CAS 四档回执与遗忘水位，并在 `ops/scripts/check_repo.py` 落地一键校验门禁（JSON Schema + 脱敏 + 链接检查）。"
+        ),
+        "verify_cmd": "python3 ops/scripts/check_repo.py",
+    },
+    "M3-1": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "按 `docs/specs/01-auth-and-action-ledger.md`、`docs/specs/02-session-handoff.md` 与 `tests/baselines/control-core-v0.1-baseline.json`，"
+            "在 `packages/axis/` 与 `packages/gate/` 用 Go（独立 SQLite WAL，可用 modernc.org/sqlite 纯 Go 驱动免 CGO 坑）实现单事务动作账本、轻量个人多级审批（L0/L1/L2）、基础会话交接状态机及基线重放测试。"
+            "专注干净核心业务，严禁修改 `packages/strata/` 或 `packages/lens/` 以保证与 M3-2 零冲突。"
+        ),
+        "verify_cmd": "cd packages/axis && go vet ./... && go test -race ./...",
+    },
+    "M3-2": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "按 `docs/specs/03-sensory-envelope-and-memory.md` 与 `docs/specs/04-storage-and-recovery-manifest.md`，"
+            "在 `packages/strata/` 与 `packages/lens/` 用 Go（独立 SQLite WAL）实现通用事件信封写入、本地 CAS 对象目录（四档回执）、版本绑定人工纠错、FTS5 确定性检索与独立 lens 留痕库，并附完整单测。"
+            "严禁修改 `packages/axis/` 或 `packages/gate/` 以保证与 M3-1 零冲突。"
+        ),
+        "verify_cmd": "cd packages/strata && go vet ./... && go test -race ./...",
+    },
+    "M3-3": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "串起完整端到端垂直业务闭环：在 `adapters/feishu/` 实现离线飞书兼容入站（持久化 ACK + 双层去重 + 月配额账本），在 `packages/vessel/` 实现 1 个受限本地适配器，"
+            "在 `packages/web/` 提供极简状态页，串联 `axis` + `strata` + `lens` 跑通一条完整的离线端到端集成测试（零触碰现役服务与端口）。"
+        ),
+        "verify_cmd": "go test ./...",
+    },
+    "M4-1": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "独立统一安全对抗加固轮：对照 `docs/audits/astra-design-review-v0.1.md` 在已跑通的垂直闭环上集中补齐："
+            "Tier-0 四出口拦截、服务身份禁代签验收、外派群隔离策略、故障风暴聚合限流，并编写对应红队自动化测试全部跑绿。"
+        ),
+        "verify_cmd": "go test -race ./...",
+    },
+    "M4-2": {
+        "model": "gpt-6.1-terra",
+        "prompt": (
+            "全套断电、热切、满盘与空目录灾备恢复实战演练：在 `tests/resilience/` 编写并跑通丢回执重启对账、热切脏文件交接、限盘保审批、对象发布中断/坏原件/旧快照防复活及空目录独立恢复测试，并记录实测指标。"
+        ),
+        "verify_cmd": "go test -race ./...",
+    },
+    "M5-1": {
+        "model": "gpt-6.2-astra",
+        "prompt": (
+            "执行独立终审与人类交付包生成：审阅全量 v0.1 变更与测试证据，产出《飞书测试租户 15 分钟配置手册》（`docs/guide/feishu-setup-guide.md`）与三张独立拆单维护确认单（`docs/guide/wave0-confirmations.md`），同步更新 `docs/guide/README.md` 与 `docs/project/status.md`。"
+        ),
+        "verify_cmd": "python3 ops/scripts/check_repo.py",
+    },
+}
+
+
 @dataclass
 class ForgeStore:
     db_path: Path
@@ -411,6 +496,40 @@ class ForgeStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_schema(conn)
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add new columns/rows for existing forge.db files."""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(intents)")}
+        if "prompt_template" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN prompt_template TEXT NOT NULL DEFAULT ''")
+        if "verify_cmd" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''")
+        if "retry_count" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+        if "last_error" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO autopilot_state (
+                id, status, target_milestone, target_branch, max_parallel, max_retries, pid, updated_at, last_event
+            ) VALUES (1, 'idle', 'M3', 'main', 2, 2, 0, ?, '待机中，点击「自动推进」启动 ARTEX 自主编排')
+            """,
+            (now,),
+        )
+        # Backfill missing execution specs for seeded intents without overwriting user customizations
+        for iid, spec in DEFAULT_EXEC_SPECS.items():
+            conn.execute(
+                """
+                UPDATE intents
+                SET prompt_template = CASE WHEN prompt_template = '' THEN ? ELSE prompt_template END,
+                    verify_cmd = CASE WHEN verify_cmd = '' THEN ? ELSE verify_cmd END,
+                    assigned_model = CASE WHEN assigned_model = '' THEN ? ELSE assigned_model END
+                WHERE id = ?
+                """,
+                (spec["prompt"], spec["verify_cmd"], spec.get("model", ""), iid),
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -504,6 +623,7 @@ class ForgeStore:
                 )
 
             self._recompute_ready_states(conn, now)
+            self._migrate_schema(conn)
             return True
 
     def _has_cycle(self, conn: sqlite3.Connection, intent_id: str, new_deps: list[str]) -> bool:
@@ -870,6 +990,80 @@ class ForgeStore:
         data["facts"] = facts
         return data
 
+    def get_autopilot_state(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone()
+            return dict(row) if row else {
+                "id": 1,
+                "status": "idle",
+                "target_milestone": "M3",
+                "target_branch": "main",
+                "max_parallel": 2,
+                "max_retries": 2,
+                "pid": 0,
+                "started_at": "",
+                "updated_at": utc_now_iso(),
+                "last_event": "",
+            }
+
+    def update_autopilot_state(self, **fields: Any) -> dict[str, Any]:
+        allowed = {
+            "status",
+            "target_milestone",
+            "target_branch",
+            "max_parallel",
+            "max_retries",
+            "pid",
+            "started_at",
+            "last_event",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates["updated_at"] = utc_now_iso()
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        vals = list(updates.values())
+        with self._connect() as conn:
+            conn.execute(f"UPDATE autopilot_state SET {cols} WHERE id = 1", vals)
+            row = conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone()
+            return dict(row)
+
+    def record_retry_or_block(self, intent_id: str, error_summary: str, max_retries: int) -> str:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT retry_count FROM intents WHERE id = ?", (intent_id,)).fetchone()
+            if row is None:
+                return "failed"
+            next_retry = int(row["retry_count"]) + 1
+            next_status = "ready" if next_retry <= max_retries else "blocked"
+            conn.execute(
+                """
+                UPDATE intents
+                SET retry_count = ?, last_error = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_retry, error_summary[:2000], next_status, now, intent_id),
+            )
+            return next_status
+
+    def get_upstream_facts(self, intent_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            dep_ids = [
+                r["depends_on_id"]
+                for r in conn.execute("SELECT depends_on_id FROM intent_deps WHERE intent_id = ?", (intent_id,))
+            ]
+            if not dep_ids:
+                return []
+            placeholders = ",".join("?" for _ in dep_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id, intent_id, domain_id, fact_type, title, body, evidence_ref
+                FROM facts
+                WHERE intent_id IN ({placeholders})
+                ORDER BY created_at DESC LIMIT 12
+                """,
+                dep_ids,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_snapshot(
         self,
         *,
@@ -955,6 +1149,7 @@ class ForgeStore:
             "edges": edges,
             "recent_facts": facts,
             "recent_runs": runs,
+            "autopilot": self.get_autopilot_state(),
         }
 
     def get_planner_brief(self) -> dict[str, Any]:
@@ -963,6 +1158,7 @@ class ForgeStore:
         return {
             "head": snap["repo"]["head_short"],
             "branch": snap["repo"]["branch"],
+            "autopilot": snap["autopilot"],
             "summary": snap["summary"],
             "ready_intents": [
                 {"id": i["id"], "domain": i["domain_id"], "milestone": i["milestone"], "title": i["title"], "worker": i["worker_kind"]}

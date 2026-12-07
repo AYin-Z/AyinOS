@@ -19,6 +19,7 @@ from typing import Any
 from mcp import types
 from mcp.server.fastmcp import FastMCP
 
+from autopilot import start_autopilot_daemon, stop_autopilot_daemon
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
 
@@ -60,6 +61,14 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
             "</body></html>"
         )
 
+    def _enriched_snapshot(domain_id: str | None = None, milestone: str | None = None) -> dict[str, Any]:
+        snap = store.get_snapshot(domain_id=domain_id, milestone=milestone)
+        ap = snap.get("autopilot", {})
+        pid = int(ap.get("pid") or 0)
+        ap["pid_alive"] = pid > 0 and is_pid_alive(pid)
+        snap["autopilot"] = ap
+        return snap
+
     @mcp.tool(name="open_forge_board", title="Ayin Forge", meta=PANE_META)
     def open_forge_board(
         domain_id: str | None = None,
@@ -67,7 +76,7 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         milestone: str | None = None,
     ) -> types.CallToolResult:
         """Open or refresh the Ayin Forge dual-graph construction board in the side pane."""
-        snap = store.get_snapshot(domain_id=domain_id, milestone=milestone)
+        snap = _enriched_snapshot(domain_id=domain_id, milestone=milestone)
         if intent_id:
             snap["selected_intent_id"] = intent_id
         s = snap["summary"]
@@ -199,6 +208,35 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
             run["pid_alive"] = is_pid_alive(int(run.get("pid") or 0)) if run.get("status") == "running" else False
         return json.dumps(detail, ensure_ascii=False, indent=2)
 
+    @mcp.tool(name="forge_autopilot_start", title="Start Autonomous ARTEX Autopilot")
+    def forge_autopilot_start(
+        target_milestone: str = "M3",
+        max_parallel: int = 2,
+        max_retries: int = 2,
+    ) -> str:
+        """Start the autonomous background orchestrator loop to advance ready intents up to target_milestone."""
+        state = start_autopilot_daemon(
+            store,
+            target_milestone=target_milestone,
+            max_parallel=max_parallel,
+            max_retries=max_retries,
+        )
+        return json.dumps(state, ensure_ascii=False, indent=2)
+
+    @mcp.tool(name="forge_autopilot_stop", title="Pause Autonomous ARTEX Autopilot")
+    def forge_autopilot_stop() -> str:
+        """Gracefully pause autopilot (stops dispatching new intents; active workers finish cleanly)."""
+        state = stop_autopilot_daemon(store)
+        return json.dumps(state, ensure_ascii=False, indent=2)
+
+    @mcp.tool(name="forge_autopilot_status", title="Get Autopilot Orchestrator Status")
+    def forge_autopilot_status() -> str:
+        """Return live autopilot orchestrator status, target milestone, PID liveness, and last event."""
+        ap = store.get_autopilot_state()
+        pid = int(ap.get("pid") or 0)
+        ap["pid_alive"] = pid > 0 and is_pid_alive(pid)
+        return json.dumps(ap, ensure_ascii=False, indent=2)
+
     # --- App-only tools (invisible to LLM context, callable directly by the MCP App UI) ---
 
     @mcp.tool(name="forge_ui_snapshot", meta=APP_ONLY_META)
@@ -206,7 +244,7 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         domain_id: str | None = None,
         milestone: str | None = None,
     ) -> types.CallToolResult:
-        snap = store.get_snapshot(domain_id=domain_id, milestone=milestone)
+        snap = _enriched_snapshot(domain_id=domain_id, milestone=milestone)
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="snapshot")],
             structuredContent=snap,
@@ -233,10 +271,35 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
     @mcp.tool(name="forge_ui_set_status", meta=APP_ONLY_META)
     def forge_ui_set_status(intent_id: str, status: str, note: str = "") -> types.CallToolResult:
         detail = store.set_intent_status(intent_id, status, summary_fact=note or None)
-        snap = store.get_snapshot()
+        snap = _enriched_snapshot()
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"{intent_id} -> {status}")],
             structuredContent={"detail": detail, "snapshot": snap},
+        )
+
+    @mcp.tool(name="forge_ui_autopilot_start", meta=APP_ONLY_META)
+    def forge_ui_autopilot_start(
+        target_milestone: str = "M3",
+        max_parallel: int = 2,
+    ) -> types.CallToolResult:
+        start_autopilot_daemon(
+            store,
+            target_milestone=target_milestone,
+            max_parallel=max_parallel,
+        )
+        snap = _enriched_snapshot()
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"autopilot started -> {target_milestone}")],
+            structuredContent=snap,
+        )
+
+    @mcp.tool(name="forge_ui_autopilot_stop", meta=APP_ONLY_META)
+    def forge_ui_autopilot_stop() -> types.CallToolResult:
+        stop_autopilot_daemon(store)
+        snap = _enriched_snapshot()
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="autopilot pausing")],
+            structuredContent=snap,
         )
 
     return mcp

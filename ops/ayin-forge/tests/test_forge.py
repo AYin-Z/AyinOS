@@ -135,6 +135,98 @@ class ForgeStoreTests(unittest.TestCase):
 
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_path)], check=True)
 
+    def test_autopilot_end_to_end_chain_and_sanitization_block(self) -> None:
+        import subprocess
+        from autopilot import step_autopilot
+        from worker import ensure_worktree
+
+        repo = Path(self.tmp.name) / "ap_repo"
+        wt_root = Path(self.tmp.name) / "ap_wts"
+        db = Path(self.tmp.name) / "ap_forge.db"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@local"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("root\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        ap_store = ForgeStore(db_path=db, repo_path=repo)
+        ap_store.seed_v01_if_empty()
+        # Reset M0-1 to ready and narrow M0-1/M0-2 verify cmds for fast test
+        ap_store.set_intent_status("M0-1", "ready")
+        ap_store.update_autopilot_state(status="running", target_milestone="M0", max_parallel=1, max_retries=1)
+
+        dispatched: list[str] = []
+
+        def fake_dispatcher(st: ForgeStore, **kwargs: object) -> dict[str, object]:
+            iid = str(kwargs["intent_id"])
+            dispatched.append(iid)
+            detail = st.get_intent_detail(iid)
+            wt_path, branch, base = ensure_worktree(repo, detail["domain_id"], iid, worktree_root=wt_root)
+            # Simulate codex leaving a clean uncommitted artifact in the isolated worktree
+            (wt_path / f"{iid.lower()}.txt").write_text(f"deliverable for {iid}\n", encoding="utf-8")
+            run_id = f"RUN-fake-{iid}"
+            st.create_worker_run(
+                run_id=run_id,
+                intent_id=iid,
+                worker_kind="codex",
+                model="fake",
+                mode="worktree",
+                pid=0,
+                worktree_path=str(wt_path),
+                branch_name=branch,
+                base_commit=base,
+                command_preview="fake",
+                log_path="",
+            )
+            st.finish_worker_run(
+                run_id=run_id,
+                exit_code=0,
+                diff_stat=f"{iid.lower()}.txt | 1 +",
+                stdout_tail="done",
+                full_trace_text="done",
+            )
+            return {"run_id": run_id, "worker_kind": "codex"}
+
+        # Tick 1: dispatches M0-1 (which finishes immediately into verifying)
+        step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        self.assertEqual(dispatched, ["M0-1"])
+
+        # Tick 2: verifies & merges M0-1 -> unlocks & dispatches M0-2
+        step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        self.assertEqual(ap_store.get_intent_detail("M0-1")["status"], "verified")
+        self.assertTrue((repo / "m0-1.txt").exists())
+        self.assertEqual(dispatched, ["M0-1", "M0-2"])
+
+        # Tick 3: verifies & merges M0-2 -> reaches target M0 -> auto-completes!
+        res3 = step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        self.assertEqual(ap_store.get_intent_detail("M0-2")["status"], "verified")
+        self.assertTrue((repo / "m0-2.txt").exists())
+        self.assertEqual(res3["state"]["status"], "completed")
+
+        # Now prove sanitization gate blocks secret leaks and stops retrying after max_retries=1
+        ap_store.update_autopilot_state(status="running", target_milestone="M1", max_parallel=1, max_retries=0)
+
+        def leaky_dispatcher(st: ForgeStore, **kwargs: object) -> dict[str, object]:
+            iid = str(kwargs["intent_id"])
+            detail = st.get_intent_detail(iid)
+            wt_path, branch, base = ensure_worktree(repo, detail["domain_id"], iid, worktree_root=wt_root)
+            (wt_path / "leak.txt").write_text("API=sk-1234567890abcdefghijklmnop\n", encoding="utf-8")
+            run_id = f"RUN-leak-{iid}"
+            st.create_worker_run(
+                run_id=run_id, intent_id=iid, worker_kind="codex", model="fake", mode="worktree",
+                pid=0, worktree_path=str(wt_path), branch_name=branch, base_commit=base,
+                command_preview="fake", log_path="",
+            )
+            st.finish_worker_run(run_id=run_id, exit_code=0, diff_stat="leak.txt", stdout_tail="", full_trace_text="")
+            return {"run_id": run_id, "worker_kind": "codex"}
+
+        step_autopilot(ap_store, dispatcher=leaky_dispatcher, worktree_root=wt_root)
+        step_autopilot(ap_store, dispatcher=leaky_dispatcher, worktree_root=wt_root)
+        self.assertFalse((repo / "leak.txt").exists())
+        self.assertEqual(ap_store.get_intent_detail("M1-1")["status"], "blocked")
+
     def test_mcp_server_tools_and_ui_resource(self) -> None:
         html_file = Path(self.tmp.name) / "board.html"
         html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")

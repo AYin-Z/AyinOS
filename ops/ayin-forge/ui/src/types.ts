@@ -66,6 +66,19 @@ export interface IntentDetail extends IntentItem {
   facts: FactItem[];
 }
 
+export interface AutopilotState {
+  status: string;
+  target_milestone: string;
+  target_branch: string;
+  max_parallel: number;
+  max_retries: number;
+  pid: number;
+  pid_alive?: boolean;
+  started_at: string;
+  updated_at: string;
+  last_event: string;
+}
+
 export interface ForgeSnapshot {
   generated_at: string;
   repo: {
@@ -89,6 +102,7 @@ export interface ForgeSnapshot {
   edges: Array<{ from: string; to: string }>;
   recent_facts: FactItem[];
   recent_runs: WorkerRun[];
+  autopilot?: AutopilotState;
   selected_intent_id?: string;
 }
 

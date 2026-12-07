@@ -21,6 +21,7 @@ import {
   FlaskConical,
   GitBranch,
   Layers,
+  Pause,
   Play,
   RefreshCw,
   Search,
@@ -54,6 +55,7 @@ function AyinForgeApp() {
   const [selectedDetail, setSelectedDetail] = useState<IntentDetail | null>(null);
   const [showLegend, setShowLegend] = useState<boolean>(true);
   const [autoPoll, setAutoPoll] = useState<boolean>(false);
+  const [targetMilestone, setTargetMilestone] = useState<string>('M3');
   const [canMessage, setCanMessage] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
@@ -140,13 +142,46 @@ function AyinForgeApp() {
     };
   }, [fetchIntentDetail, fetchSnapshot]);
 
+  const isAutopilotRunning = Boolean(
+    snapshot?.autopilot &&
+      (snapshot.autopilot.status === 'running' || snapshot.autopilot.status === 'pausing'),
+  );
+
   useEffect(() => {
-    if (!autoPoll) return;
+    if (!autoPoll && !isAutopilotRunning) return;
     const id = window.setInterval(() => {
       void fetchSnapshot();
-    }, 5000);
+    }, 4000);
     return () => window.clearInterval(id);
-  }, [autoPoll, fetchSnapshot]);
+  }, [autoPoll, isAutopilotRunning, fetchSnapshot]);
+
+  const startAutopilot = useCallback(async () => {
+    try {
+      const res = await app.callServerTool({
+        name: 'forge_ui_autopilot_start',
+        arguments: { target_milestone: targetMilestone, max_parallel: 2 },
+      });
+      const sc = res.structuredContent as ForgeSnapshot | undefined;
+      if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
+      notify(`已启动 ARTEX 自动推进 → 目标 ${targetMilestone}`);
+    } catch (err) {
+      notify(`启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [notify, targetMilestone]);
+
+  const stopAutopilot = useCallback(async () => {
+    try {
+      const res = await app.callServerTool({
+        name: 'forge_ui_autopilot_stop',
+        arguments: {},
+      });
+      const sc = res.structuredContent as ForgeSnapshot | undefined;
+      if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
+      notify('已发送暂停指令（停止派发新意图，等待在途工蜂收尾）');
+    } catch (err) {
+      notify(`暂停失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [notify]);
 
   const openWorkspaceFile = useCallback(
     async (relOrAbs: string) => {
@@ -312,13 +347,47 @@ function AyinForgeApp() {
             </button>
           </div>
 
+          <select
+            className="target-select"
+            value={targetMilestone}
+            onChange={(e) => setTargetMilestone(e.target.value)}
+            title="选择自动推进目标里程碑"
+          >
+            <option value="M2">目标 M2</option>
+            <option value="M3">目标 M3</option>
+            <option value="M4">目标 M4</option>
+            <option value="M5">目标 M5</option>
+          </select>
+
+          {isAutopilotRunning ? (
+            <button
+              type="button"
+              className="icon-btn warn"
+              onClick={() => void stopAutopilot()}
+              title="暂停自动编排（不再派发新意图）"
+            >
+              <Pause size={12} />
+              暂停推进
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="icon-btn primary"
+              onClick={() => void startAutopilot()}
+              title="启动 ARTEX 自主编排闭环（自动派发、验收、合入并解锁下游）"
+            >
+              <Play size={12} />
+              自动推进
+            </button>
+          )}
+
           <button
             type="button"
-            className={`icon-btn${autoPoll ? ' active' : ''}`}
+            className={`icon-btn${autoPoll || isAutopilotRunning ? ' active' : ''}`}
             onClick={() => setAutoPoll((v) => !v)}
-            title="每 5 秒自动轮询运行状态"
+            title="每 4 秒自动刷新状态"
           >
-            {autoPoll ? '轮询开' : '自动'}
+            {autoPoll || isAutopilotRunning ? '实时' : '轮询'}
           </button>
           <button
             type="button"
@@ -330,6 +399,19 @@ function AyinForgeApp() {
           </button>
         </div>
       </div>
+
+      {snapshot.autopilot && (
+        <div className="autopilot-ticker">
+          <div className="autopilot-ticker-left">
+            {isAutopilotRunning && <span className="live-dot" />}
+            <span className={`pill${isAutopilotRunning ? ' run' : snapshot.autopilot.status === 'completed' ? ' ok' : ''}`}>
+              Autopilot: {snapshot.autopilot.status} → {snapshot.autopilot.target_milestone}
+            </span>
+            <span>{snapshot.autopilot.last_event || '待机中'}</span>
+          </div>
+          <span className="pill mono">并发≤{snapshot.autopilot.max_parallel} · 重试≤{snapshot.autopilot.max_retries}</span>
+        </div>
+      )}
 
       {tab !== 'feed' ? (
         <div className="canvas-stage">
