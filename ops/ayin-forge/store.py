@@ -430,7 +430,7 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 
 DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
     "M2-1": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "只锁定 4 组最小跨域结构契约与 JSON Schema 到 `docs/specs/`（严禁堆繁琐安全补丁，聚焦干净结构骨架）：\n"
             "1. `docs/specs/01-auth-and-action-ledger.md`（principal/actor_type、L0/L1/L2 轻量个人多级审批、可选 auth_proof 远期位、单事务 action_id/预算冻结/unknown 对账）；\n"
@@ -442,7 +442,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 -c \"import pathlib; req=['01-auth-and-action-ledger.md','02-session-handoff.md','03-sensory-envelope-and-memory.md','04-storage-and-recovery-manifest.md']; miss=[f for f in req if not (pathlib.Path('docs/specs')/f).exists()]; assert not miss, f'Missing: {miss}'; print('SPECS_OK:', len(req))\"",
     },
     "M2-2": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "依据 `docs/specs/` 冻结的 4 组契约，在 `tests/conformance/` 构造一组跨语言（Go/Python）合成样例 JSON 与校验脚本，"
             "覆盖重复提交、异载荷冲突、迟到纠错、CAS 四档回执与遗忘水位，并在 `ops/scripts/check_repo.py` 落地一键校验门禁（JSON Schema + 脱敏 + 链接检查）。"
@@ -450,7 +450,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/check_repo.py",
     },
     "M3-1": {
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "按 `docs/specs/01-auth-and-action-ledger.md`、`docs/specs/02-session-handoff.md` 与 `tests/baselines/control-core-v0.1-baseline.json`，"
             "在 `packages/axis/` 与 `packages/gate/` 用 Go（独立 SQLite WAL，可用 modernc.org/sqlite 纯 Go 驱动免 CGO 坑）实现单事务动作账本、轻量个人多级审批（L0/L1/L2）、基础会话交接状态机及基线重放测试。"
@@ -459,7 +459,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py --module packages/axis",
     },
     "M3-2": {
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "按 `docs/specs/03-sensory-envelope-and-memory.md` 与 `docs/specs/04-storage-and-recovery-manifest.md`，"
             "在 `packages/strata/` 与 `packages/lens/` 用 Go（独立 SQLite WAL）实现通用事件信封写入、本地 CAS 对象目录（四档回执）、版本绑定人工纠错、FTS5 确定性检索与独立 lens 留痕库，并附完整单测。"
@@ -468,7 +468,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py --module packages/strata --module packages/lens",
     },
     "M3-3": {
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "串起完整端到端垂直业务闭环：在 `adapters/feishu/` 实现离线飞书兼容入站（持久化 ACK + 双层去重 + 月配额账本），在 `packages/vessel/` 实现 1 个受限本地适配器，"
             "在 `packages/web/` 提供极简状态页，串联已有 Go 模块 `packages/axis`（module ayinos/axis）、`packages/strata`（module ayinos/strata）、`packages/lens`（module ayinos/lens）跑通一条完整的离线端到端集成测试（零触碰现役服务与端口）。"
@@ -477,7 +477,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-1": {
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "独立统一安全对抗加固轮：对照 `docs/audits/astra-design-review-v0.1.md` 在已跑通的垂直闭环上集中补齐："
             "Tier-0 四出口拦截、服务身份禁代签验收、外派群隔离策略、故障风暴聚合限流，并编写对应红队自动化测试全部跑绿。"
@@ -486,7 +486,7 @@ DEFAULT_EXEC_SPECS: dict[str, dict[str, str]] = {
         "verify_cmd": "python3 ops/scripts/run_go_tests.py",
     },
     "M4-2": {
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.2-sol",
         "prompt": (
             "全套断电、热切、满盘与空目录灾备恢复实战演练：在 `tests/resilience/` 编写并跑通丢回执重启对账、热切脏文件交接、限盘保审批、对象发布中断/坏原件/旧快照防复活及空目录独立恢复测试，并记录实测指标。"
             "新建 Go 测试模块请使用相对路径 `replace` 引用仓内模块，宿主侧验收前会自动同步 `go.sum`。"

@@ -306,7 +306,7 @@ def run_stateless_planner_tick(
     store: ForgeStore,
     trigger_event: str,
     *,
-    model: str = "gpt-6.1-terra",
+    model: str = "gpt-6.2-sol",
     timeout_sec: int = 90,
 ) -> dict[str, Any]:
     """Execute one stateless read-only LLM Planner tick and apply its validated graph mutation."""

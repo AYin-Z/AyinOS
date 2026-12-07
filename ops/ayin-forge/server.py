@@ -227,7 +227,7 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         return json.dumps(state, ensure_ascii=False, indent=2)
 
     @mcp.tool(name="forge_planner_tick", title="Run Stateless ARTEX Planner Self-Organization")
-    def forge_planner_tick(reason: str = "manual replan", model: str = "gpt-6.1-terra") -> str:
+    def forge_planner_tick(reason: str = "manual replan", model: str = "gpt-6.2-sol") -> str:
         """Run one stateless LLM Planner pass to dynamically decompose, reprioritize, or attach hints on the intent graph."""
         res = run_stateless_planner_tick(store, reason, model=model)
         if res.get("ok"):

@@ -127,7 +127,7 @@ def sync_go_modules(wt: Path, changed_files: list[str], verify_cmd: str, intent_
     return synced_files
 
 
-DEFAULT_FAST_MODEL = "gpt-6.1-terra"
+DEFAULT_FAST_MODEL = "gpt-6.2-sol"
 DEFAULT_ESCALATION_MODEL = "gpt-6.2-astra"
 
 

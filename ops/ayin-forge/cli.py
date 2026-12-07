@@ -65,7 +65,7 @@ def main() -> None:
 
     p_plan = sub.add_parser("planner-tick", help="Run one stateless LLM planner pass")
     p_plan.add_argument("--reason", default="manual CLI replan")
-    p_plan.add_argument("--model", default="gpt-6.1-terra")
+    p_plan.add_argument("--model", default="gpt-6.2-sol")
 
     p_requeue = sub.add_parser("requeue", help="Requeue a blocked or failed intent")
     p_requeue.add_argument("intent_id")
