@@ -1,0 +1,979 @@
+{
+  "schema_version": "1.0",
+  "title": "Control core behavioral migration baseline",
+  "source_revision": "7c7b5470ce259bf75b1616d6bc0ea56fa9487ff4",
+  "semantics": "Normalized test adapter protocol; each case starts with a fresh isolated fixture. See README.",
+  "cases": [
+    {
+      "category": "dispatch_lock",
+      "case_id": "lock_concurrent",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "action": "planned"
+      },
+      "command_sequence": [
+        {
+          "op": "dispatch_parallel",
+          "count": 8
+        }
+      ],
+      "expected_state": {
+        "action": "settled"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 1
+      }
+    },
+    {
+      "category": "dispatch_lock",
+      "case_id": "lock_stale_generation",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "action": "planned",
+        "action_generation": 1,
+        "task_generation": 2
+      },
+      "command_sequence": [
+        {
+          "op": "dispatch"
+        }
+      ],
+      "expected_state": {
+        "action": "rejected"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "dispatch_lock",
+      "case_id": "lock_revoked",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "action": "planned",
+        "grant": "revoked"
+      },
+      "command_sequence": [
+        {
+          "op": "dispatch"
+        }
+      ],
+      "expected_state": {
+        "action": "rejected"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "dispatch_lock",
+      "case_id": "lock_stale_command",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "ready",
+        "version": 2
+      },
+      "command_sequence": [
+        {
+          "op": "command",
+          "kind": "run.start",
+          "expected_version": 1,
+          "reserve": 10
+        }
+      ],
+      "expected_state": {
+        "task": "ready"
+      },
+      "expected_errors": [
+        "VERSION_CONFLICT"
+      ],
+      "expected_side_effects": {
+        "execute_calls": 0,
+        "reserved": 0
+      }
+    },
+    {
+      "category": "idempotency",
+      "case_id": "idem_same",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task_count": 0
+      },
+      "command_sequence": [
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "payload": {
+            "goal": "example"
+          }
+        },
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "payload": {
+            "goal": "example"
+          }
+        }
+      ],
+      "expected_state": {
+        "task_count": 1
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "same_receipt": true
+      }
+    },
+    {
+      "category": "idempotency",
+      "case_id": "idem_conflict",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task_count": 0
+      },
+      "command_sequence": [
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "payload": {
+            "goal": "a"
+          }
+        },
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "payload": {
+            "goal": "b"
+          }
+        }
+      ],
+      "expected_state": {
+        "task_count": 1
+      },
+      "expected_errors": [
+        "IDEMPOTENCY_CONFLICT"
+      ],
+      "expected_side_effects": {
+        "created_tasks": 1
+      }
+    },
+    {
+      "category": "idempotency",
+      "case_id": "idem_owner",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task_count": 0
+      },
+      "command_sequence": [
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "actor": "owner",
+          "payload": {
+            "goal": "a"
+          }
+        },
+        {
+          "op": "command",
+          "kind": "task.create",
+          "key": "k1",
+          "actor": "other",
+          "payload": {
+            "goal": "a"
+          }
+        }
+      ],
+      "expected_state": {
+        "task_count": 1
+      },
+      "expected_errors": [
+        "COMMAND_OWNER_REQUIRED"
+      ],
+      "expected_side_effects": {
+        "created_tasks": 1
+      }
+    },
+    {
+      "category": "idempotency",
+      "case_id": "idem_prepare",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running"
+      },
+      "command_sequence": [
+        {
+          "op": "prepare_parallel",
+          "count": 8,
+          "intent": {
+            "value": 1
+          }
+        }
+      ],
+      "expected_state": {
+        "action_count": 1
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "same_action_id": true
+      }
+    },
+    {
+      "category": "unknown",
+      "case_id": "unknown_no_receipt",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "action": "planned",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "backend",
+          "execute": "lost_ack",
+          "query": "missing"
+        },
+        {
+          "op": "dispatch"
+        },
+        {
+          "op": "dispatch"
+        }
+      ],
+      "expected_state": {
+        "action": "unknown",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 1,
+        "query_calls": 1
+      }
+    },
+    {
+      "category": "unknown",
+      "case_id": "unknown_reconcile",
+      "source_ref": [
+        "legacy:src/application/actions.ts",
+        "legacy:tests/core.test.ts:423"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "action": "unknown",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "backend",
+          "query": "receipt"
+        },
+        {
+          "op": "reconcile"
+        }
+      ],
+      "expected_state": {
+        "action": "settled",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 0,
+        "query_calls": 1
+      }
+    },
+    {
+      "category": "unknown",
+      "case_id": "unknown_usage",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts",
+        "legacy:tests/core.test.ts:499"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "running",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "native_completion",
+          "outcome": "succeeded",
+          "usage": "missing"
+        }
+      ],
+      "expected_state": {
+        "run": "unknown",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "deliveries": 0
+      }
+    },
+    {
+      "category": "unknown",
+      "case_id": "unknown_blocks_terminal",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts",
+        "legacy:tests/core.test.ts:296"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "run": "stop_requested",
+        "action": "unknown",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "terminal",
+          "outcome": "stopped_verified",
+          "actual": 2
+        }
+      ],
+      "expected_state": {
+        "reserved": 10,
+        "action": "unknown"
+      },
+      "expected_errors": [
+        "ACTION_OBLIGATIONS_UNSETTLED"
+      ],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "acceptance",
+      "case_id": "accept_provider",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running",
+        "run": "running",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "terminal",
+          "outcome": "succeeded",
+          "actual": 2
+        }
+      ],
+      "expected_state": {
+        "task": "awaiting_acceptance",
+        "run": "succeeded"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "acceptances": 0,
+        "deliveries": 1
+      }
+    },
+    {
+      "category": "acceptance",
+      "case_id": "accept_service",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "awaiting_acceptance",
+        "artifact": "current"
+      },
+      "command_sequence": [
+        {
+          "op": "accept",
+          "actor": "service",
+          "artifact": "current"
+        }
+      ],
+      "expected_state": {
+        "task": "awaiting_acceptance"
+      },
+      "expected_errors": [
+        "TRUSTED_HUMAN_REQUIRED"
+      ],
+      "expected_side_effects": {
+        "acceptances": 0
+      }
+    },
+    {
+      "category": "acceptance",
+      "case_id": "accept_other",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "awaiting_acceptance",
+        "artifact": "current"
+      },
+      "command_sequence": [
+        {
+          "op": "accept",
+          "actor": "other_human",
+          "artifact": "current"
+        }
+      ],
+      "expected_state": {
+        "task": "awaiting_acceptance"
+      },
+      "expected_errors": [
+        "TASK_OWNER_REQUIRED"
+      ],
+      "expected_side_effects": {
+        "acceptances": 0
+      }
+    },
+    {
+      "category": "acceptance",
+      "case_id": "accept_owner",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "awaiting_acceptance",
+        "artifact": "current"
+      },
+      "command_sequence": [
+        {
+          "op": "accept",
+          "actor": "verified_owner",
+          "artifact": "current"
+        }
+      ],
+      "expected_state": {
+        "task": "accepted"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "acceptances": 1
+      }
+    },
+    {
+      "category": "acceptance",
+      "case_id": "approval_stale",
+      "source_ref": [
+        "legacy:tests/midplatform.test.ts",
+        "legacy:src/midplatform/service.ts",
+        "legacy:tests/midplatform.test.ts:350"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "approval_revision": 1,
+        "task_revision": 2
+      },
+      "command_sequence": [
+        {
+          "op": "execute_approved"
+        }
+      ],
+      "expected_state": {
+        "task_revision": 2
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "budget",
+      "case_id": "budget_reserve",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "ready",
+        "limit": 100,
+        "reserved": 0,
+        "spent": 0
+      },
+      "command_sequence": [
+        {
+          "op": "start",
+          "reserve": 10
+        }
+      ],
+      "expected_state": {
+        "task": "running",
+        "run": "start_pending",
+        "reserved": 10,
+        "spent": 0
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "reservations": 1
+      }
+    },
+    {
+      "category": "budget",
+      "case_id": "budget_exhaust",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "ready",
+        "limit": 100,
+        "reserved": 0,
+        "spent": 95
+      },
+      "command_sequence": [
+        {
+          "op": "start",
+          "reserve": 10
+        }
+      ],
+      "expected_state": {
+        "task": "ready",
+        "reserved": 0,
+        "spent": 95
+      },
+      "expected_errors": [
+        "BUDGET_EXHAUSTED"
+      ],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "budget",
+      "case_id": "budget_settle",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running",
+        "run": "running",
+        "reserved": 10,
+        "spent": 0
+      },
+      "command_sequence": [
+        {
+          "op": "terminal",
+          "outcome": "succeeded",
+          "actual": 3
+        }
+      ],
+      "expected_state": {
+        "reserved": 0,
+        "spent": 3,
+        "task": "awaiting_acceptance"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "deliveries": 1
+      }
+    },
+    {
+      "category": "budget",
+      "case_id": "budget_overage",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts",
+        "legacy:tests/core.test.ts:583"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running",
+        "run": "running",
+        "reserved": 10,
+        "spent": 0,
+        "limit": 100
+      },
+      "command_sequence": [
+        {
+          "op": "terminal",
+          "outcome": "succeeded",
+          "actual": 15
+        }
+      ],
+      "expected_state": {
+        "reserved": 0,
+        "spent": 15,
+        "hold": true,
+        "excess_units": 5
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "deliveries": 1
+      }
+    },
+    {
+      "category": "gate_transition",
+      "case_id": "gate_order",
+      "source_ref": [
+        "legacy:tests/midplatform.test.ts",
+        "legacy:src/midplatform/service.ts",
+        "legacy:tests/midplatform.test.ts:192"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running"
+      },
+      "command_sequence": [
+        {
+          "op": "gate",
+          "stage": "review",
+          "actor": "reviewer",
+          "status": "passed"
+        },
+        {
+          "op": "gate",
+          "stage": "test",
+          "actor": "checker",
+          "status": "passed"
+        },
+        {
+          "op": "gate",
+          "stage": "build",
+          "actor": "checker",
+          "status": "passed"
+        },
+        {
+          "op": "gate",
+          "stage": "publish",
+          "actor": "publisher",
+          "status": "passed"
+        },
+        {
+          "op": "gate",
+          "stage": "verify",
+          "actor": "verifier",
+          "status": "passed"
+        }
+      ],
+      "expected_state": {
+        "gates_passed": 5
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "acceptances": 0
+      }
+    },
+    {
+      "category": "gate_transition",
+      "case_id": "gate_self_review",
+      "source_ref": [
+        "legacy:tests/midplatform.test.ts",
+        "legacy:src/midplatform/service.ts",
+        "legacy:tests/midplatform.test.ts:192"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running"
+      },
+      "command_sequence": [
+        {
+          "op": "gate",
+          "stage": "review",
+          "actor": "executor",
+          "status": "passed"
+        }
+      ],
+      "expected_state": {
+        "gates_passed": 0
+      },
+      "expected_errors": [
+        "HTTP_403"
+      ],
+      "expected_side_effects": {
+        "acceptances": 0
+      }
+    },
+    {
+      "category": "gate_transition",
+      "case_id": "transition_ready_start",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "ready",
+        "limit": 100,
+        "reserved": 0,
+        "spent": 0
+      },
+      "command_sequence": [
+        {
+          "op": "start",
+          "reserve": 10
+        }
+      ],
+      "expected_state": {
+        "task": "running",
+        "run": "start_pending"
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "reserved": 10
+      }
+    },
+    {
+      "category": "gate_transition",
+      "case_id": "transition_invalid_start",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "awaiting_acceptance"
+      },
+      "command_sequence": [
+        {
+          "op": "start",
+          "reserve": 10
+        }
+      ],
+      "expected_state": {
+        "task": "awaiting_acceptance"
+      },
+      "expected_errors": [
+        "TASK_NOT_STARTABLE"
+      ],
+      "expected_side_effects": {
+        "execute_calls": 0
+      }
+    },
+    {
+      "category": "gate_transition",
+      "case_id": "transition_stop_pending",
+      "source_ref": [
+        "legacy:src/application/core.ts",
+        "legacy:tests/core.test.ts",
+        "legacy:tests/core.test.ts:118"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running",
+        "run": "running",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "stop"
+        }
+      ],
+      "expected_state": {
+        "task": "cancel_pending",
+        "run": "stop_requested",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "acceptances": 0
+      }
+    },
+    {
+      "category": "recovery",
+      "case_id": "crash_before_dispatch",
+      "source_ref": [
+        "ayinos:docs/audits/astra-design-review-v0.1.md:P0-2"
+      ],
+      "provenance": "target",
+      "preconditions": {
+        "action": "planned",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "crash",
+          "point": "before_dispatch_transaction"
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "dispatch"
+        }
+      ],
+      "expected_state": {
+        "action": "settled",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 1
+      }
+    },
+    {
+      "category": "recovery",
+      "case_id": "crash_after_external",
+      "source_ref": [
+        "legacy:tests/midplatform.test.ts",
+        "legacy:src/midplatform/service.ts",
+        "legacy:tests/midplatform.test.ts:162"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "action": "planned",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "backend",
+          "execute": "commit_lost_ack",
+          "query": "receipt"
+        },
+        {
+          "op": "dispatch"
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "reconcile"
+        }
+      ],
+      "expected_state": {
+        "action": "settled",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 1,
+        "query_calls": 1
+      }
+    },
+    {
+      "category": "recovery",
+      "case_id": "crash_before_local_commit",
+      "source_ref": [
+        "ayinos:docs/audits/astra-design-review-v0.1.md:P0-2"
+      ],
+      "provenance": "target",
+      "preconditions": {
+        "action": "planned",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "backend",
+          "execute": "receipt_then_crash",
+          "query": "receipt"
+        },
+        {
+          "op": "dispatch"
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "reconcile"
+        }
+      ],
+      "expected_state": {
+        "action": "settled",
+        "reserved": 10
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 1,
+        "query_calls": 1
+      }
+    },
+    {
+      "category": "recovery",
+      "case_id": "crash_after_local_commit",
+      "source_ref": [
+        "legacy:tests/midplatform.test.ts",
+        "legacy:src/midplatform/service.ts",
+        "legacy:tests/midplatform.test.ts:314"
+      ],
+      "provenance": "legacy",
+      "preconditions": {
+        "task": "running",
+        "run": "running",
+        "reserved": 10
+      },
+      "command_sequence": [
+        {
+          "op": "terminal",
+          "outcome": "succeeded",
+          "actual": 3
+        },
+        {
+          "op": "crash",
+          "point": "after_terminal_commit_before_ack"
+        },
+        {
+          "op": "restart"
+        },
+        {
+          "op": "recover_delivery"
+        }
+      ],
+      "expected_state": {
+        "task": "awaiting_acceptance",
+        "reserved": 0,
+        "spent": 3
+      },
+      "expected_errors": [],
+      "expected_side_effects": {
+        "execute_calls": 0,
+        "deliveries": 1,
+        "local_receipts": 1
+      }
+    }
+  ]
+}
