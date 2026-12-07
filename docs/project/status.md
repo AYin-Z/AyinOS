@@ -38,7 +38,7 @@
 | **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **已冻结（含超大规模演进）**：采纳 **Option C 绞杀 + `D 起步 → A 演进`**（分库 SQLite WAL + CAS 对象仓起步，零新增常驻 DB；历史按范围封存 Parquet + DuckDB 读；Qdrant 首选热窗向量，LanceDB/PG 留演进位；M2 冻结 8 条不可逆不变量；50 题私有黄金集考赢 + 越权/复活/纠错失效一票否决）；核销备份依赖后退役未投产 Langfuse，独立分库极轻 `ayin-lens`。 | `已冻结` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md) |
 | **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**（过期须确认旧进程退出且显存回落）。 | `已冻结` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
 | **OD-04** | V1 节点拓扑与 Personal Asset Graph | **已冻结**：个人 5 节点核心与非个人/代维资产边界核销，三源分治零双写，确立**登记 ≠ 授权**（取登记能力 ∩ 实时健康 ∩ 任务授权交集），并纳入现役 `authelia 4.39.28-touch3`（~23 MiB）。 | `已冻结` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md) |
-| **OD-05** | 微内核栈、物理密钥心流鉴权、飞书与 L2 混合治理 | **已冻结**：Go 权威写者 + SQLite 物理分 4 库（`axis/strata/lens/forge`）+ Python/DuckDB 按需计算 + TS 前端；**物理密钥 × 现役 Authelia 三档心流鉴权**（坐下解锁零弹窗 / 0.5 秒轻触签发绑定 `manifest_hash+purpose` / 后台与间接输入硬零信任）；飞书混合多身份 + 持久月配额账本；L2 演进分诊台 + 重大变更红队对抗复审；双视图文档拓扑。 | `已冻结` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
+| **OD-05** | 微内核栈、轻量个人鉴权、飞书与 L2 混合治理 | **已冻结**：Go 权威写者 + SQLite 物理分 4 库（`axis/strata/lens/forge`）+ Python/DuckDB 按需计算 + TS 前端；**V1 个人模式轻量鉴权**（复用现役 Authelia 物理密钥登录 + 手机飞书正常审批验收 + 统一现有成熟多级自动审批，物理密钥仅管核按钮；Astra 重型逐项签章退为远期多服务对象可选插件）；飞书混合多身份 + 持久月配额账本；L2 演进分诊台 + 重大变更红队对抗复审；双视图文档拓扑。 | `已冻结` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
 
 ---
 
