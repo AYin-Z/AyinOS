@@ -1,15 +1,9 @@
-# Axis work in progress
+# Axis 控制账本
 
-This is an incomplete, non-production ledger prototype. It must not be wired to
-an external provider. In particular, approval policy and verified human identity
-are not implemented, budget settlement currently charges the full reservation on confirmation and releases it on failure; actual usage accounting is absent. Concurrent
-multi-process writers and crash recovery have not been validated. `RecoverUncertain`
-requires exclusive startup and is not a substitute for ownership coordination.
-The task/run, acceptance and gate APIs are absent. A persistent
-handoff state machine is present, but its writer check is not yet atomically
-combined with ledger mutations; it must not be used as production fencing.
-Revocation and takeover receipts must be verified by a trusted caller.
-The baseline test exercises the two concurrent action cases against SQLite; the other 28 vectors fail explicitly as unimplemented. This is partial replay, not baseline acceptance.
+每个账本使用独立的 SQLite WAL 文件。动作预留和运行预留分别计账。提供方回执结算动作，取得运行终结与费用证据后才结算运行。成功交付等待任务所有者验收，超额支出冻结新的预留。
 
-The currently cached SQLite driver requires CGO. Go commands may require a
-writable `GOCACHE`; this environment exposes Go at `/snap/go/current/bin/go`.
+协调方加载版本化策略后调用 `ApplyPolicy`。L0 可自动批准，L1 要求主体与意图摘要命中授权，L2 要求可信身份层核验策略所有者。旧接口 `Approve` 供已完成策略校验的可信调用方使用。派发按业务键竞争一次写权，独占启动时调用 `RecoverUncertain`，再通过原业务键查询提供方。
+
+会话交接持久记录盘点、收权和接管。调用方负责验证收权与接管凭证。独立的 `CheckWriter` 检查与外部系统写入之间需要宿主侧写权隔离。
+
+运行 `python3 ops/scripts/run_go_tests.py --module packages/axis` 执行 vet 和竞态检测。基线使用临时数据库、合成提供方和独立进程中断，无需连接现役服务。

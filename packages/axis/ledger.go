@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	_ "github.com/mattn/go-sqlite3"
+	"net/url"
+	"path/filepath"
 )
 
 var ErrConflict = errors.New("IDEMPOTENCY_CONFLICT")
@@ -17,6 +19,7 @@ var ErrTransition = errors.New("INVALID_TRANSITION")
 
 type Ledger struct{ db *sql.DB }
 type Action struct {
+	Run, Session, Executor                                                                              string
 	ID, Key, Hash, Principal, ActorType, Source, Authorization, Policy, Level, Decision, State, Receipt string
 	Epoch, Amount                                                                                       int64
 }
@@ -26,7 +29,12 @@ func Open(path string) (*Ledger, error) {
 	if path == "" || path == ":memory:" {
 		return nil, errors.New("a dedicated SQLite file is required")
 	}
-	db, err := sql.Open("sqlite3", path)
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	location := url.URL{Scheme: "file", Path: absolute, RawQuery: "_journal_mode=WAL&_foreign_keys=on&_busy_timeout=5000&_txlock=immediate"}
+	db, err := sql.Open("sqlite3", location.String())
 	if err != nil {
 		return nil, err
 	}
@@ -36,6 +44,10 @@ func Open(path string) (*Ledger, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	if _, err = db.Exec(controlSchema); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &Ledger{db}, nil
 }
@@ -56,14 +68,15 @@ func id() (string, error) {
 }
 func scan(row interface{ Scan(...any) error }) (Action, error) {
 	var a Action
-	err := row.Scan(&a.ID, &a.Key, &a.Hash, &a.Principal, &a.ActorType, &a.Source, &a.Authorization, &a.Epoch, &a.Amount, &a.Policy, &a.Level, &a.Decision, &a.State, &a.Receipt)
+	err := row.Scan(&a.ID, &a.Key, &a.Hash, &a.Principal, &a.ActorType, &a.Source, &a.Authorization, &a.Epoch, &a.Amount, &a.Policy, &a.Level, &a.Decision, &a.State, &a.Receipt, &a.Run, &a.Session, &a.Executor)
 	return a, err
 }
 
 const columns = `id,business_key,hash,principal,actor_type,source,authorization,epoch,amount,policy,level,decision,state,receipt`
+const readColumns = columns + `,coalesce((select run from run_actions where action=actions.id),''),coalesce((select session from session_actions where action=actions.id),''),coalesce((select executor from session_actions where action=actions.id),'')`
 
 func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
-	return scan(l.db.QueryRowContext(ctx, `SELECT `+columns+` FROM actions WHERE business_key=?`, key))
+	return scan(l.db.QueryRowContext(ctx, `SELECT `+readColumns+` FROM actions WHERE business_key=?`, key))
 }
 
 // Prepare atomically creates the pending dispatch and its budget reservation.
@@ -76,9 +89,9 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 		return Action{}, err
 	}
 	defer tx.Rollback()
-	old, err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM actions WHERE business_key=?`, a.Key))
+	old, err := scan(tx.QueryRowContext(ctx, `SELECT `+readColumns+` FROM actions WHERE business_key=?`, a.Key))
 	if err == nil {
-		if old.Hash != a.Hash || old.Principal != a.Principal || old.ActorType != a.ActorType || old.Source != a.Source || old.Authorization != a.Authorization || old.Epoch != a.Epoch || old.Amount != a.Amount || old.Policy != a.Policy || old.Level != a.Level {
+		if old.Session != a.Session || old.Executor != a.Executor || old.Run != a.Run || old.Hash != a.Hash || old.Principal != a.Principal || old.ActorType != a.ActorType || old.Source != a.Source || old.Authorization != a.Authorization || old.Epoch != a.Epoch || old.Amount != a.Amount || old.Policy != a.Policy || old.Level != a.Level {
 			return Action{}, ErrConflict
 		}
 		return old, nil
@@ -86,7 +99,7 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Action{}, err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved+? WHERE id=1 AND limit_units-spent-reserved>=?`, a.Amount, a.Amount)
+	res, err := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved+? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM terminal_receipts WHERE excess>0) AND limit_units-spent-reserved>=?`, a.Amount, a.Amount)
 	if err != nil {
 		return Action{}, err
 	}
@@ -107,6 +120,32 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 	if err != nil {
 		return Action{}, err
 	}
+	if a.Run != "" {
+		r, err := tx.ExecContext(ctx, `INSERT INTO run_actions(action,run) SELECT ?,id FROM runs WHERE id=? AND state='running'`, a.ID, a.Run)
+		if err != nil {
+			return Action{}, err
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return Action{}, err
+		}
+		if n != 1 {
+			return Action{}, ErrTransition
+		}
+	}
+	if a.Session != "" || a.Executor != "" {
+		r, err := tx.ExecContext(ctx, `INSERT INTO session_actions SELECT ?,id,executor FROM sessions WHERE id=? AND executor=? AND epoch=? AND active=1`, a.ID, a.Session, a.Executor, a.Epoch)
+		if err != nil {
+			return Action{}, err
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return Action{}, err
+		}
+		if n != 1 {
+			return Action{}, ErrTransition
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return Action{}, err
 	}
@@ -116,7 +155,7 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 // Approve accepts a decision only after the caller has applied the versioned policy.
 // For L2, verifiedHuman is a trusted identity result, not a user-supplied claim.
 func (l *Ledger) Approve(ctx context.Context, key, policy string, verifiedHuman bool) error {
-	res, err := l.db.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE business_key=? AND policy=? AND state='pending' AND decision='pending' AND (level != 'L2' OR ?=1)`, key, policy, verifiedHuman)
+	res, err := l.db.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE business_key=? AND policy=? AND state='pending' AND decision='pending' AND (level != 'L2' OR (actor_type='human' AND ?=1))`, key, policy, verifiedHuman)
 	if err != nil {
 		return err
 	}
@@ -132,7 +171,10 @@ func (l *Ledger) Approve(ctx context.Context, key, policy string, verifiedHuman 
 
 // ClaimDispatch durably claims a single outbound attempt before any external call.
 func (l *Ledger) ClaimDispatch(ctx context.Context, key string, epoch int64, authorization string) (bool, error) {
-	res, err := l.db.ExecContext(ctx, `UPDATE actions SET state='dispatched' WHERE business_key=? AND state='pending' AND decision='approved' AND epoch=? AND authorization=?`, key, epoch, authorization)
+	res, err := l.db.ExecContext(ctx, `UPDATE actions SET state='dispatched' WHERE business_key=? AND state='pending' AND decision='approved' AND epoch=? AND authorization=?
+ AND NOT EXISTS(SELECT 1 FROM session_actions sa JOIN sessions s ON s.id=sa.session WHERE sa.action=actions.id AND (s.active=0 OR s.epoch!=actions.epoch OR s.executor!=sa.executor))
+ AND NOT EXISTS(SELECT 1 FROM run_actions ra JOIN runs r ON r.id=ra.run JOIN task_versions v ON v.task=r.task
+ LEFT JOIN approval_bindings b ON b.action=ra.action WHERE ra.action=actions.id AND (r.state!='running' OR b.revision IS NOT v.revision))`, key, epoch, authorization)
 	if err != nil {
 		return false, err
 	}

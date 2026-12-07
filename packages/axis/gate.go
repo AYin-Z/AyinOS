@@ -34,3 +34,56 @@ func (l *Ledger) PassGate(ctx context.Context, task, executor, stage, actor stri
 	}
 	return tx.Commit()
 }
+
+// ApprovalPolicy is loaded by the trusted coordinator. Routine grants bind
+// the authorized principal and intent digest to the current policy version.
+type ApprovalPolicy struct {
+	Version, Owner string
+	Routine        map[string]map[string]bool
+}
+
+// ApplyPolicy leaves L2 pending until the configured owner confirms it.
+func (l *Ledger) ApplyPolicy(ctx context.Context, key string, policy ApprovalPolicy, human string) error {
+	a, e := l.Get(ctx, key)
+	if e != nil {
+		return e
+	}
+	if a.Policy != policy.Version {
+		return ErrTransition
+	}
+	switch a.Level {
+	case "L0":
+	case "L1":
+		if !policy.Routine[a.Principal][a.Hash] {
+			return ErrTransition
+		}
+	case "L2":
+		if human == "" || human != policy.Owner {
+			return ErrTransition
+		}
+	default:
+		return ErrTransition
+	}
+	tx, e := l.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	r, e := tx.ExecContext(ctx, `UPDATE actions SET decision='approved' WHERE id=? AND state='pending' AND decision='pending'`, a.ID)
+	if e != nil {
+		return e
+	}
+	n, e := r.RowsAffected()
+	if e != nil {
+		return e
+	}
+	if n != 1 {
+		return ErrTransition
+	}
+	if a.Level == "L2" {
+		if _, e = tx.ExecContext(ctx, "UPDATE approval_bindings SET decider=? WHERE action=?", human, a.ID); e != nil {
+			return e
+		}
+	}
+	return tx.Commit()
+}

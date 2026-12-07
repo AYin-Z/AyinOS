@@ -19,6 +19,15 @@ func (l *Ledger) CreateTask(ctx context.Context, task, owner string) error {
 
 // StartRun reserves its budget in the same transaction as the state transition.
 func (l *Ledger) StartRun(ctx context.Context, task, run string, reserve int64) error {
+	return l.startRun(ctx, task, run, reserve, nil)
+}
+
+// StartRunAtVersion compares the command revision inside the reservation transaction.
+func (l *Ledger) StartRunAtVersion(ctx context.Context, task, run string, reserve, version int64) error {
+	return l.startRun(ctx, task, run, reserve, &version)
+}
+
+func (l *Ledger) startRun(ctx context.Context, task, run string, reserve int64, version *int64) error {
 	if task == "" || run == "" || reserve < 0 {
 		return ErrTransition
 	}
@@ -35,10 +44,19 @@ func (l *Ledger) StartRun(ctx context.Context, task, run string, reserve int64) 
 	if err != nil {
 		return err
 	}
+	if version != nil {
+		var current int64
+		if err = tx.QueryRowContext(ctx, `SELECT revision FROM task_versions WHERE task=?`, task).Scan(&current); err != nil {
+			return err
+		}
+		if *version != current {
+			return errors.New("VERSION_CONFLICT")
+		}
+	}
 	if state != "ready" {
 		return ErrTaskNotStartable
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved+? WHERE id=1 AND limit_units-spent-reserved>=?`, reserve, reserve)
+	res, err := tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved+? WHERE id=1 AND NOT EXISTS(SELECT 1 FROM terminal_receipts WHERE excess>0) AND limit_units-spent-reserved>=?`, reserve, reserve)
 	if err != nil {
 		return err
 	}
@@ -76,6 +94,14 @@ func (l *Ledger) StopRun(ctx context.Context, run string) error {
 		return ErrTransition
 	}
 	if err != nil {
+		return err
+	}
+	// Pending actions have no external attempt. Retire them before closing
+	// the run to dispatch, leaving dispatched and unknown obligations intact.
+	if _, err = tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved-(SELECT coalesce(sum(amount),0) FROM actions JOIN run_actions ON action=id WHERE run=? AND state='pending') WHERE id=1`, run); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE actions SET state='rejected' WHERE state='pending' AND id IN (SELECT action FROM run_actions WHERE run=?)`, run); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE runs SET state='stop_requested' WHERE id=?`, run); err != nil {

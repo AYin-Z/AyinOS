@@ -174,3 +174,30 @@ func TestPrepareRejectsChangedAuthorizationContext(t *testing.T) {
 		t.Fatalf("reserved = %d, want 10", reserved)
 	}
 }
+
+func TestStopReleasesOnlyUnsentActions(t *testing.T) {
+	ctx := context.Background()
+	l, e := Open(filepath.Join(t.TempDir(), "ledger.db"))
+	must(t, e)
+	defer l.Close()
+	must(t, l.InitBudget(ctx, 100))
+	must(t, l.CreateTask(ctx, "task", "owner"))
+	must(t, l.StartRun(ctx, "task", "run", 10))
+	must(t, l.MarkRunStarted(ctx, "run"))
+	a := Action{Run: "run", Key: "unsent", Hash: "intent", Principal: "owner", ActorType: "human", Source: "test", Authorization: "v1", Policy: "v1", Level: "L0", Epoch: 1, Amount: 7}
+	_, e = l.Prepare(ctx, a)
+	must(t, e)
+	must(t, l.StopRun(ctx, "run"))
+	got, e := l.Get(ctx, a.Key)
+	must(t, e)
+	if got.State != "rejected" {
+		t.Fatal(got.State)
+	}
+	actual := int64(3)
+	must(t, l.CompleteRun(ctx, "run", "stopped_verified", "", &actual))
+	var reserved, spent int64
+	must(t, l.db.QueryRow("SELECT reserved,spent FROM budget").Scan(&reserved, &spent))
+	if reserved != 0 || spent != 3 {
+		t.Fatalf("reserved=%d spent=%d", reserved, spent)
+	}
+}
