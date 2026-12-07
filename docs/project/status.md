@@ -2,10 +2,24 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-07 18:48:54 +08:00
-- **当前阶段**：v0.1 / M5-1 人类交付包已落盘，工作树验收通过，待合入；真实租户联调和生产变更待独立确认。
+- **最后更新**：2026-12-07 21:01:00 +08:00
+- **当前阶段**：**`v0.1`（`M0–M6`）与 `ayin-forge` v0.4 隔离收口完成**——两轮 GPT-6.2-Astra 独立红队审计的 23 项发现及复审 3 项收尾卡点 + 3 项 P1 遗留已全部闭环并通过全仓自动化门禁，待用户次日审阅与 `v0.2` 规划；真实飞书租户联调与宿主机 Wave 0 变更保持零触碰、待独立签字确认。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
+
+---
+
+## v0.1 终局收口：Forge v0.4 升级、M6 审计整改与复审闭环（2026-12-07 21:01:00 +08:00）
+
+- **首轮独立红队审计（[astra-v0.1-code-and-forge-review.md](../audits/astra-v0.1-code-and-forge-review.md)）**：识别业务侧 1×P0、6×P1、4×P2 与 `ayin-forge` 侧 4×F0、6×F1、2×F2（包括原 M5-1 发现的先提交后脱敏与受保护路径门禁缺口）。
+- **`ayin-forge` v0.4 升级（`bf6dd4a` / `abf2fe8` / `68ea2cc` / `f77ca91`）**：引入一等 `stages`、`intent_scopes`、显式 `GATE_REGISTRY` 与 `gate_receipts`、`pending_integrations` 隔离 squash 集成（原子 `git update-ref` CAS + 脱敏先行）、受保护路径人工审批、双轨 `subtask`/`repair` 关系与 3 列蛇形折叠 + 动态拓扑泳道 UI（Plan A）。
+- **Stage `M6`（`M6-A/B/C/D`，`f0464f2`..`2fb71a9`）**：通过 `ayin-forge` v0.4（默认 `gpt-6.2-sol`，升格 `gpt-6.2-astra`）一次跑通全部 4 个整改包（0 次重试），其中 `M6-D` 现场实测受保护脚本触发 `awaiting_approval` 并由用户人工放行。
+- **第二轮独立复审（[astra-v0.1-reaudit-verdict.md](../audits/astra-v0.1-reaudit-verdict.md)）与收尾闭环**：初审 23 项 0 未解决，给出 `CONDITIONAL-GO`；本次收尾提交已彻底关闭最后 3 项卡点 + 3 项 P1 遗留：
+  1. **业务垂直入口（[offline_test.go](../../packages/web/offline_test.go)）**：全面切换至 `StartGatedRun` / `PassRunGate` / `DispatchWithResult`，并增加缺门禁被拒、非人类验收被拒、L2 未批 `NotClaimed` 与批准后回执落盘的正反断言；
+  2. **候选 ref 净树切断历史（[autopilot.py](../../ops/ayin-forge/autopilot.py)）**：`_candidate()` 始终基于受信任 `base` 直接 `commit-tree` 生成纯净单提交树，彻底切断工蜂中间历史中曾提交后删的未扫描内容，并规范合入提交主题；
+  3. **人工显式全长 SHA 审批边界（[store.py](../../ops/ayin-forge/store.py)、[server.py](../../ops/ayin-forge/server.py)、[cli.py](../../ops/ayin-forge/cli.py)）**：`forge_approve_candidate` 对 Agent 严格禁调，UI/CLI 必须传完整 40/64 位 `candidate_sha` 及人类 `approved_by` 与渠道（`ui`/`cli`）并落库留痕；
+  4. **3 项 P1 加固**：[recovery_test.go](../../tests/resilience/recovery_test.go) 落地单调撤销水位防回滚（`published.json` 随 `Renameat2` 原子切流）；[planner.py](../../ops/ayin-forge/planner.py) 禁止 patch 覆盖调用方 `expected_graph_revision`；[test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 补齐自包含旧库结构升级单测（不再依赖外部文件）。
+- **次日启动提醒**：在 Antigravity 插件管理中开关重载一次 `ayin-forge` 以使常驻 MCP 进程加载最新后端审批门禁与 schema 字段。
 
 ---
 
@@ -58,6 +72,8 @@
 - [x] **M1.1（`v0.1 / M1`）并行双工蜂实战验收完成（`M1-1` `dsh` + `M1-2` `codex`）**：
   - [m1-consolidation-ledger.md](../architecture/m1-consolidation-ledger.md)（`ffd23e8`）：清点 18 项组件、16 组孤儿/副本漂移、`~/.hermes/scripts/` 104 文件与 8 子目录、P0-6 唯一权威写者表、媒体缺口（`380,728` 引用 vs 1 服务器对象）与 48 GiB 控制盘硬预留，发现并登记 Restic 保留策略脚本与 runbook 漂移；
   - [control-core-v0.1-baseline.json](../../tests/baselines/control-core-v0.1-baseline.json) 与 [tests/baselines/README.md](../../tests/baselines/README.md)（`e70a9d6`）：从 `ayin-control-core`（HEAD `7c7b547`）只读提取 30 条 7 大类语言无关可重放核心行为基线向量。
+- [x] **M1.2（`v0.1 / M2–M5`）首版垂直核心闭环与容灾演练交付（15/15 意图验收合入）**：完成 4 组跨域契约与 `check_repo.py`、Go 8 模块（`packages/{axis,strata,lens,vessel,web}` + `adapters/feishu` + `tests/{conformance,resilience}`）、离线飞书闭环、安全越权回归、真实 `SIGKILL`/满页/恢复演练与人类交付包（[feishu-setup-guide.md](../guide/feishu-setup-guide.md)、[wave0-confirmations.md](../guide/wave0-confirmations.md)）。
+- [x] **M1.3（`Forge v0.4` + `v0.1 / M6` + 复审收尾闭环）**：按 GPT-6.2-Astra 首轮红队审计将 `ayin-forge` 升级至 v0.4（一等 Stage/Scope、隔离 squash + CAS 集成、受保护路径人工审批、`gate_receipts`、Plan A 蛇形拓扑 UI），通过 `M6-A/B/C/D` 全量整改（4/4 一次通过），并关闭复审 3 项卡点与 3 项 P1 遗留。
 
 ---
 

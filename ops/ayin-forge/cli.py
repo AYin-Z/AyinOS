@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 from pathlib import Path
 
 from autopilot import reconcile_pending_integrations, start_autopilot_daemon, stop_autopilot_daemon
@@ -72,9 +74,10 @@ def main() -> None:
     p_requeue.add_argument("--keep-retries", action="store_true")
     p_requeue.add_argument("--reason", default="")
 
-    approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate")
+    approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate by explicit full SHA")
     approve.add_argument("intent_id")
-    approve.add_argument("--sha", default=None)
+    approve.add_argument("--sha", required=True, help="Explicit full candidate commit SHA")
+    approve.add_argument("--by", default=os.environ.get("USER") or getpass.getuser() or "owner", help="Human approver identity")
     resolve = sub.add_parser("resolve-fact", help="Resolve an active blocker or hint")
     resolve.add_argument("fact_id")
     resolve.add_argument("--ref", default="human:cli")
@@ -156,7 +159,18 @@ def main() -> None:
         )
         print(json.dumps({"id": res["id"], "status": res["status"], "retry_count": res["retry_count"]}, ensure_ascii=False))
     elif args.cmd == "approve-candidate":
-        print(json.dumps(store.approve_candidate(args.intent_id, args.sha), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                store.approve_candidate(
+                    args.intent_id,
+                    args.sha,
+                    approved_by=args.by,
+                    approval_channel="cli",
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     elif args.cmd == "resolve-fact":
         print(json.dumps(store.resolve_fact(args.fact_id, args.ref), ensure_ascii=False, indent=2))
     elif args.cmd == "reconcile":

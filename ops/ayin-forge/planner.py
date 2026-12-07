@@ -152,7 +152,13 @@ def apply_planner_mutation(
     """Serialize Planner operations, rolling back all writes on any invalid operation."""
     mutation = dict(mutation)
     event_id = event_id or mutation.pop("event_id", None)
-    expected_graph_revision = mutation.pop("expected_graph_revision", expected_graph_revision)
+    has_patch_rev = "expected_graph_revision" in mutation
+    patch_rev = mutation.pop("expected_graph_revision", None)
+    if expected_graph_revision is not None:
+        if has_patch_rev and patch_rev != expected_graph_revision:
+            raise ValueError("Patch expected_graph_revision conflicts with caller precondition")
+    else:
+        expected_graph_revision = patch_rev
     event_id = event_id or hashlib.sha256(json.dumps(mutation, sort_keys=True).encode()).hexdigest()
     now = utc_now_iso()
     result: dict[str, Any] = {"replan_note": mutation.get("replan_note", ""), "added_intents": [],

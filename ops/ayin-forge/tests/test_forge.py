@@ -276,8 +276,18 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertEqual(intent["status"], "awaiting_approval")
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), initial)
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", "0" * 40)
-        self.store.approve_candidate("protected", intent["candidate_sha"])
+            self.store.approve_candidate("protected", "", approved_by="owner", approval_channel="ui")
+        with self.assertRaises(ValueError):
+            self.store.approve_candidate("protected", "0" * 40, approved_by="owner", approval_channel="ui")
+        with self.assertRaises(ValueError):
+            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="agent", approval_channel="ui")
+        with self.assertRaises(ValueError):
+            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="owner", approval_channel="mcp")
+        approved = self.store.approve_candidate(
+            "protected", intent["candidate_sha"], approved_by="ayin", approval_channel="ui"
+        )
+        self.assertEqual((approved["approved_by"], approved["approval_channel"]), ("ayin", "ui"))
+        self.assertTrue(approved["approved_at"])
         self.write(Path(intent["worktree_path"]), "ops/ayin-forge/guard.py", "answer = 99\n")
         self.assertTrue(self.integrate("protected")[0])
         self.assertEqual((self.repo / "ops/ayin-forge/guard.py").read_text(), "answer = 42\n")
@@ -320,7 +330,10 @@ class ForgeIntegrationTests(unittest.TestCase):
         recovered = self.store.get_intent_detail("crash")
         self.assertEqual(recovered["status"], "verified")
         receipt, = recovered["receipts"]
-        self.assertEqual(receipt["candidate_sha"], candidate)
+        self.assertEqual(receipt["candidate_sha"], recovered["candidate_sha"])
+        self.assertEqual(self.git(self.repo, "rev-parse", f"{receipt['candidate_sha']}^{{tree}}"),
+                         self.git(self.repo, "rev-parse", f"{candidate}^{{tree}}"))
+        self.assertEqual(self.git(self.repo, "rev-parse", f"{receipt['candidate_sha']}^"), current)
         self.assertEqual(receipt["integrated_sha"], self.git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual(reconcile_pending_integrations(self.store)["committed"], [])
         self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
@@ -537,6 +550,161 @@ class ForgeIntegrationTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM gate_receipts").fetchone()[0], 0)
             self.assertEqual(conn.execute("""SELECT count(*) FROM intents WHERE status='verified'
                                              AND verification_source!='legacy'""").fetchone()[0], 0)
+
+    def test_f0_02_candidate_ref_cuts_off_unscanned_ancestor_secret(self) -> None:
+        self.goal("clean-history", scopes=["ops/ayin-forge"])
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        run, tree = self.start_candidate("clean-history")
+        secret = "sk-" + "9988776655" + "aabbccddeeffgghh"
+        self.write(tree, "ops/ayin-forge/temp_secret.txt", f"TOKEN={secret}\n")
+        self.commit(tree, "accidental intermediate secret")
+        (tree / "ops/ayin-forge/temp_secret.txt").unlink()
+        self.write(tree, "ops/ayin-forge/clean_guard.py", "SAFE = True\n")
+        raw_head = self.commit(tree, "remove secret and leave clean file")
+        self.store.finish_run(run, exit_code=0, head_commit=raw_head)
+
+        # Protected path pauses at awaiting_approval and freezes refs/forge/candidates/<sha>
+        self.assertFalse(self.integrate("clean-history")[0])
+        detail = self.store.get_intent_detail("clean-history")
+        self.assertEqual(detail["status"], "awaiting_approval")
+        cand_sha = detail["candidate_sha"]
+        self.assertNotEqual(cand_sha, raw_head)
+        # Candidate ref must have ONLY 1 sanitized commit on top of trusted base; zero ancestor secret reachable!
+        cand_ref = f"refs/forge/candidates/{cand_sha}"
+        self.assertEqual(self.git(self.repo, "rev-list", "--count", f"{base}..{cand_ref}"), "1")
+        cand_log = self.git(self.repo, "log", "-p", f"{base}..{cand_ref}")
+        self.assertNotIn(secret, cand_log)
+        self.assertIn("SAFE = True", cand_log)
+
+        self.store.approve_candidate("clean-history", cand_sha, approved_by="ayin", approval_channel="ui")
+        self.assertTrue(self.integrate("clean-history")[0])
+        target_log = self.git(self.repo, "log", "-p", f"{base}..HEAD")
+        self.assertNotIn(secret, target_log)
+
+    def test_f0_03_approval_enforced_at_mcp_and_cli_boundaries(self) -> None:
+        self.goal("boundary", scopes=["ops/ayin-forge"])
+        self.candidate("boundary", "ops/ayin-forge/boundary.py", "OK = 1\n")
+        self.assertFalse(self.integrate("boundary")[0])
+        detail = self.store.get_intent_detail("boundary")
+        self.assertEqual(detail["status"], "awaiting_approval")
+
+        # 1. CLI without --sha must fail
+        cli_path = FORGE_DIR / "cli.py"
+        no_sha = subprocess.run(
+            [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path), "approve-candidate", "boundary"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(no_sha.returncode, 0)
+
+        # 2. Agent-facing MCP tool forge_approve_candidate must reject approval
+        html_file = self.root / "board.html"
+        html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+        mcp = create_server(self.repo, self.store.db_path, html_file)
+
+        async def _check_mcp() -> None:
+            with self.assertRaises(Exception):
+                await mcp.call_tool("forge_approve_candidate", {"intent_id": "boundary", "candidate_sha": detail["candidate_sha"]})
+            # App-only UI channel with wrong SHA fails
+            with self.assertRaises(Exception):
+                await mcp.call_tool("forge_ui_approve_candidate", {"intent_id": "boundary", "candidate_sha": "0" * 40})
+            # App-only UI channel with exact full SHA succeeds and persists approver metadata
+            await mcp.call_tool(
+                "forge_ui_approve_candidate",
+                {"intent_id": "boundary", "candidate_sha": detail["candidate_sha"], "approved_by": "ayin"},
+            )
+
+        asyncio.run(_check_mcp())
+        updated = self.store.get_intent_detail("boundary")
+        self.assertEqual(updated["status"], "verifying")
+        self.assertEqual(updated["approved_by"], "ayin")
+        self.assertEqual(updated["approval_channel"], "ui")
+        self.assertEqual(updated["approved_candidate_sha"], detail["candidate_sha"])
+
+    def test_p1_planner_patch_cannot_override_caller_graph_revision(self) -> None:
+        self.goal("rev-root")
+        stale_rev = self.store.get_snapshot(include_fs_scan=False)["graph_revision"]
+        # Advance graph revision
+        self.goal("rev-other")
+        current_rev = self.store.get_snapshot(include_fs_scan=False)["graph_revision"]
+        self.assertGreater(current_rev, stale_rev)
+
+        # Patch payload injecting expected_graph_revision=None or current_rev must NOT bypass caller's stale_rev
+        for forged_rev in (None, current_rev):
+            with self.assertRaises(ValueError):
+                apply_planner_mutation(
+                    self.store,
+                    {
+                        "expected_graph_revision": forged_rev,
+                        "new_facts": [{"intent_id": "rev-root", "fact_type": "hint", "title": "h", "body": "b"}],
+                    },
+                    expected_graph_revision=stale_rev,
+                )
+        self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], current_rev)
+
+    def test_p1_synthetic_legacy_db_upgrade_without_external_file(self) -> None:
+        legacy_db = self.root / "synthetic_legacy.db"
+        now = "2026-12-07T00:00:00+08:00"
+        with closing(sqlite3.connect(legacy_db)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE domains (id TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL,
+                    milestone_scope TEXT NOT NULL DEFAULT '', owner_paths_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+                CREATE TABLE intents (id TEXT PRIMARY KEY, domain_id TEXT NOT NULL, milestone TEXT NOT NULL,
+                    title TEXT NOT NULL, goal TEXT NOT NULL, acceptance_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'queued', worker_kind TEXT NOT NULL DEFAULT 'codex',
+                    assigned_model TEXT NOT NULL DEFAULT '', worktree_path TEXT NOT NULL DEFAULT '',
+                    branch_name TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '',
+                    contract_digest TEXT NOT NULL DEFAULT '', head_commit TEXT NOT NULL DEFAULT '',
+                    files_touched_json TEXT NOT NULL DEFAULT '[]', summary_fact TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE intent_deps (intent_id TEXT NOT NULL, depends_on_id TEXT NOT NULL,
+                    PRIMARY KEY (intent_id, depends_on_id));
+                CREATE TABLE worker_runs (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, worker_kind TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'worktree', pid INTEGER NOT NULL DEFAULT 0,
+                    worktree_path TEXT NOT NULL DEFAULT '', command_preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running', exit_code INTEGER, started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT '', diff_stat TEXT NOT NULL DEFAULT '',
+                    stdout_tail TEXT NOT NULL DEFAULT '', log_path TEXT NOT NULL DEFAULT '');
+                CREATE TABLE facts (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL DEFAULT '',
+                    domain_id TEXT NOT NULL DEFAULT '', fact_type TEXT NOT NULL, title TEXT NOT NULL,
+                    body TEXT NOT NULL, evidence_ref TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+                CREATE TABLE digests (id TEXT PRIMARY KEY, milestone TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+                    summary TEXT NOT NULL, member_intent_ids_json TEXT NOT NULL DEFAULT '[]',
+                    fact_count INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+                CREATE TABLE autopilot_state (id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL DEFAULT 'idle',
+                    target_milestone TEXT NOT NULL DEFAULT 'M3', target_branch TEXT NOT NULL DEFAULT 'main',
+                    max_parallel INTEGER NOT NULL DEFAULT 2, max_retries INTEGER NOT NULL DEFAULT 2,
+                    pid INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '', last_event TEXT NOT NULL DEFAULT '');
+                CREATE VIRTUAL TABLE traces_fts USING fts5(kind, ref_id, intent_id, domain_id, title, body, tokenize='unicode61');
+                """
+            )
+            conn.execute("INSERT INTO domains VALUES ('D0','D0','Core','M0','[]','',?)", (now,))
+            conn.execute(
+                "INSERT INTO intents (id,domain_id,milestone,title,goal,status,head_commit,created_at,updated_at) "
+                "VALUES ('LEG-1','D0','M0','Legacy Done','Done','verified','abc1234',?,?)", (now, now)
+            )
+            conn.execute(
+                "INSERT INTO intents (id,domain_id,milestone,title,goal,status,created_at,updated_at) "
+                "VALUES ('LEG-2','D0','M1','Downstream','Pending','queued',?,?)", (now, now)
+            )
+            conn.execute("INSERT INTO intent_deps VALUES ('LEG-2','LEG-1')")
+            conn.execute(
+                "INSERT INTO facts VALUES ('F-OLD','LEG-2','D0','blocker','Legacy Blocker','Needs review','',?)",
+                (now,),
+            )
+            conn.commit()
+
+        s1 = ForgeStore(legacy_db, self.repo)
+        snap1 = s1.get_snapshot(include_fs_scan=False, include_git_info=False)
+        s2 = ForgeStore(legacy_db, self.repo)
+        snap2 = s2.get_snapshot(include_fs_scan=False, include_git_info=False)
+        self.assertEqual(snap1["graph_revision"], snap2["graph_revision"])
+        self.assertEqual(s2.get_intent_detail("LEG-1")["verification_source"], "legacy")
+        self.assertEqual(s2.get_intent_detail("LEG-1")["receipts"], [])
+        self.assertIn("F-OLD", {b["id"] for b in snap2["active_blockers"]})
+        self.assertTrue({"M0", "M1"}.issubset({st["id"] for st in snap2["stages"]}))
 
 
 if __name__ == "__main__":

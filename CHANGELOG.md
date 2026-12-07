@@ -6,6 +6,12 @@
 
 ### 2026-12-07
 
+- **`2026-12-07 21:01:00 +08:00`**：关闭 `GPT-6.2-Astra` 二轮复审最后 3 项 `CONDITIONAL-GO` 卡点与 3 项 P1 遗留——① [packages/web/offline_test.go](packages/web/offline_test.go) 切换至强制门禁闭环（`StartGatedRun`/`PassRunGate`/`DispatchWithResult`）并补全缺门禁/非人类验收/L2 未批负向回归；② [ops/ayin-forge/autopilot.py](ops/ayin-forge/autopilot.py) 令 `_candidate()` 始终基于受信任 `base` 直接生成净树候选 ref（切断未扫描中间历史）并规范合入提交主题；③ [ops/ayin-forge/store.py](ops/ayin-forge/store.py)、[server.py](ops/ayin-forge/server.py)、[cli.py](ops/ayin-forge/cli.py) 强制人类通道（`ui`/`cli`）显式全长 SHA 审批并落盘审批审计字段、禁止 Agent 调用 `forge_approve_candidate`；④ 补齐 [tests/resilience/recovery_test.go](tests/resilience/recovery_test.go) 单调撤销水位防回滚、[ops/ayin-forge/planner.py](ops/ayin-forge/planner.py) 不可覆盖 `expected_graph_revision` 守卫与自包含旧库迁移单测（Forge 后端单测扩至 21 项），同步更新 `status.md`、`docs/guide/README.md` 与 `docs/audits/README.md`。
+- **`2026-12-07 20:42:00 +08:00`**（`66af9d8`）：归档 `GPT-6.2-Astra` 二轮独立复审报告 [docs/audits/astra-v0.1-reaudit-verdict.md](docs/audits/astra-v0.1-reaudit-verdict.md)（首轮 23 项 0 未解决，给出 `CONDITIONAL-GO` 与 3 项精确收尾项）。
+- **`2026-12-07 20:32:00 +08:00`**（`f77ca91` / `68ea2cc`）：升级 `ayin-forge` 前端布局为 Plan A（已折叠阶段 3 列蛇形换行 + 活跃阶段动态拓扑横向泳道 + 按需右侧证据 + 上下句柄 + 弱化 `contains` 虚线）并加入旧 MCP 服务快照兜底与动态阶段下拉列表，无头 Chromium 实测通过并重新打包 `board.html`。
+- **`2026-12-07 20:10:00 +08:00`**（`f0464f2`..`2fb71a9`）：通过 `ayin-forge` v0.4（默认 `gpt-6.2-sol`，升格 `gpt-6.2-astra`）一次跑通 Stage `M6` 全部 4 个红队整改包（`M6-A/B/C/D`，0 次重试），并现场实测 `M6-D` 受保护脚本触发 `awaiting_approval` 后由人工放行。
+- **`2026-12-07 19:45:00 +08:00`**（`683ba16` / `bf6dd4a` / `abf2fe8`）：归档 `GPT-6.2-Astra` 首轮代码与 Forge 审计（[astra-v0.1-code-and-forge-review.md](docs/audits/astra-v0.1-code-and-forge-review.md)），并完成 `ayin-forge` v0.4 全栈重构（`stages`/`intent_scopes`/`GATE_REGISTRY`/`gate_receipts`/`pending_integrations`、脱敏先行隔离 squash + CAS 原子合入、受保护路径人工门禁、双轨 `subtask`/`repair` 关系与双遍图投影前端）。
+
 - **`2026-12-07 18:48:54 +08:00`**：M5-1 核实并替换披露测试中的合成标记，复验通过；飞书测试租户手册、三张维护确认单及终审证据已就绪。
 
 - **`2026-12-07 17:39:03 +08:00`**（未完成）：重验 M3-2；strata 与 lens 依赖校验和不完整，隔离环境缺失依赖且无法联网，原验收未通过。

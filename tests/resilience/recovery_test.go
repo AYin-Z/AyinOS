@@ -173,6 +173,14 @@ func TestEmptyDirectoryRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatalf("independent recovery failed: %v\n%s", err, output)
 			}
+			// Replaying an older generation backup with its own matching older revocation feed must never roll back a newer published watermark.
+			publishedAfter := directoryDigests(t, target)
+			if err := restoreFiles(t.Context(), backup, target, revocations, nil); !errors.Is(err, errStaleRevocation) {
+				t.Fatalf("rollback to older published generation/watermark allowed: %v", err)
+			}
+			if got := directoryDigests(t, target); !maps.Equal(got, publishedAfter) {
+				t.Fatal("rejected rollback mutated published target")
+			}
 			t.Logf("fresh recovery worker:\n%s", output)
 		})
 	}
@@ -243,10 +251,30 @@ func readJSON(path string, dest any) error {
 	return json.Unmarshal(data, dest)
 }
 
+type publishedState struct {
+	Generation          int `json:"generation"`
+	RevocationWatermark int `json:"revocation_watermark"`
+}
+
 var (
 	errStaleRevocation = errors.New("revocation feed missing required watermark")
 	errSnapshotDigest  = errors.New("snapshot checksum mismatch")
 )
+
+func checkPublishedWatermark(target string, m snapshot, feed revocationFeed) error {
+	var cur publishedState
+	err := readJSON(filepath.Join(target, "published.json"), &cur)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if m.Generation < cur.Generation || feed.Watermark < cur.RevocationWatermark {
+		return errStaleRevocation
+	}
+	return nil
+}
 
 // restoreFiles publishes a complete fixture directory on the same filesystem.
 func restoreFiles(ctx context.Context, backup, target, revocations string, interrupt func(string)) error {
@@ -268,6 +296,9 @@ func restoreFiles(ctx context.Context, backup, target, revocations string, inter
 	}
 	if feed.Watermark < m.RevocationFloor {
 		return errStaleRevocation
+	}
+	if err := checkPublishedWatermark(target, m, feed); err != nil {
+		return err
 	}
 	parent := filepath.Dir(target)
 	private, err := os.MkdirTemp(parent, ".restore-")
@@ -311,13 +342,23 @@ func restoreFiles(ctx context.Context, backup, target, revocations string, inter
 	if err := verifyAndSync(ctx, stage, m, feed); err != nil {
 		return err
 	}
-	if err := errors.Join(syncPath(private), syncPath(parent)); err != nil {
+	pubMeta, err := json.Marshal(publishedState{Generation: m.Generation, RevocationWatermark: feed.Watermark})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "published.json"), pubMeta, 0600); err != nil {
+		return err
+	}
+	if err := errors.Join(syncPath(filepath.Join(stage, "published.json")), syncPath(stage), syncPath(private), syncPath(parent)); err != nil {
 		return err
 	}
 	if interrupt != nil {
 		interrupt("before-publish")
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := checkPublishedWatermark(target, m, feed); err != nil {
 		return err
 	}
 	// Both rename endpoints are on the same filesystem. Exchange keeps the

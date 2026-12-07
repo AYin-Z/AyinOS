@@ -77,7 +77,12 @@ func TestOfflineBusinessLoop(t *testing.T) {
 		t.Fatal("duplicate task")
 	}
 	run := task + "-run"
-	check(ledger.StartRun(ctx, task, run, 1))
+	actionKey := task + "-publish"
+	delivery := task + "-delivery:" + actionKey
+	worker := axis.AuthenticatedIdentity("local-worker", "agent")
+	reviewer := axis.AuthenticatedIdentity("independent-reviewer", "human")
+	gateTarget, err := ledger.StartGatedRun(ctx, task, run, 1, axis.ArtifactDigest(delivery), worker)
+	check(err)
 	check(ledger.MarkRunStarted(ctx, run))
 	archive, err := strata.Open(path("strata"), path("objects"), "user")
 	check(err)
@@ -103,8 +108,12 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	check(err)
 	policy := axis.ApprovalPolicy{Version: "v1", Owner: owner, Routine: map[string]map[string]bool{"local-worker": {lookup.Intent(): true}}}
 	check(ledger.ApplyPolicy(ctx, routine.Key, policy, axis.Identity{}))
-	check(ledger.Dispatch(ctx, routine.Key, 0, routine.Authorization, lookup))
-	action, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, axis.Action{Key: task + "-publish", Run: run, Principal: owner, ActorType: "human", Source: "offline", Authorization: "local-receipt", Policy: "v1", Level: "L2", Amount: 1})
+	lookupRes, err := ledger.DispatchWithResult(ctx, routine.Key, 0, routine.Authorization, lookup)
+	check(err)
+	if lookupRes.Status != axis.Confirmed || lookupRes.Receipt == "" {
+		t.Fatalf("unexpected lookup dispatch result: %+v", lookupRes)
+	}
+	action, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, axis.Action{Key: actionKey, Run: run, Principal: owner, ActorType: "human", Source: "offline", Authorization: "local-receipt", Policy: "v1", Level: "L2", Amount: 1})
 	check(err)
 	stored, err := ledger.Get(ctx, action.Key)
 	check(err)
@@ -124,32 +133,39 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	if _, err = provider.Execute(ctx, "other"); err == nil {
 		t.Fatal("unscoped execution")
 	}
-	check(ledger.Dispatch(ctx, action.Key, 0, action.Authorization, provider))
-	receipt, err := provider.Query(ctx, action.Key)
+	unapprovedRes, err := ledger.DispatchWithResult(ctx, action.Key, 0, action.Authorization, provider)
 	check(err)
-	if receipt != "" {
-		t.Fatal("premature dispatch")
+	if unapprovedRes.Status != axis.NotClaimed || unapprovedRes.Receipt != "" {
+		t.Fatalf("premature dispatch result: %+v", unapprovedRes)
 	}
-	for _, stage := range []string{"review", "test", "build", "publish", "verify"} {
-		check(ledger.PassGate(ctx, task, "local-worker", stage, "independent-reviewer"))
+	for _, stage := range []string{"review", "test", "build", "publish"} {
+		check(ledger.PassRunGate(ctx, gateTarget, stage, reviewer))
 	}
 
 	if err = ledger.ApplyPolicy(ctx, action.Key, policy, axis.AuthenticatedIdentity("other", "human")); err == nil {
 		t.Fatal("unauthorized decision")
 	}
 	check(ledger.ApplyPolicy(ctx, action.Key, policy, axis.AuthenticatedIdentity(owner, "human")))
-	check(ledger.Dispatch(ctx, action.Key, 0, action.Authorization, provider))
-	receipt, err = provider.Query(ctx, action.Key)
+	pubRes, err := ledger.DispatchWithResult(ctx, action.Key, 0, action.Authorization, provider)
 	check(err)
-	if receipt == "" {
-		t.Fatal("missing receipt")
+	if pubRes.Status != axis.Confirmed || pubRes.Receipt == "" {
+		t.Fatalf("publish dispatch failed to confirm receipt: %+v", pubRes)
 	}
+	receipt := pubRes.Receipt
 	actual := int64(1)
-	check(ledger.CompleteRun(ctx, run, "succeeded", receipt, &actual))
-	if err = ledger.Accept(ctx, task, receipt, axis.AuthenticatedIdentity(owner, "service")); err == nil {
+	// Missing the final verify gate must block delivery and prevent acceptance on the real business entry.
+	if err = ledger.CompleteRun(ctx, run, "succeeded", delivery, &actual); !errors.Is(err, axis.ErrGateEvidence) {
+		t.Fatalf("completed gated run with missing verify gate: %v", err)
+	}
+	if err = ledger.Accept(ctx, task, delivery, axis.AuthenticatedIdentity(owner, "human")); err == nil {
+		t.Fatal("accepted task before gated delivery existed")
+	}
+	check(ledger.PassRunGate(ctx, gateTarget, "verify", reviewer))
+	check(ledger.CompleteRun(ctx, run, "succeeded", delivery, &actual))
+	if err = ledger.Accept(ctx, task, delivery, axis.AuthenticatedIdentity(owner, "service")); err == nil {
 		t.Fatal("unsigned acceptance")
 	}
-	check(ledger.Accept(ctx, task, receipt, axis.AuthenticatedIdentity(owner, "human")))
+	check(ledger.Accept(ctx, task, delivery, axis.AuthenticatedIdentity(owner, "human")))
 	traces, err = lens.Open(path("lens"))
 	check(err)
 	check(web.ReplayReferenceTrace(ctx, ledger, traces, action.ID))

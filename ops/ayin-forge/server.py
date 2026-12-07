@@ -276,9 +276,12 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         return json.dumps({"id": detail["id"], "status": detail["status"]}, ensure_ascii=False)
 
     @mcp.tool()
-    def forge_approve_candidate(intent_id: str, candidate_sha: str | None = None) -> str:
-        """Approve a pending protected-path candidate by SHA."""
-        return json.dumps(store.approve_candidate(intent_id, candidate_sha), ensure_ascii=False)
+    def forge_approve_candidate(intent_id: str, candidate_sha: str) -> str:
+        """Rejected on agent MCP channel: protected-path approval requires human UI or CLI."""
+        raise ValueError(
+            "Protected-path approval cannot be granted via the agent MCP tool; "
+            f"approve {intent_id} ({candidate_sha or 'missing sha'}) from the human UI drawer or CLI."
+        )
 
     @mcp.tool()
     def forge_resolve_fact(fact_id: str, resolved_by_ref: str = "human:mcp") -> str:
@@ -291,8 +294,17 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         return json.dumps(reconcile_pending_integrations(store), ensure_ascii=False)
 
     @mcp.tool(name="forge_ui_approve_candidate", meta=APP_ONLY_META)
-    def forge_ui_approve_candidate(intent_id: str, candidate_sha: str) -> types.CallToolResult:
-        store.approve_candidate(intent_id, candidate_sha)
+    def forge_ui_approve_candidate(
+        intent_id: str,
+        candidate_sha: str,
+        approved_by: str = "owner",
+    ) -> types.CallToolResult:
+        store.approve_candidate(
+            intent_id,
+            candidate_sha,
+            approved_by=approved_by,
+            approval_channel="ui",
+        )
         return types.CallToolResult(content=[types.TextContent(type="text", text=f"Approved {intent_id}")],
                                     structuredContent=_enriched_snapshot())
 

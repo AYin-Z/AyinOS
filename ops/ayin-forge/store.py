@@ -628,7 +628,9 @@ class ForgeStore:
                 "revision": "INTEGER NOT NULL DEFAULT 0", "active_run_id": "TEXT",
                 "superseded_by": "TEXT REFERENCES intents(id)", "gate_id": "TEXT NOT NULL DEFAULT ''",
                 "candidate_sha": "TEXT NOT NULL DEFAULT ''", "pending_approval": "INTEGER NOT NULL DEFAULT 0",
-                "approved_candidate_sha": "TEXT NOT NULL DEFAULT ''", "verification_source": "TEXT NOT NULL DEFAULT ''",
+                "approved_candidate_sha": "TEXT NOT NULL DEFAULT ''", "approved_by": "TEXT NOT NULL DEFAULT ''",
+                "approval_channel": "TEXT NOT NULL DEFAULT ''", "approved_at": "TEXT NOT NULL DEFAULT ''",
+                "verification_source": "TEXT NOT NULL DEFAULT ''",
                 "aggregate_child_id": "TEXT", "frozen_base_sha": "TEXT NOT NULL DEFAULT ''",
                 "candidate_base_sha": "TEXT NOT NULL DEFAULT ''",
             },
@@ -1320,14 +1322,40 @@ class ForgeStore:
             if not changed:
                 raise ValueError("Candidate revision changed")
 
-    def approve_candidate(self, intent_id: str, candidate_sha: str | None = None) -> dict[str, Any]:
+    def approve_candidate(
+        self,
+        intent_id: str,
+        candidate_sha: str,
+        *,
+        approved_by: str = "",
+        approval_channel: str = "",
+    ) -> dict[str, Any]:
+        sha = str(candidate_sha or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
+            raise ValueError("Protected-path approval requires an explicit full candidate SHA")
+        channel = str(approval_channel or "").strip().lower()
+        if channel not in ("ui", "cli"):
+            raise ValueError("Protected-path approval requires an independent human channel (ui or cli)")
+        actor = str(approved_by or "").strip()
+        if not actor or actor.lower() in {"agent", "planner", "worker", "codex", "dsh", "mcp", "system", "bot", "service"}:
+            raise ValueError("Protected-path approval requires a human approver identity")
+        now = utc_now_iso()
         with self._connect() as conn:
-            changed = conn.execute("""UPDATE intents SET approved_candidate_sha=candidate_sha, pending_approval=0,
-                status='verifying', updated_at=? WHERE id=? AND status='awaiting_approval'
-                AND candidate_sha!='' AND candidate_sha=COALESCE(?,candidate_sha)""",
-                (utc_now_iso(), intent_id, candidate_sha)).rowcount
+            changed = conn.execute(
+                """UPDATE intents SET approved_candidate_sha=?, approved_by=?, approval_channel=?, approved_at=?,
+                pending_approval=0, status='verifying', updated_at=?
+                WHERE id=? AND status='awaiting_approval' AND candidate_sha=?""",
+                (sha, actor, channel, now, now, intent_id, sha),
+            ).rowcount
             if not changed:
                 raise ValueError("No matching candidate awaiting approval")
+        self.record_fact(
+            title=f"人工批准受保护路径候选 {intent_id}",
+            body=f"批准人 {actor}（渠道 {channel}）确认候选完整 SHA {sha}。",
+            fact_type="decision",
+            intent_id=intent_id,
+            evidence_ref=f"approval:{channel}:{actor}:{sha}",
+        )
         return self.get_intent_detail(intent_id)
 
     def prepare_integration(

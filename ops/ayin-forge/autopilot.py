@@ -151,9 +151,9 @@ def _candidate(store: ForgeStore, item: dict[str, Any], workspace: Path) -> tupl
     tree = _text(_git(source, "write-tree", env=env))
     patch = _git(source, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames",
                  "--full-index", "--binary", base, env=env).stdout
-    if tree == _text(_git(source, "rev-parse", "HEAD^{tree}")):
-        return head, base, patch
-    sha = _commit_tree(source, tree, head, "Forge worker snapshot", deterministic=True)
+    # Always mint the candidate directly on top of trusted `base` from the sanitized net tree
+    # so unscanned intermediate worker commits are never reachable from candidate refs.
+    sha = _commit_tree(source, tree, base, f"Forge sanitized candidate ({item['id']})", deterministic=True)
     return sha, base, patch
 
 
@@ -445,7 +445,12 @@ def verify_and_integrate_intent(
                             store.await_approval(iid, item["revision"], candidate, baseline)
                             return False, "Candidate awaits protected-path approval", "", paths
                         tree_sha = _text(_git(tree, "write-tree"))
-                        merged = _commit_tree(tree, tree_sha, base, f"Forge integration\n\nCandidate: {candidate}")
+                        merged = _commit_tree(
+                            tree,
+                            tree_sha,
+                            base,
+                            f"feat({iid.lower()}): {item['title']}\n\nCandidate: {candidate}",
+                        )
                     finally:
                         _git(store.repo_path, "worktree", "remove", "--force", str(tree), required=False)
                 _verify_commit(store.repo_path, scratch, merged, commands, env, gate)
