@@ -79,12 +79,12 @@
 | **主力服务器** | `ayin-server` | MSI `MS-7E45` 台式机；Intel Core Ultra 5 245K (14C)；**45 GiB RAM** + 16 GiB Swap（当前已用 **15.8 GiB**）；**RTX 5060 Ti 16 GB VRAM**（15,008 MiB 被 `basalt` 占用）；1.8 TiB NVMe（Ubuntu 26.04 LTS Linux 7.0 占 977 GiB ext4，另存 885.4 GiB 未挂载 NTFS） | EasyTier `10.126.126.4/24`（Local）；Mihomo 已切 AyinLink 严格 `SG-Agent-Pool`；Cloudflare Tunnel + Authelia + FRP/AutoSSH + `aTrust` VPN + `vps-socks-relay` + `ayinserver-status-tunnel`；`tailscaled` 服务虽在运行但状态为 `NeedsLogin`（0 peers） | **V1 唯一 Primary Full Node**；全套 Agent 控制面、事件湖、记忆栈、本地推理、业务站群与备份枢纽 | **已核实·在线**（本机实测） |
 | **桌面 PC 1** | `ayin-win1`（一号机） | Windows 11 64 位（`Windows_NT 10.0.26200` / 25H2）；主用桌面 PC，含本地大容量数据盘（`E:\AyinData\...`）；运行 WSL/Hyper-V、FlClash、aTrust、Tailscale、Radmin VPN；注：与二号机共享 Windows 主机名 `AYIN`，须按设备 ID 区分 | EasyTier `10.126.126.2/24`（**实时实测在线**：p2p `udp6`，延迟 `63.10 ms`，0% 丢包）；免密管理员 SSH 已通；Hermesrelay 桌面连接器在线；AyinLink P1 Step 3B 只读体检完成（受 FlClash/TUN/aTrust 冲突阻塞，待切模式 A） | 主力桌面 GUI 工作台；`ayin-wechat` 全账号微信采集源（原件留本机 `E:\`）；`ayin-magic` PC1 讯飞 Magic 录音采集源（v1.0.8，含时间证据） | **已核实·在线**（EasyTier 实时 + 12-01 体检） |
 | **便携 PC 2** | `ayin-win2`（二号机） | **ONEXPLAYER X1 i**（三合一便携 Windows 掌机/平板，经 `onex-x1-win-pro/Install-Win11Pro.ps1` 实证由 Win11 Home 25H2 `26200` 升级至 **Win11 Pro**）；Windows 主机名同为 `AYIN` | EasyTier 预留 `10.126.126.3/24`，**尚未入网**（安装包投递阻塞于 `desktop_push_file` 原生审批）；现役依赖 Hermesrelay WSS 桌面连接器 + 本地 SSH 隧道生命线 | 便携 Windows 工作端；`ayin-magic` PC2 跨机去重录音采集源 | **已核实·待并网**（迁移证据 + `onex-x1-win-pro` + `ayin-magic`） |
-| **疑似额外 Windows 桌面会话** | `relay-win-extra?` | `hermes-relay-sessions.json` 实测含 **4 个不同 `device_id`** 的 `Windows_NT 10.0.26200` 活跃会话（`desktop_only=True`，`grants={'desktop': 'never'}`） | 均经 WSS 注册在 `hermes-relay` | **【推断/待确认】**：可能是 `ayin-win1`/`ayin-win2` 多次重注册产生的历史重复会话，也可能是第 3、4 台 Windows 设备 | **待确认**（`hermes-relay-sessions.json` 元数据） |
+| **他人代维桌面会话** | `relay-win-delegated` | `hermes-relay-sessions.json` 实测含多组额外 `Windows_NT 10.0.26200` 活跃会话（`desktop_only=True`，`grants={'desktop': 'never'}`） | 经 WSS 注册在 `hermes-relay` | **【用户已核销】**：前期草率接入 Hermesrelay 的他人待辅助运维机器（非个人节点，须与个人主网和信任域严格隔离） | **已核销·受托第三方**（`ownership: delegated_third_party`） |
 | **移动终端（手机）** | `ayin-phone-android` | **Android 16 手机**；`hermes-relay-sessions.json` 实测有 **3 个不同 `device_id`** 的 Android 16 活跃会话与 3 个 `trusted_devices`（授权含 `chat`/`terminal`/`bridge`/`tui`/`voice:*`）；另 `ayin-magic/HANDOFF.md` 证实存在原版 App 与私有签名 `1.19.0-sideload-candidate` 共存（开启电池无限制 + 前台常驻服务 + 原生日历读写）；`ayin-paseo` 亦已配移动端控制；历史项目 `dsh-mobile-app`（Expo React Native）已于 12-03 归档 | 经 WSS 永久连接 `hermes-relay` 及 Paseo 移动控制；原生日历 GET 息屏 10 分钟通过，全程不亮屏写入与整夜稳定性未验收 | 移动端轻入口、语音/聊天触达、Magic 个人碎片自动写入 Android 原生日历 | **部分核实**（1 台实体手机多 App 配对 vs 多台手机待确认） |
-| **穿戴 / 科研 IoT 终端** | `watch-a80-heatstress` | **聚伟 A80 智能手表**（Android 8.1 Go / API 27，320×380 1.6" 屏，hrs3918 心率/血氧，GPS，4G LTE `seth_lte0` + WiFi，离线 SQLite 队列）；见 `热应激预警系统/watch-app/README.md` 与归档 `watch-app` | 经 4G LTE 直连外部 EMQX MQTT Broker（`<PUBLIC_IP>:1883`），USB ADB 调试；不接入 AyinLink/EasyTier | 消防/高热场景科研项目体征采集与热应激预警终端（非确认的个人日常穿戴） | **已核实项目设备**（归属与个人穿戴现状待确认） |
+| **科研项目 IoT 设备** | `watch-a80-heatstress` | **聚伟 A80 智能手表**（Android 8.1 Go / API 27，320×380 1.6" 屏，hrs3918 心率/血氧，GPS，4G LTE `seth_lte0` + WiFi，离线 SQLite 队列）；见 `热应激预警系统/watch-app/README.md` 与归档 `watch-app` | 经 4G LTE 直连外部 EMQX MQTT Broker（`<PUBLIC_IP>:1883`），USB ADB 调试；不接入 AyinLink/EasyTier | **【用户已核销】**：纯属`热应激预警系统`科研项目资产，**非个人日常终端**，不纳入个人感知平面 | **已核销·项目资产**（`ownership: academic_project`） |
 | **国内公网云节点** | `ali-relay`（`ecs`） | 阿里云国内 ECS（`cn-beijing`）；**极轻规格**：7 天实测最低可用内存 ~**1.2 GiB**、根分区剩余 ~**7.3 GiB**、CPU 均值 2.03%；**100 Mbps 按流量计费（PayByTraffic）** | EasyTier 无特权 `no-tun` 私有中继（**实时实测在线**：`ali-relay`，p2p `tcp,udp`，延迟 **8.71 ms**，0% 丢包）；运行 `frps`（有自守护）+ `health_v2` 轻量无 Agent 定时任务；安全组 15 条规则待收敛，系统盘无自动快照（快照数=0），独立失联通知渠道未补全 | **Ring-0 带外网络中继**（EasyTier Relay + FRP 应急入口）+ 极轻外部存活观测 | **已核实·在线**（EasyTier 实时 + ECS 报告） |
-| **海外应急出口 VPS** | `overseas-vps-socks` | 轻量海外 VPS（独立于 `~/.ssh/config` 所有 6 个别名） | 由 `vps-socks-relay.service` 建立 SSH `-N -D 127.0.0.1:10810` 隧道，作为 Mihomo 静态应急代理链（实测出口为美国，不纳入严格新加坡池） | 非严格业务应急海外出口与救援通路 | **已核实·在线**（`vps-socks-relay.service` 运行中） |
-| **海外东京双机** | `tokyo-relay` / `tokyo-forum` | 仅在 `~/.ssh/config` 可见的双公网主机（`tokyo-relay` 作为跳板访问 `tokyo-forum`） | 公网 SSH（`<PUBLIC_IP>`），未见于 EasyTier、`/srv/ops` 或现役服务 | 疑似历史/独立海外站点或社区服务部署 | **线索存在·状态未知**（待确认） |
+| **来源待查海外出口 VPS** | `overseas-vps-socks` | 轻量海外 VPS（独立于 `~/.ssh/config` 所有 6 个别名；单元文件建于 `2026-10-30 12:00`） | 由 `vps-socks-relay.service` 建立 SSH `-N -D 127.0.0.1:10810` 隧道，描述为 `emergency egress for mihomo`（实测美国出口，未纳入 SG 严格池） | **【用户批注无印象】**：列为高优先溯源/核销对象，待查明该服务建于 10-30 的具体归属与续费主体后决定保留或停用 | **待溯源核销**（运行中但主人无印象） |
+| **社区海外东京双机** | `tokyo-relay` / `tokyo-forum` | 仅在 `~/.ssh/config` 可见的双公网主机（`tokyo-relay` 作为跳板访问 `tokyo-forum`） | 公网 SSH（`<PUBLIC_IP>`），未见于 EasyTier、`/srv/ops` 或现役服务 | **【用户已核销】**：**Hermes 社区资产，非个人资产**，不纳入 AyinOS 个人拓扑图 | **已核销·外部社区资产**（`ownership: external_community`） |
 | **弹性云 GPU** | `autodl-gpu` | AutoDL 租用云 GPU 实例（通过 `class-mansys-autodl-watch.service` 自动监测上线并接力校验/训练） | 公网自定义端口 SSH（`<REDACTED_DOMAIN>`） | 间歇性模型微调/训练弹性算力（如 `class_mansys` Qwen3-VL LoRA） | **线索存在·按需启停**（待确认当前租期/余额） |
 | **外部项目服务器（3 台）** | `heatstress-emqx` / `heatstress-model` / `heatstress-dash` | 见 `热应激预警系统/watch-app/README.md`：EMQX 中继服务器（`<PUBLIC_IP>:1883`）、FastAPI 核心温度模型服务器（`<PUBLIC_IP>:8001`）、Django 大屏与热应激管理系统服务器（`<PUBLIC_IP>:8001`） | 独立公网服务，与 `ayin-server` 私有网隔离 | `热应激预警系统` 项目云端组件 | **仅文档线索·归属待确认**（是否个人付费/合作方主机） |
 
@@ -115,7 +115,13 @@
 | `├─ nvme0n1p2` | Microsoft Reserved | 未挂载 | 16 MiB | — | Windows 双系统保留分区 |
 | `├─ nvme0n1p3` | 未挂载 Windows 分区 | `ntfs` | **885.4 GiB** | 未挂载（未扫描） | **【盲区】**双系统 Windows 现状与数据价值待确认 |
 | `└─ nvme0n1p4` → `/` | Linux 主根分区 | `ext4` | 961 GiB | **706 GiB / 207 GiB (78%)** | 距 `filesystem-check.py` 85% 告警线仅余 **~65 GiB** 缓冲 |
-| `/swap.img` + `/swap-extra.img` | 位于 `/` 上的双文件 Swap | swapfile | 16 GiB (8+8) | **15.8 GiB 已用** | 几乎打满，与 `io-watch.service` 死机溯源探针印证高内存压力 |
+| `/swap.img` + `/swap-extra.img` | 位于 `/` 上的双文件 Swap | swapfile | 16 GiB (8+8) | **15.8 GiB 已用** | 几乎打满（受 12-07 上午临时测试 `basalt` 影响叠加 MemOS 内存换出） |
+
+> **一句话白话解读这张硬盘表**：  
+> `ayin-server` 机箱里只插了**一块 1.8 TB 固态硬盘**，被一刀切成了两半：  
+> 1. **前半块（885 GiB，Windows 格式 NTFS）**：目前 Ubuntu 根本没挂载它（大概率是这台台式机早年留下的双系统 Windows 盘）。  
+> 2. **后半块（961 GiB，Linux 根目录 `/`）**：你现在跑的 Ubuntu 系统、Docker、模型、代码、以及本地 `/backups`（126 GiB）**全挤在这半块盘里**，已经用了 **78%（只剩 207 GiB）**。  
+> 3. **两个核心风险**：① 本地 `/backups` 和业务数据在**同一块硬盘**上，盘一旦物理损坏会一锅端，所以每天 06:00 的夸克云端镜像才是真灾备；② 当内存吃紧时，Linux 会把溢出的内存写进 `/` 里的两个 **Swap 文件（共 16 GiB）** 当“硬盘虚拟内存”救急——采样时这块虚拟内存已撑满 15.8 GiB，磁盘疯狂读写就容易拖慢甚至卡死系统。
 
 ### 3.2 `/` 根分区顶层空间分布审计【实测事实】
 
@@ -136,13 +142,14 @@
 | `/home/ayin/Library` & `/home/ayin/Inbox` | **91 MiB** / **8 KiB** | 跨项目复用素材与未分类收件箱 | 纳入每日备份 |
 | OS / Snap / Swapfiles / 系统日志 | **~127 GiB**（推算差值） | 含 16 GiB 双 Swapfile、22 个挂载 Snap、`/usr`、`/var/log` 与上述 root 受限子目录差额 | 系统层不入业务内容备份 |
 
-### 3.3 本地 GPU 与模型权重资产清单【实测事实】
+### 3.3 本地 GPU 与模型权重资产清单【实测事实 + 用户口径修正】
 
-- **GPU 算力**：单卡 `NVIDIA GeForce RTX 5060 Ti`（**16,311 MiB VRAM**，驱动 `595.99.02`）。采样时刻唯一 GPU 驻留进程为 `/home/ayin/opt/basalt-q4/bin/basalt`，独占 **15,008 MiB VRAM（92%）** 及 ~23 GiB 系统内存。
-- **已盘点本地模型资产**：
-  1. **主力本地 LLM（Runtime / 33 GiB）**：`Qwen4-35B-A3B-NVFP4.basalt`（ADR-0004 已拍板后续改为 On-Demand 按需拉起）。
+- **重要现状修正（2026-12-07 用户批注核销）**：**`ayin-server` 当前没有任何长期服务依赖本地大模型，现役业务几乎全部走外部 API 接入**。采样时刻占用 RTX 5060 Ti 显存的 `basalt`（`Qwen4-35B-A3B-NVFP4.basalt`）仅为用户 `2026-12-07` 上午刚部署的**临时实验品**，并非“本地主力”。
+- **GPU 算力**：单卡 `NVIDIA GeForce RTX 5060 Ti`（**16,311 MiB VRAM**，驱动 `595.99.02`）。采样时刻运行临时实验进程 `/home/ayin/opt/basalt-q4/bin/basalt`，临时占用 **15,008 MiB VRAM（92%）** 及 ~23 GiB 系统内存。
+- **已盘点本地模型文件资产（静置磁盘 / 实验性质为主）**：
+  1. **实验用本地 LLM（Runtime / 33 GiB）**：`Qwen4-35B-A3B-NVFP4.basalt`（2026-12-07 上午刚部署测试；ADR-0004 明确未来本地推理统一走 On-Demand 按需拉起，不作常驻主力）。
   2. **GGUF 模型与独有自训练权重（Runtime / 11 GiB）**：`Qwen3-VL-4B-Instruct-Q4_K_M.gguf` + `mmproj-F16.gguf`、**两份独有 LoRA 适配器**（`qwen3vl-agent-lora.gguf`、`qwen3vl-agent-lora-ckpt200.gguf` —— **不可再生高价值资产，已显式纳入异地备份**）、`Qwythos-9B-Claude-Mythos-5-1M-Q6_K.gguf`、`bge-large-zh-v1.5.Q8_0.gguf`。
-  3. **本地语音模型（TTS / STT）**：`qwen3-tts-1.7b-customvoice`（4.3 GiB）、`qwen3-tts-0.6b-customvoice`（2.4 GiB）、`CosyVoice3`、`dsh-stt-whisper`（常驻本地 OpenAI 兼容 STT 服务）。
+  3. **本地语音模型（TTS / STT）**：`qwen3-tts-1.7b-customvoice`（4.3 GiB）、`qwen3-tts-0.6b-customvoice`（2.4 GiB）、`CosyVoice3`、`dsh-stt-whisper`（本地 OpenAI 兼容 STT 服务）。
   4. **本地文生图 / 视频模型（95+15 GiB）**：`/srv/resources/models/comfyui`（81 GiB：Flux1-dev、Z-Image-Turbo、Krea2、SDXL/Pony/RealVisXL、Qwen3-4B/VL、Wan2.1 VAE 等）、`/srv/resources/models/freevideo`（14 GiB：`h3-base`、`latent_upscaler`、`stage-dmd-step-250`）+ `/srv/apps/freevideo/models`（15 GiB）。
 
 ---
@@ -189,11 +196,13 @@
    - `hermes-relay-sessions.json` 显示 **3 个不同 Android 16 手机 `device_id`**（及 3 个 `trusted_devices`）。请确认：全部属于**同一台主力 Android 手机**（因原版 + 侧载日历版 + 历史配对共存），还是存在第 2 台备用手机？
    - 是否有当前未接入 `ayin-server` 的**平板（iPad / Android Pad）、电子纸阅读器、个人日常智能手表/手环、智能眼镜（未来多模态采集目标）**？
    - `ayin-magic` 同步依赖讯飞 Magic 云端，是否存在独立的**物理讯飞录音硬件（如录音笔/智能本/耳机）**需要纳入边缘采集外设清单？
-   - `热应激预警系统` 中的 **聚伟 A80 手表** 是否纯属科研/竞赛项目设备（不纳入个人生活传感平面）？
+   - `热应激预警系统` 中的 **聚伟 A80 手表**：**【2026-12-07 已核销】** 确认为科研项目资产，非个人终端，不纳入个人感知平面。
 3. **云主机、海外 VPS 与外部项目服务器归属核销**：
-   - `~/.ssh/config` 中的 `tokyo-relay` 与 `tokyo-forum`、以及 `vps-socks-relay.service` 指向的**独立海外 VPS**：三者分别是什么云商/地区/配置/计费方式/用途？是否均仍在活跃维护？
+   - `~/.ssh/config` 中的 `tokyo-relay` 与 `tokyo-forum`：**【2026-12-07 已核销】** 确认为 **Hermes 社区资产**，非个人资产。
+   - `vps-socks-relay.service` 指向的海外 VPS（单元建于 `2026-10-30 12:00`）：**【用户无印象，待溯源】** 需核查该应急 SOCKS 隧道的实际归属与续费来源后决定保留或下线。
+   - 额外 Windows Relay 会话：**【2026-12-07 已核销】** 确认为前期草率接入的他人待辅助运维机器，须按 `delegated_third_party` 隔离或清理。
    - `autodl` 实例当前是否常驻租用还是纯按需启停？是否还有其他未写入 `~/.ssh/config` 的云服务器、轻量应用服务器、Cloudflare Workers/Pages、Vercel、独立域名或托管数据库？
-   - `热应激预警系统/watch-app/README.md` 引用的 **3 台公网服务器**（EMQX、核心温度模型、Django 大屏）是否属于个人资产还是合作方/学校服务器？
+   - `热应激预警系统/watch-app/README.md` 引用的 **3 台公网服务器**（EMQX、核心温度模型、Django 大屏）是否同属项目/合作方资产？
 4. **本地与云端存储、NAS 及离线介质盲区**：
    - `ayin-win1`（已知含 `E:\AyinData`）与 `ayin-win2` 各自总硬盘容量、关键本地未同步资料及备份现状是什么？
    - 是否拥有未接入本机的 **NAS、移动硬盘/冷备硬盘、U 盘**？

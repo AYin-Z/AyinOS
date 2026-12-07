@@ -19,9 +19,9 @@
 | **wemux / dsh-web / cloudcli / ayin-portal** | `/srv/apps/` & `Current_Works/` | **历史多入口 / 并行协作面板** | 纳入 **Audit-1** 盘点真实使用频率与可复用片段，产出温和收编/退役清单 | `ADR-0003` / **Audit-1** |
 | **ayin-wechat** | `/home/ayin/Current_Works/ayin-wechat`、`/srv/apps/ayin-wechat` | **Tier-0 私有数据源采集器（首批接入）** | **保留独立采集与不可变归档**；未来以 L1 薄适配器接入统一 `Ingestion Event Schema` 与 `ayin-chronos` 语义静默窗 | 遵循 `ADR-0002` |
 | **ayin-magic** | `/home/ayin/Current_Works/ayin-magic`、`/srv/apps/ayin-magic` | **Tier-0 录音采集器与纠错原型** | **保留独立采集**；将其“不可变原件 + 版本绑定用户纠错 + 任务账本”升格为 `ayin-strata` 全源通用契约 | 遵循 `ADR-0002` |
-| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 记忆后端（评估对比中）** | `[评估前置]` 纳入 **Audit-2** 定量评估现有数据迁移成本，并对比新轻量底座在**未来多模态记忆与架构兼容**上的优劣后定夺 | **OD-02** / **Audit-2** |
-| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **`ayin-lens` Trace 后端候选** | `[评估前置]` 随 **Audit-2** 评估常驻资源成本、按需运行或轻量 OTel 替代方案 | **OD-02** / **Audit-2** |
-| **basalt（Qwen4-35B-A3B-NVFP4）+ Whisper STT** | `/home/ayin/opt/basalt-q4`、`dsh-stt-whisper` | **本地 Tier-0 隐私推理与语音转写算力** | **已拍板按需拉起**（`ADR-0004`）：取消 24h 常驻，纳入本地 16 GB VRAM 租约调度与离线批处理窗口 | `ADR-0004` 已定 |
+| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 记忆演进（Option C 混合绞杀）** | **Audit-2 与前沿调研已完成**：先抽离不可变事件湖 + 多模态索引 + 纠错账本；在黄金评测集门禁下，于 **C1（可插拔前沿开源语义引擎）** 与 **C2（保留 Qdrant + 全自研双时态图）** 间择优切流 | **OD-02** → 拟立 `ADR-0005` |
+| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **历史未投产观测栈** | **已核销从未投产**；对比评估后拟退役回收 36.1 GB 空间，由轻量原生 OTel `ayin-lens` 溯源账本（+ 可选临时 Arize Phoenix）承接可解释与可溯源能力 | **OD-02** → 拟立 `ADR-0005` |
+| **basalt（Qwen4-35B-A3B-NVFP4）+ Whisper STT** | `/home/ayin/opt/basalt-q4`、`dsh-stt-whisper` | **本地实验推理与按需 GPU 算力** | **已核销现状**：当前无长期服务依赖本地 LLM（`basalt` 为 12-07 上午临时实验品）；未来本地模型与多模态统一纳入按需 GPU 租约调度（`ADR-0004`） | `ADR-0004` 已定 |
 | **/srv/ops + /srv/dsh-bridge + Restic/夸克备份** | `/srv/ops`、`/srv/dsh-bridge` | **带外可维护操作面（Ops Surface）雏形** | **直接演进升格**：复用 `dsh-bridge` 只读白名单机制、`inventory/` 事实库与 `AyinLink` 原子回滚范式，封装为统一 `ayin-ops` 原语 | Phase 1 优先落地 |
 
 ---

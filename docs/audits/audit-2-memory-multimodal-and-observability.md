@@ -201,33 +201,41 @@
 
 ---
 
-### 3.2 三大架构候选方案深度对比
+### 3.1.5 根因剖析：为什么 MemOS 论文与基准很强，但在 `ayin-server` 现场效果不佳？
 
-- **Option A · 保留并加固 MemOS**：为 4 容器补 `MemLimit`、修 Dream 契约与 `simple_struct.py` 隐私漂移、关闭或本地化 `memreranker-proxy`、为 Neo4j 补 `id`/`status` 索引、以扩展属性外挂多模态引用。
-- **Option B · 一次性全面替换为轻量多模态分层记忆**：停用整个 MemOS 栈（含 Qdrant/Neo4j/API），一次性重构为“不可变事件湖 + PG/SQLite 关系/时态图 + 新向量库 + 可审计 Markdown 语义核 + 多模态 Blob 索引”，同步重写全部 14 个上游读写方。
-- **Option C · 混合绞杀演进（Hybrid Strangler Evolution，推荐）**：
-  - **复用**：保留低内存高成熟度的 **`qdrant-docker`（290 MiB RAM，开启 int8 量化 + `on_disk` HNSW + 命名多向量空间）**，直接复用并统一 `ayin-wechat` / `ayin-magic` 已经跑通的“不可变事件湖 + 版本绑定纠错账本”设计范式；
-  - **新建极简中枢 (`ayin-strata`)**：单一轻量网关（HTTP + 统一 MCP）管理 **4 层物理存储**：
-    1. **L0 不可变事件湖（Immutable Event Lake）**：SQLite/PG + 内容寻址归档（WeChat/Magic/Hermes/Codex/未来穿戴统一 `IngestionEvent` 信封 + `privacy_tier` 硬标签）；
-    2. **L1 多模态资产与时序索引（Multimodal Asset & Span Index）**：`media_assets`（SHA-256、热/温/冷存储位置、MIME、隐私级别）+ `media_spans`（`t_start_ms`, `t_end_ms`, 说话人, 关键帧路径, OCR/VLM 衍生版本）；
-    3. **L2 双时态实体-事件图谱 + 纠错账本（Bitemporal Graph & Correction Ledger）**：SQLite/PostgreSQL 有类型节点表（`Entity`/`Event`/`Claim`/`MediaAsset`/`Artifact`）+ 有向带权时态边表（`valid_from`/`valid_to`/`observed_at`/`superseded_by`）+ FTS5/pg_trgm 精确检索；**版本绑定用户纠错表**物理优先于一切模型衍生摘要；
-    4. **L3 语义向量索引（Qdrant Named Vectors）+ 可审计 Markdown 语义核**：Qdrant 仅存**经确认活跃的精炼记忆与多模态分片向量**（文本 / 图像 / 音视频关键帧独立命名向量空间），与关系图通过 `tx_outbox` 对账消除幽灵向量；高优先级个人偏好与规则沉淀为可 Git 审计的 Markdown 核（突破 4,400 字符硬锁）。
-  - **替换/降级**：用 `ayin-strata` 渐进承接全部读/写方，**按 ADR-0004 用本地 `Qwen4-35B-A3B` / VLM 显存租约批处理替换脆弱的云端 DeepSeek Dream 循环**，最终完整下线 `neo4j-docker`、`memos-api-docker`、`redis-docker`、`memreranker-proxy`、`memos-path-bridge`。
+> **客观纠偏（2026-12-07 结合用户批注修订）**：MemOS 并非“能力弱”的项目——在标准长对话记忆基准上，MemOS 社区版/论文架构具备真实竞争力（LoCoMo ~88.8、LongMemEval ~89.2），且 `MemCube`（明文 / KV 激活 / 参数 LoRA 三态统一）与 `MemScheduler` 的 OS 抽象极具前瞻性。它在 `ayin-server` 现场暴露出糟糕表现，本质是**四重错配**而非产品一无是处：
 
-#### 多维对比矩阵（重点评估未来超级 AI 多模态记忆兼容性）
+1. **核心超能力未命中你的真实算力形态**：MemOS 最具差异化的 *Activation Memory（KV-Cache 注入）* 与 *Parametric Memory（动态 LoRA）* 高度依赖对本地开源模型推理引擎的深度控制；而你当前**几乎全部走外部商业 API**（无长期本地 LLM 主力），导致你只用到了它最普通的“Neo4j + Qdrant 明文 RAG”子集，却承担了整套重型 OS 中间件的 10.46 GiB 内存开销。
+2. **工作负载严重错配（对话精华库 vs 百万级原始归档）**：MemOS 擅长存储**高密度、短小的对话事实与偏好**；但现场被灌入了 152 万条微信场景、2.2 万条 Magic 录音分块以及 550 个 5 万～222 万字符的巨型文本块，把图库撑成单标签 `:Memory` 垃圾场，直接击穿了它的检索信噪比与 Dream 预算模型。
+3. **社区开源实现的工程成熟度与 L3 二开泥潭**：实测 Neo4j 缺失 `id`/`status` 索引、Neo4j 与 Qdrant 无事务原子性（漂移 6,616 条幽灵向量）、4 容器未配内存上限；同时为满足 Tier-0 微信隐私，在源码内叠加了 21 个文件哈希锁定补丁 + 多批 Dream 热修，将原本可跟进上游的组件锁死成了最难维护的 **L3 私有分叉**。
+4. **必须正视“放弃 MemOS”的另一面代价**：如果自研替代品却不引入严谨的前沿算法与评测闭环，自研系统的**事实抽取精度、矛盾演进处理与多跳召回质量极可能反而低于 MemOS**。详见专题调研 [2026 前沿记忆与轻量可观测性方案调研](../architecture/memory-and-observability-frontier-2026.md)。
 
-| 评估维度 | Option A：保留并加固 MemOS | Option B：一次性全替换轻量多模态底座 | **Option C：混合绞杀演进（推荐）** |
-|---|---|---|---|
-| **1. 文本 + 百万级聊天（WeChat 152 万条）** | **差**：MemOS 把聊天拆碎为弱结构 `:Memory`，21 个隐私补丁极易因小改版中断（当前已断 13 天）；百万级写入会瞬间拖垮 Neo4j | **优**：原生事件湖承载百万级消息（SQLite/PG FTS5 + 分层摘要），按需索引高价值事件 | **优**：直接收编现有 `ayin-wechat/state.sqlite` 范式，零大搬迁，立刻消除 21 文件补丁耦合 |
-| **2. 图像多模态（38 万 WeChat 媒体链接 / 截图 / 文档）** | **差**：Neo4j `file_ids=0`，`memos_clip=0`；图片强耦合云端 `qwen3-vl-embedding` + 补丁式 `image_parser.py`，无法管热/温/冷大文件 | **优**：独立 `media_assets` + 内容寻址存储 + 视觉/OCR/Caption 多版本衍生表 | **优**：同 B，且直接利用现有 Qdrant `v1.15.3` 原生 **Named Vectors**（同一点并存 text + image/VLM 向量），无需换向量引擎 |
-| **3. 长录音与时间戳（`ayin-magic` 课程/会议）** | **差**：无原生 `t_start_ms..t_end_ms` 与说话人锚点，被迫把录音切碎写进 2.2 万条 chunk（退库产生 723 MiB 垃圾回执！） | **优**：原生 `Episode -> MediaSpan(t_start, t_end)`，摘要与原文时间戳精确回链，支持 Whisper 按需 GPU 租约重转写 | **优**：同 B，且立即消灭 `ayin-magic` 的 2.2 万条 MemOS 退库维护逻辑 |
-| **4. 未来智能眼镜连续视频关键帧/片段（核心前瞻）** | **极差（架构不兼容）**：MemOS 面向对话文本设计，面对每天数万帧视觉流会出现：无分层 `Clip→Keyframe→Scene` 模型、单节点文本膨胀、JVM/Neo4j 内存雪崩、云端 API 费用与带宽爆炸、隐私彻底失守 | **优**：边缘提取关键帧 → 冷热分层 Blob 归档（PC1 大盘/NAS + 服务器热索引）→ 本地 VLM 空闲批处理提炼 `Scene/Event` → 多模态向量与时间轴入图 | **优**：同 B，Qdrant 支持标量/二进制量化（`int8`/`binary`）+ `on_disk` HNSW，在 **<500 MiB RAM** 内可支撑百万级智能眼镜关键帧向量检索！ |
-| **5. 跨模态实体-时间图谱（人×事×物×时×地）** | **极差**：Neo4j 虽是图库，但 MemOS 上层强约束为单一 `:Memory` 节点 + 91.5% `MERGED_TO` 内部边，**要改造成异构双时态图谱等于重写整个 MemOS** | **优**：PG/SQLite 双时态有类型实体/事件/媒体表 + 递归 CTE（1–3 跳在 10 万边量级 <2ms），Schema 完全自主演进 | **优**：同 B；彻底甩掉 Neo4j JVM 5 GiB 内存债，且 `memory-graph-api` 可直接升级展示“实体-时间-媒体”真图谱 |
-| **6. 版本绑定用户纠错与防腐烂（ADR-0002）** | **差**：LLM 演化易脑补（R4）、删不级联（R2）、双库不一致（6,616 幽灵向量）、需持续在下游打补丁对抗上游行为 | **优**：原件不可变 + `CorrectionLedger` 声明式覆盖 + `tx_outbox` 保证图/向量严格同步 | **优**：直接吸收 `ayin-magic` 纠错账本与 `ayin-wechat` 证据护栏，物理禁止模型覆写用户纠错 |
-| **7. Tier-0 隐私硬边界（ADR-0002）** | **高危不达标**：原生强依赖云端 LLM + 云端 Embedder + `memreranker-proxy` 外发 `memos.memtensor.cn`，维持本地隐私全靠脆弱外挂补丁 | **优**：`privacy_tier` 为内核一等公民；Tier-0 仅走确定性 SQL/FTS + 本地按需 `Qwen4`/本地 Embedder/本地 Reranker（遵守 ADR-0004） | **优**：Phase 0 立即斩断 Tier-0 外泄路径，Phase 2 彻底切换本地按需 GPU 批处理 |
-| **8. 45 GiB RAM + 961 GB NVMe 约束** | **差**：即便加 cgroup 硬限，Neo4j + MemOS API + Qdrant 仍需 **`4–6 GiB` 常驻 RAM**，且受限后 JVM GC / 检索抖动风险高 | **优**：常驻 RAM **`<600 MiB`**（总释放 **~9.8 GiB RAM+Swap**），彻底消除 Swap 满载 | **极优**：保留 Qdrant（量化后 ~200–350 MiB）+ `ayin-strata`（~150 MiB）= **总常驻 `<500 MiB`**，**释放 ~10.0 GiB RAM+Swap + ~8.3 GB MemOS 磁盘** |
-| **9. 迁移风险、停机窗口与回退复杂度** | **低**（短期无迁移），但**长期维护债持续复利爆炸**（已出现 L3 Fork 失控迹象） | **高**：Big-Bang 一次性切换 14 个上游消费者 + 全部历史数据，灰度与回退难度大，违反稳态演进原则 | **低（最均衡）**：按绞杀者模式分 3 阶段推进；Phase 1 双写+兼容代理零破坏；每步可独立验证与秒级回退 |
-| **10. 开源供应链三档铁律（ADR-0002）** | **违背**：已被迫落入最差档 **L3 深度二开（Fork）**（21+ 隐私补丁 + 6+ 纠错/删除/Dream 补丁，无法跟进上游） | **符合**：自研极简微核 + L1 黑盒复用开源底座 | **最符合**：Qdrant / SQLite / PG 全部保持 **L1 纯黑盒上游镜像**（零改上游源码），个人语义逻辑全部收敛在可控自研薄层 `ayin-strata` |
+---
+
+### 3.2 候选架构方案客观权衡（修订版：优劣并陈）
+
+> **方法论说明**：本表严格列出每个方案的**真实优势**与**真实劣势/风险**，并在 Option C 中进一步区分 **C1（自研事件湖与多模态基座 + 可插拔前沿开源语义引擎）** 与 **C2（全栈自研 `ayin-strata`）**，避免单向结论偏差。
+
+- **Option A · 保留并瘦身加固 MemOS**：清掉 550 条巨型节点、补 Neo4j `id`/`status` 索引、加容器 `MemLimit`、停空转 Redis、剥离 21 个微信补丁（改为仅向 MemOS 写入干净精炼事实而非原始归档）、切本地或受控重排。
+- **Option B · 一次性全面重写替换**：同步下线整套 MemOS（含 Qdrant/Neo4j/API），直接切到全新自研多模态分层记忆底座。
+- **Option C · 混合绞杀演进（推荐主线，含 C1 / C2 两条子路线）**：
+  - **共同地基**：立即把“原始不可变事件湖（WeChat/Magic/会话原文）+ 多模态资产与时间戳索引（`media_assets` / `media_spans`）+ 版本绑定纠错账本 + Tier-0 隐私门禁”收回 AyinOS 自主掌控（保留高性价比 `qdrant-docker`）；
+  - **C1（低算法风险子路线）**：在干净地基之上，把“对话事实抽取/语义记忆引擎”设计为可插拔 **L1 黑盒模块**（可选瘦身回归上游纯净版的 MemOS，或对比接入 Graphiti / Hindsight / EverMemOS 等前沿开源引擎，**绝不再对其打 L3 私有补丁**）；
+  - **C2（极致轻量自主子路线）**：完全退役 Neo4j 与 MemOS API，基于 `Qdrant + SQLite/PG 双时态图谱 + FTS5 + RRF/PPR + 本地/受控抽取流水线` 自研完整 `ayin-strata`，**强制通过 LoCoMo / LongMemEval + 个人黄金查询集评测门禁后才切流**。
+
+#### 客观多维权衡矩阵（同时呈现优势与代价）
+
+| 评估维度 | Option A：瘦身加固 MemOS（保留为主库） | Option B：一次性全自研替换 | Option C1：自研事件湖/多模态层 + L1 可插拔语义引擎 | Option C2：保留 Qdrant + 全自研 `ayin-strata` |
+|---|---|---|---|---|
+| **开箱对话抽取与召回质量** | **【优】**现成 MemReader / Feedback / Dream 流水线，社区基准（LoCoMo/LongMemEval）验证度高，无需自研抽取算法。<br>**【劣】**现场漂移与巨型节点导致当前实际召回已退化，需大清洗才能恢复。 | **【劣·高风险】**全套抽取、去重、矛盾消解与排序需从零打磨，缺乏评测基线时召回质量易逊于成熟开源方案。 | **【优】**语义抽取/图演进直接复用成熟开源引擎（Graphiti / Hindsight / 纯净版 MemOS），站在前沿算法肩膀上。<br>**【劣】**需维护事件湖到外部引擎的投影同步契约。 | **【中·受控风险】**采用前沿组合（BM25 + Dense + 双时态图 + PPR + RRF），但必须先跑通公开+个人评测集才能证明不逊于 MemOS。 |
+| **百万级原文归档与多模态前瞻（图/长录音/智能眼镜）** | **【劣】**即使清洗后，MemOS 仍以对话文本为核心；面对 152 万微信、长录音时间戳与未来眼镜连续视频关键帧，单标签 `:Memory` 与 JVM 图库扩展吃力。 | **【优】**原生 `Event -> MediaAsset -> MediaSpan(t_start, t_end)` + 关键帧分级，完美适配多模态未来。<br>**【劣】**一次性切流周期长，期间旧痛点无法止血。 | **【优】**事件湖与多模态索引完全自主可控，上游只向语义引擎推送干净摘要/实体；且支持未来多模态原生索引演进。 | **【优】**同 C1，且直接利用 Qdrant `v1.15.3` 原生 Named Vectors（text/visual/audio）+ int8/binary 量化，单点承载百万级关键帧。 |
+| **双时态实体-时间图谱与矛盾演进** | **【劣】**现役 Neo4j 91.5% 边为内部 `MERGED_TO`，无异构实体/时态有效期模型，改造成本极高。 | **【优】**原生双时态表（`valid_from/valid_to/superseded_by`），精确追踪事实随时间变化。<br>**【劣】**复杂实体消歧仍需高质量 LLM Prompt 工程。 | **【优】**若语义层选用 Graphiti 等原生双时态引擎，可少造轮子；若用纯净 MemOS 则此项仍弱。 | **【中上】**PG/SQLite 双时态表 + 递归 CTE 足够应对个人 10 万级边（<2ms），但实体抽取与消歧管线需自建维护。 |
+| **版本绑定纠错与 Tier-0 隐私主权** | **【中下】**必须放弃 L3 源码魔改，改为外置脱敏网关后才能保住隐私；但 LLM 演化覆盖用户纠错的风险仍需靠外层防御。 | **【优】**`privacy_tier` 与 `CorrectionLedger` 原生内置于内核，物理杜绝覆写与静默外泄。 | **【优】**原始高敏数据留在本地事件湖，仅脱敏/授权数据流向云端或语义引擎，用户纠错层位于最外层覆盖所有衍生结果。 | **【极优】**全链路自主掌控，零黑盒外发；Tier-0 可纯本地 FTS/SQL + 按需本地模型（ADR-0004）处理。 |
+| **45 GiB RAM 与磁盘资源开销** | **【劣】**即使停 Redis 并加限制，Neo4j JVM + MemOS API + Qdrant 仍需 **`3.5–5 GiB` 常驻 RAM**。 | **【优】**常驻可压至 **`<600 MiB`**，释放 ~10 GiB RAM+Swap。 | **【中】**取决于选用的 L1 引擎（若保留 Neo4j 仍需 ~2–3 GiB；若用基于 PG/SQLite/Qdrant 的轻量引擎则 `<1 GiB`）。 | **【极优】**仅保留 Qdrant（量化后 ~250–350 MiB）+ `ayin-strata`（~150 MiB），常驻 **`<500 MiB`**，彻底解放宿主机。 |
+| **自研代码量与长期维护债** | **【优】**核心算法随上游社区迭代（前提：清除当前 27+ 本地补丁回归 L1）。<br>**【劣】**受制于上游接口变动与架构假设，难以深度定制个人 OS 语义。 | **【劣】**全部代码自持，短期开发与长期演进全由自己和工蜂承担；Big-Bang 切换风险高。 | **【最均衡】**核心数据主权（事件湖/多模态/纠错）自持，易迭代的语义检索/图演进算法保持可插拔替换，顺应 AI 生态快速演进。 | **【中】**初期工程量 1–2 周可落地 MVP，但后续需持续投入评测集维护与检索算法迭代（避免退化为简陋 RAG）。 |
+| **迁移平滑度与回退风险** | **【优】**无需切换 14 个上游消费者，仅做原位清洗与修补。 | **【劣】**14 个读写方一次性切换，故障面广、回退成本高。 | **【优】**按绞杀者模式分阶段接入，可新旧并行跑影子对比与评测打分，达标再切流、随时回退。 | **【优】**同 C1，但完全下线 MemOS 前必须经过**黄金评测集打分不低于现役基线**的硬门禁。 |
+
+> **修订结论**：**坚持 Option C（混合绞杀演进）的总路径**，但在彻底下线 MemOS 之前，不预设立场强行手写全部记忆算法——先落 **Stage 1（统一不可变事件湖 + 多模态资产/时间戳索引 + 纠错账本 + 隐私门禁）**，同时基于 [2026 前沿记忆与轻量可观测性方案调研](../architecture/memory-and-observability-frontier-2026.md) 搭建**个人记忆评测基准（Golden Eval Suite）**，用实测召回率、延迟与内存开销在 **C1（可插拔前沿开源引擎）** 与 **C2（全自研 `ayin-strata`）** 之间做数据驱动拍板。
 
 ---
 
@@ -265,7 +273,7 @@
 
 ## 5. 观察缺口与待用户确认项（Open Questions for ADR-0005）
 
-1. **Langfuse 历史 Trace 价值**：`langfuse_langfuse_clickhouse_data`（27.05 GB）中是否存在必须保留的评测基线 Trace，还是可以直接冷归档/彻底清除以立刻回收 ~36 GB NVMe？（另：今日 `08:44 CST` 停机是否为用户/其他维护会话主动停止，待确认。）
+1. **Langfuse 与 `ayin-lens` 可解释/可溯源定位**：**【2026-12-07 用户已核销历史状态】** Langfuse 从接入至今**从未真正投产**（故历史 27.05 GB ClickHouse 卷无强生产锁死），但用户明确希望将**可解释性与可溯源性**建成 AyinOS 的核心能力（`ayin-lens`）——待在 [2026 前沿记忆与轻量可观测性方案调研](../architecture/memory-and-observability-frontier-2026.md) 的 4 个候选方案（按需/精简 Langfuse、Arize Phoenix、OpenObserve、原生 OTel+SQLite/PG `ayin-lens`）中拍板选型。
 2. **微信 `understanding/` 目录体积**：因 `/srv/data/ayin-wechat/understanding` 属主为 `root:root 0700`，本轮只读审计未进入统计；在清理或迁入事件湖前需以特权只读盘点其磁盘占用与未完成的 295 条待审洞察。
 3. **本地 Embedding / Reranker 选型边界**：ADR-0005 需拍板 Tier-0 数据是否强制 100% 本地向量化（如按需 GPU 批跑 `Qwen3-Embedding` / `BGE-M3` + 本地轻量 CPU/GPU Reranker），从而彻底切断对 `qwen3-vl-embedding` 云端与 `memos.memtensor.cn` 重排 API 的依赖。
 4. **未来智能眼镜与大体积媒体冷热分层落点**：`ayin-server` 根分区仅剩 207 GB（且另有 885 GB NTFS 分区，`ayin-win1` 亦有大容量本地盘）；建议在 **Audit-3（全域个人资产盘点）** 中一并明确多模态原始大文件（音频/视频流）的主冷存落点与 `AyinLink` 同步策略。

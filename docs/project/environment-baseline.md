@@ -12,9 +12,9 @@
 | **`ayin-server`** | 主力桌面级 Linux 服务器 | Ubuntu 26.04 LTS (Linux 7.0)；Intel Core Ultra 5 245K (14C)；**45 GiB RAM**；**RTX 5060 Ti 16 GB VRAM**；1.8 TB NVMe（`/` 961G 已用 78%，剩 207G；另有 885G NTFS） | EasyTier `10.126.126.4`；Mihomo 已切 AyinLink 严格 `SG-Agent-Pool`；Cloudflare Tunnel + Authelia + FRP 应急口 + 校园 `aTrust` | **唯一常驻核心 Full Node**、本地隐私推理中枢、事件湖与记忆主库 |
 | **`ayin-win1`** | 主力 Windows PC（一号机） | Windows 桌面；本地挂载大容量数据盘；运行 WSL/Hyper-V、aTrust、FlClash（待切 AyinLink 原生 Mihomo 模式 A） | EasyTier `10.126.126.2`（P2P 在线）；`ayin-server → ayin-win1` 免密管理员 SSH 已通 | **主力桌面 GUI 节点** + **WeChat/Magic 本地采集源** + 离线降级工作台 |
 | **`ayin-win2`** | 便携 Windows PC（二号机） | Windows 便携终端；已运行 Magic 采集桥 | 已有 Relay 连接；EasyTier 安装待在 AyinLink P2 解开 `desktop_push_file` 原生审批阻塞 | **便携 Windows 节点** + Magic 采集源 |
-| **Android 手机 + 手表** | 个人随身终端 | Android 手机 + Android 手表（`watch-app`） | 手机已配 Paseo 移动控制与永久 Relay Bridge；手机日历/通知写入尚未在生产验证 | **移动端轻入口 / 审批触达端** + 穿戴生理/线下边缘传感端 |
+| **Android 手机** | 个人随身终端 | Android 16 手机（注：聚伟 A80 手表已核销为`热应激预警系统`项目资产，非个人终端） | 手机已配 Paseo 移动控制与永久 Relay Bridge；手机日历/通知写入尚未在生产验证 | **移动端轻入口 / 审批触达端** |
 | **国内 ECS** | 轻量公网云服务器 | 极轻资源：最低可用内存约 **1.2 GiB**，根分区剩余约 **7.3 GiB**，公网按流量计费 | 运行 EasyTier 中继与 FRP 服务端（注：历史报告提示需补全守护、快照与失联告警） | **带外网络中继 + 极轻外部失联心跳/告警探针**（严禁放重运行时） |
-| **海外 VPS** | 轻量海外节点 | 承载 `vps-socks-relay` 出口通道 | 经由本机 `vps-socks-relay.service` 接入 | 特定场景海外代理出口补充 |
+| **来源待查海外 VPS** | 历史应急 SOCKS 节点 | 建于 `2026-10-30`，主人无印象，待溯源核销 | 经由本机 `vps-socks-relay.service` 接入 | 待确认归属后决定保留或停用 |
 
 ---
 
@@ -25,11 +25,8 @@
   - `Swap`: **15 GiB total / 15 GiB used（仅剩 742 MiB）**
   - 宿主机运行 `io-watch.service`（死机溯源 IO 探针，30s 采样），说明高内存/Swap/IO 压力已构成真实稳定性风险。
 - **GPU 显存与内存头部占用**：
-  - 本地 `basalt`（`/home/ayin/models/basalt/Qwen4-35B-A3B-NVFP4.basalt`，约 34 GB）：占 **~23 GiB RAM + 15,008 MiB / 16,311 MiB VRAM**（几乎占满整卡显存）。
-  - `neo4j-docker`：~1.9 GiB RAM
-  - `memos-api-docker`：~0.76 GiB RAM
-  - 多个 `hermes` gateway 进程（主网关 + `game-dev` 等多 Profile 实例）：合计 >1.5 GiB RAM
-  - `dsh-web`、`yinyun-app`、`antigravity-hub`、`qdrant`、`camoufox`、`aTrust` 及 19 个 Docker 容器构成其余常驻底噪。
+  - **临时实验进程 `basalt`**（`/home/ayin/models/basalt/Qwen4-35B-A3B-NVFP4.basalt`，约 34 GB；用户 `2026-12-07` 上午刚部署的实验品，**目前无任何长期服务依赖本地 LLM，几乎全部走外部 API**）：采样时刻临时占 **~23 GiB RAM + 15,008 MiB / 16,311 MiB VRAM**。
+  - **结构性常驻内存大户**：MemOS 四容器栈实测占 **`2.92 GiB RAM + 7.54 GiB Swap = 10.46 GiB`**（其中 `neo4j-docker` 4.97 GiB、`memos-api-docker` 5.11 GiB）；多个重叠控制面与僵尸进程合计占 **~3.50 GiB**（其中约 1.81 GiB 可直接回收）。
 - **磁盘约束**：`/` 分区使用率已达 78%（距 `filesystem-check.py` 85% 告警线仅差 7%，约 65 GB 缓冲空间），大权重、媒体原件与数据库备份必须受控纳管。
 
 ---

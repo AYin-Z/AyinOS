@@ -29,9 +29,9 @@
 | 编号 | 决策主题 | 当前结论 / 审计建议 | 状态 / 落盘 |
 |---|---|---|---|
 | **OD-01** | 现役四套控制面收口与单入口路线 | 复用可用部件，大刀阔斧定制二开/自研 AyinOS 统一控制面与单入口；Audit-1 已完成 Hermes 解耦盘点与复用模块清单。 | `已拍板` → [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md)（待补交互模型与微内核语言栈拍板） |
-| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` 取舍 | **Audit-2 强推荐 Option C（混合绞杀演进）**：保留轻量 `qdrant-docker`（Named Vectors + 量化），自研极简 `ayin-strata`（不可变事件湖 + 多模态资产/时间跨度索引 + SQLite/PG 双时态图谱 + 版本绑定纠错账本），用本地按需 GPU 批处理替代云端 Dream，分阶段下线 Neo4j/MemOS API/Redis，并**退役/冷归档 Langfuse**（回收 ~36 GB 磁盘与 ~8.3 GiB 内存）。 | `证据就绪，待拍板` → 拟固化为 **ADR-0005** |
-| **OD-03** | 本地 `Qwen4-35B-A3B` 与 16 GB VRAM 策略 | **按需拉起（On-Demand）** + 显存独占租约调度（Audit-1 额外查明 `basalt` 现正误处于 `hermes-gateway` cgroup 内，需优先独立）。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
-| **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已完成全域资产初盘、盲区清单与“三源分治 + 7 实体 × 8 有向边”Schema 提案。 | `拓扑已拍板，资产图待确认盲区后拍板` → 拟固化为 **ADR-0006** |
+| **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **Audit-2（修订版）+ 2026 前沿调研已就绪**：认同 **Option C（混合绞杀演进）** 总路径（先建不可变事件湖 + 多模态索引 + 纠错账本 + 隐私门禁），待拍板语义层走 **C1（可插拔前沿开源引擎）** 还是 **C2（全自研 + 评测门禁）**，以及 `ayin-lens` 选型（原生 OTel/SQLite 溯源账本 + 可选临时 Phoenix，退役未投产 Langfuse）。 | `证据与前沿调研就绪，待拍板` → 拟固化为 **ADR-0005** |
+| **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
+| **OD-04** | V1 节点拓扑与 Personal Asset Graph | V1 主从拓扑已定；Audit-3 已按用户批注核销 4 项归属（A80 手表=项目资产、东京双机=Hermes 社区资产、额外 Win Relay=代维第三方、`vps-socks-relay`=无印象待溯源），剩余少量外部盲区确认后立 ADR-0006。 | `拓扑已拍板，部分盲区已核销` → 拟固化为 **ADR-0006** |
 | **OD-05** | 自研微内核交互模型、技术栈与旁路秘书边界 | 待对齐：单入口反面痛点、微内核栈（Go + Web/TS + Python vs 全栈 TS；SQLite WAL vs PG）、旁路秘书默认托管 vs 平级模式。 | `讨论中` → 拟固化为 **ADR-0007** |
 
 ---
