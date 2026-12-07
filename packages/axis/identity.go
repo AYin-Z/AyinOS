@@ -13,6 +13,10 @@ func AuthenticatedIdentity(id, kind string) Identity {
 	return Identity{id: id, kind: kind}
 }
 
+func (i Identity) valid() bool {
+	return i.id != "" && (i.kind == "human" || i.kind == "agent" || i.kind == "service")
+}
+
 func (i Identity) human() bool { return i.id != "" && i.kind == "human" }
 
 const (

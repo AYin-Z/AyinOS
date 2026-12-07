@@ -19,15 +19,28 @@ func (l *Ledger) CreateTask(ctx context.Context, task, owner string) error {
 
 // StartRun reserves its budget in the same transaction as the state transition.
 func (l *Ledger) StartRun(ctx context.Context, task, run string, reserve int64) error {
-	return l.startRun(ctx, task, run, reserve, nil)
+	return l.startRun(ctx, task, run, reserve, nil, nil, Identity{})
 }
 
 // StartRunAtVersion compares the command revision inside the reservation transaction.
 func (l *Ledger) StartRunAtVersion(ctx context.Context, task, run string, reserve, version int64) error {
-	return l.startRun(ctx, task, run, reserve, &version)
+	return l.startRun(ctx, task, run, reserve, &version, nil, Identity{})
 }
 
-func (l *Ledger) startRun(ctx context.Context, task, run string, reserve int64, version *int64) error {
+// StartGatedRun fixes the five-stage policy, candidate digest, and authenticated
+// executor atomically with the run reservation.
+func (l *Ledger) StartGatedRun(ctx context.Context, task, run string, reserve int64, digest string, executor Identity) (GateTarget, error) {
+	if !validDigest(digest) || !executor.valid() {
+		return GateTarget{}, ErrTransition
+	}
+	target := GateTarget{Run: run, Digest: digest}
+	if err := l.startRun(ctx, task, run, reserve, nil, &target, executor); err != nil {
+		return GateTarget{}, err
+	}
+	return target, nil
+}
+
+func (l *Ledger) startRun(ctx context.Context, task, run string, reserve int64, version *int64, target *GateTarget, executor Identity) error {
 	if task == "" || run == "" || reserve < 0 {
 		return ErrTransition
 	}
@@ -72,6 +85,15 @@ func (l *Ledger) startRun(ctx context.Context, task, run string, reserve int64, 
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE tasks SET state='running' WHERE id=?`, task); err != nil {
 		return err
+	}
+	if target != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT revision FROM task_versions WHERE task=?`, task).Scan(&target.Generation); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO run_gate_policies(run,generation,digest,executor) VALUES(?,?,?,?)`,
+			run, target.Generation, target.Digest, executor.id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

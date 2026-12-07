@@ -14,6 +14,26 @@ CREATE TRIGGER IF NOT EXISTS bump_version AFTER UPDATE OF state ON tasks WHEN ne
 CREATE TABLE IF NOT EXISTS commands(key TEXT PRIMARY KEY,owner TEXT NOT NULL,payload TEXT NOT NULL,task TEXT NOT NULL REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS session_actions(action TEXT PRIMARY KEY REFERENCES actions(id),session TEXT NOT NULL REFERENCES sessions(id),executor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_actions(action TEXT PRIMARY KEY REFERENCES actions(id), run TEXT NOT NULL REFERENCES runs(id));
+CREATE TABLE IF NOT EXISTS action_versions(action TEXT PRIMARY KEY REFERENCES actions(id), revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO action_versions SELECT id,1 FROM actions;
+CREATE TRIGGER IF NOT EXISTS register_action_version AFTER INSERT ON actions BEGIN
+ INSERT INTO action_versions VALUES(new.id,1);
+END;
+CREATE TRIGGER IF NOT EXISTS bump_action_version AFTER UPDATE OF state,decision ON actions
+ WHEN new.state != old.state OR new.decision != old.decision BEGIN
+ UPDATE action_versions SET revision=revision+1 WHERE action=new.id;
+END;
+CREATE TABLE IF NOT EXISTS action_references(
+ action TEXT PRIMARY KEY REFERENCES actions(id), query_action TEXT NOT NULL REFERENCES actions(id), digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_gate_policies(
+ run TEXT PRIMARY KEY REFERENCES runs(id), generation INTEGER NOT NULL, digest TEXT NOT NULL, executor TEXT NOT NULL, UNIQUE(run,generation,digest)
+);
+CREATE TABLE IF NOT EXISTS run_gate_evidence(
+ run TEXT NOT NULL, generation INTEGER NOT NULL, digest TEXT NOT NULL,
+ stage TEXT NOT NULL CHECK(stage IN ('review','test','build','publish','verify')), actor TEXT NOT NULL CHECK(actor!=''),
+ PRIMARY KEY(run,stage), FOREIGN KEY(run,generation,digest) REFERENCES run_gate_policies(run,generation,digest)
+);
 CREATE TABLE IF NOT EXISTS approval_bindings(action TEXT PRIMARY KEY REFERENCES actions(id),decider TEXT NOT NULL, revision INTEGER);
 CREATE TRIGGER IF NOT EXISTS bind_approval AFTER UPDATE OF decision ON actions WHEN new.decision='approved' BEGIN
  INSERT INTO approval_bindings SELECT new.id,CASE WHEN new.level='L2' THEN new.principal ELSE 'policy' END,
@@ -95,6 +115,25 @@ func (l *Ledger) CompleteRun(ctx context.Context, run, outcome, artifact string,
 	if unsettled {
 		return errors.New("ACTION_OBLIGATIONS_UNSETTLED")
 	}
+	if outcome == "succeeded" {
+		if artifact == "" {
+			return ErrTransition
+		}
+		var missingEvidence bool
+		e = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM run_gate_policies p LEFT JOIN task_versions v ON v.task=?
+ WHERE p.run=? AND (p.generation IS NOT v.revision OR p.digest!=? OR
+ (SELECT count(*) FROM run_gate_evidence g WHERE g.run=p.run
+ AND g.generation=p.generation AND g.digest=p.digest AND g.actor!=''
+ AND g.stage IN ('review','test','build','publish','verify')
+ AND (g.stage!='review' OR g.actor!=p.executor))!=?))`, task, run, ArtifactDigest(artifact), len(gateStages)).Scan(&missingEvidence)
+		if e != nil {
+			return e
+		}
+		if missingEvidence {
+			return ErrGateEvidence
+		}
+	}
 	if _, e = tx.ExecContext(ctx, `UPDATE budget SET reserved=reserved-?,spent=spent+? WHERE id=1`, reserved, *actual); e != nil {
 		return e
 	}
@@ -106,9 +145,6 @@ func (l *Ledger) CompleteRun(ctx context.Context, run, outcome, artifact string,
 	}
 	next := "stopped"
 	if outcome == "succeeded" {
-		if artifact == "" {
-			return ErrTransition
-		}
 		next = "awaiting_acceptance"
 		if _, e = tx.ExecContext(ctx, `INSERT INTO deliveries VALUES(?,?)`, run, artifact); e != nil {
 			return e

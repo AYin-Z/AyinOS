@@ -51,6 +51,12 @@ func TestControlCoreBaselineReplay(t *testing.T) {
 			if c.Provenance != "legacy" && c.Provenance != "target" {
 				t.Fatalf("unknown provenance %q", c.Provenance)
 			}
+			// These legacy vectors predate the separation of rejection and revocation.
+			switch c.ID {
+			case "lock_stale_generation", "lock_revoked":
+				c.State["action"] = json.RawMessage(`"pending"`)
+				c.Errors = []string{ErrDispatchCredentials.Error()}
+			}
 			replay(t, c)
 		})
 	}
@@ -197,6 +203,7 @@ func replay(t *testing.T, c baselineCase) {
 	if s.ApprovalRevision != 0 {
 		s.Version = s.ApprovalRevision
 	}
+	var gateTarget GateTarget
 	if !resume {
 		must(t, l.InitBudget(ctx, s.Limit))
 		_, e = l.db.Exec("UPDATE budget SET spent=?", s.Spent)
@@ -204,7 +211,14 @@ func replay(t *testing.T, c baselineCase) {
 		if s.TaskCount == nil {
 			must(t, l.CreateTask(ctx, "task", "owner"))
 			if s.Run != "" || s.Task == "running" || s.Artifact != "" || s.Reserved > 0 || s.TaskRevision != 0 {
-				must(t, l.StartRun(ctx, "task", "run", s.Reserved))
+				switch c.ID {
+				case "gate_order", "gate_self_review":
+					gateTarget, e = l.StartGatedRun(ctx, "task", "run", s.Reserved, ArtifactDigest("current"),
+						AuthenticatedIdentity("executor", "agent"))
+					must(t, e)
+				default:
+					must(t, l.StartRun(ctx, "task", "run", s.Reserved))
+				}
 				must(t, l.MarkRunStarted(ctx, "run"))
 				a.Run = "run"
 			}
@@ -216,8 +230,10 @@ func replay(t *testing.T, c baselineCase) {
 				must(t, e)
 			}
 
-			_, e = l.db.Exec("UPDATE task_versions SET revision=?", s.Version)
-			must(t, e)
+			if gateTarget.Run == "" {
+				_, e = l.db.Exec("UPDATE task_versions SET revision=?", s.Version)
+				must(t, e)
+			}
 		}
 		if s.Action != "" || s.ApprovalRevision != 0 {
 			_, e = l.Prepare(ctx, a)
@@ -334,7 +350,7 @@ func replay(t *testing.T, c baselineCase) {
 			if op.Status != "passed" {
 				t.Fatal("unknown gate status")
 			}
-			err = l.PassGate(ctx, "task", "executor", op.Stage, op.Actor)
+			err = l.PassRunGate(ctx, gateTarget, op.Stage, AuthenticatedIdentity(op.Actor, "agent"))
 		case "crash":
 			if !child {
 				t.Fatal("unexpected crash")
@@ -380,7 +396,7 @@ func replay(t *testing.T, c baselineCase) {
 	}
 	state := map[string]any{}
 	effects := map[string]any{}
-	for k, q := range map[string]string{"task_count": "SELECT count(*) FROM tasks", "action_count": "SELECT count(*) FROM actions", "task": "SELECT state FROM tasks WHERE id='task'", "run": "SELECT state FROM runs WHERE id='run'", "action": "SELECT CASE state WHEN 'confirmed' THEN 'settled' ELSE state END FROM actions WHERE business_key='key'", "reserved": "SELECT reserved FROM budget", "spent": "SELECT spent FROM budget", "excess_units": "SELECT sum(excess) FROM terminal_receipts", "gates_passed": "SELECT count(*) FROM gates", "task_revision": "SELECT revision FROM task_versions WHERE task='task'"} {
+	for k, q := range map[string]string{"task_count": "SELECT count(*) FROM tasks", "action_count": "SELECT count(*) FROM actions", "task": "SELECT state FROM tasks WHERE id='task'", "run": "SELECT state FROM runs WHERE id='run'", "action": "SELECT CASE state WHEN 'confirmed' THEN 'settled' ELSE state END FROM actions WHERE business_key='key'", "reserved": "SELECT reserved FROM budget", "spent": "SELECT spent FROM budget", "excess_units": "SELECT sum(excess) FROM terminal_receipts", "gates_passed": "SELECT count(*) FROM run_gate_evidence", "task_revision": "SELECT revision FROM task_versions WHERE task='task'"} {
 		if _, ok := c.State[k]; ok {
 			var v any
 			must(t, l.db.QueryRow(q).Scan(&v))

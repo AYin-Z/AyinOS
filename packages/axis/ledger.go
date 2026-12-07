@@ -21,7 +21,7 @@ type Ledger struct{ db *sql.DB }
 type Action struct {
 	Run, Session, Executor                                                                              string
 	ID, Key, Hash, Principal, ActorType, Source, Authorization, Policy, Level, Decision, State, Receipt string
-	Epoch, Amount                                                                                       int64
+	Epoch, Amount, Revision                                                                             int64
 }
 
 // Open requires a dedicated file, and serializes transactions through one connection.
@@ -68,12 +68,12 @@ func id() (string, error) {
 }
 func scan(row interface{ Scan(...any) error }) (Action, error) {
 	var a Action
-	err := row.Scan(&a.ID, &a.Key, &a.Hash, &a.Principal, &a.ActorType, &a.Source, &a.Authorization, &a.Epoch, &a.Amount, &a.Policy, &a.Level, &a.Decision, &a.State, &a.Receipt, &a.Run, &a.Session, &a.Executor)
+	err := row.Scan(&a.ID, &a.Key, &a.Hash, &a.Principal, &a.ActorType, &a.Source, &a.Authorization, &a.Epoch, &a.Amount, &a.Policy, &a.Level, &a.Decision, &a.State, &a.Receipt, &a.Run, &a.Session, &a.Executor, &a.Revision)
 	return a, err
 }
 
 const columns = `id,business_key,hash,principal,actor_type,source,authorization,epoch,amount,policy,level,decision,state,receipt`
-const readColumns = columns + `,coalesce((select run from run_actions where action=actions.id),''),coalesce((select session from session_actions where action=actions.id),''),coalesce((select executor from session_actions where action=actions.id),'')`
+const readColumns = columns + `,coalesce((select run from run_actions where action=actions.id),''),coalesce((select session from session_actions where action=actions.id),''),coalesce((select executor from session_actions where action=actions.id),''),(select revision from action_versions where action=actions.id)`
 
 func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
 	return scan(l.db.QueryRowContext(ctx, `SELECT `+readColumns+` FROM actions WHERE business_key=?`, key))
@@ -81,6 +81,10 @@ func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
 
 // Prepare atomically creates the pending dispatch and its budget reservation.
 func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
+	return l.prepare(ctx, a, ReferenceBinding{})
+}
+
+func (l *Ledger) prepare(ctx context.Context, a Action, binding ReferenceBinding) (Action, error) {
 	if a.Source == SourceExternalGroup {
 		return Action{}, ErrTransition
 	}
@@ -98,6 +102,13 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 	old, err := scan(tx.QueryRowContext(ctx, `SELECT `+readColumns+` FROM actions WHERE business_key=?`, a.Key))
 	if err == nil {
 		if old.Session != a.Session || old.Executor != a.Executor || old.Run != a.Run || old.Hash != a.Hash || old.Principal != a.Principal || old.ActorType != a.ActorType || old.Source != a.Source || old.Authorization != a.Authorization || old.Epoch != a.Epoch || old.Amount != a.Amount || old.Policy != a.Policy || old.Level != a.Level {
+			return Action{}, ErrConflict
+		}
+		stored, err := readReference(tx.QueryRowContext(ctx, referenceQuery, old.ID))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Action{}, err
+		}
+		if stored != binding {
 			return Action{}, ErrConflict
 		}
 		return old, nil
@@ -121,6 +132,8 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 		return Action{}, err
 	}
 	a.State = "pending"
+	a.Revision = 1
+	a.Receipt = ""
 	a.Decision = "pending"
 	_, err = tx.ExecContext(ctx, `INSERT INTO actions (`+columns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, a.ID, a.Key, a.Hash, a.Principal, a.ActorType, a.Source, a.Authorization, a.Epoch, a.Amount, a.Policy, a.Level, a.Decision, a.State, "")
 	if err != nil {
@@ -149,6 +162,20 @@ func (l *Ledger) Prepare(ctx context.Context, a Action) (Action, error) {
 			return Action{}, err
 		}
 		if n != 1 {
+			return Action{}, ErrTransition
+		}
+	}
+	if binding.QueryActionID != "" {
+		res, err := tx.ExecContext(ctx, `INSERT INTO action_references(action,query_action,digest)
+ SELECT ?,a.id,? FROM actions a JOIN run_actions ra ON ra.action=a.id
+ WHERE a.id=? AND ra.run=? AND a.state='confirmed' AND a.receipt!='' AND a.level='L1' AND a.authorization='local-search'`,
+			a.ID, binding.Digest, binding.QueryActionID, a.Run)
+		if err != nil {
+			return Action{}, err
+		}
+		if count, err := res.RowsAffected(); err != nil {
+			return Action{}, err
+		} else if count != 1 {
 			return Action{}, ErrTransition
 		}
 	}

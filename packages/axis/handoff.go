@@ -1,17 +1,22 @@
 package axis
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 // Inventory is the complete snapshot verified by the incoming executor.
 type Inventory struct {
-	Actions   []InventoryItem `json:"actions"`
-	Processes []InventoryItem `json:"processes"`
-	Files     []FileSnapshot  `json:"files"`
+	Actions       []InventoryItem `json:"actions"`
+	Processes     []InventoryItem `json:"processes"`
+	Files         []FileSnapshot  `json:"files"`
+	ActionSource  string          `json:"action_source"`
+	ProcessSource string          `json:"process_source"`
+	FileSource    string          `json:"file_source"`
 }
 type InventoryItem struct {
 	Ref   string `json:"ref"`
@@ -76,36 +81,124 @@ func (l *Ledger) BeginHandoff(ctx context.Context, h Handoff) error {
 	return tx.Commit()
 }
 
-func validInventory(i Inventory) bool {
+const (
+	InventoryLedgerSource   = "axis-session-actions"
+	InventoryExecutorSource = "executor-observation"
+)
+
+func canonicalInventory(i Inventory) (Inventory, error) {
 	if i.Actions == nil || i.Processes == nil || i.Files == nil {
-		return false
+		return Inventory{}, ErrTransition
 	}
-	for _, v := range i.Actions {
-		if v.Ref == "" || v.State == "" {
-			return false
-		}
+	itemFields := func(v InventoryItem) (string, string) { return v.Ref, v.State }
+	var err error
+	if i.Actions, err = sortedInventory(i.Actions, itemFields); err != nil {
+		return Inventory{}, err
 	}
-	for _, v := range i.Processes {
-		if v.Ref == "" || v.State == "" {
-			return false
-		}
+	if i.Processes, err = sortedInventory(i.Processes, itemFields); err != nil {
+		return Inventory{}, err
 	}
-	for _, v := range i.Files {
-		if v.Path == "" || v.Hash == "" {
-			return false
-		}
+	if i.Files, err = sortedInventory(i.Files, func(v FileSnapshot) (string, string) { return v.Path, v.Hash }); err != nil {
+		return Inventory{}, err
 	}
-	return true
+	if (i.ActionSource != "" && i.ActionSource != InventoryLedgerSource) ||
+		(i.ProcessSource != "" && i.ProcessSource != InventoryExecutorSource) ||
+		(i.FileSource != "" && i.FileSource != InventoryExecutorSource) {
+		return Inventory{}, ErrTransition
+	}
+	i.ActionSource = InventoryLedgerSource
+	i.ProcessSource = InventoryExecutorSource
+	i.FileSource = InventoryExecutorSource
+	return i, nil
 }
-func (l *Ledger) InventoryHandoff(ctx context.Context, id string, inventory Inventory) error {
-	if !validInventory(inventory) {
+
+func sortedInventory[T any](items []T, fields func(T) (string, string)) ([]T, error) {
+	items = slices.Clone(items)
+	slices.SortFunc(items, func(a, b T) int {
+		first, _ := fields(a)
+		second, _ := fields(b)
+		return cmp.Compare(first, second)
+	})
+	var previous string
+	for _, item := range items {
+		key, value := fields(item)
+		if key == "" || value == "" || key == previous {
+			return nil, ErrTransition
+		}
+		previous = key
+	}
+	return items, nil
+}
+
+// matchSessionActions compares all outstanding actions for the session,
+// including obligations created by executors from earlier epochs.
+func matchSessionActions(ctx context.Context, tx *sql.Tx, session string, actions []InventoryItem) error {
+	rows, err := tx.QueryContext(ctx, `SELECT a.business_key,a.state FROM session_actions sa JOIN actions a ON a.id=sa.action
+ WHERE sa.session=? AND a.state IN ('pending','dispatched','unknown') ORDER BY a.business_key`, session)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	index := 0
+	for rows.Next() {
+		var item InventoryItem
+		if err = rows.Scan(&item.Ref, &item.State); err != nil {
+			return err
+		}
+		if index >= len(actions) || item != actions[index] {
+			return ErrTransition
+		}
+		index++
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if index != len(actions) {
 		return ErrTransition
+	}
+	return nil
+}
+
+// InventoryHandoff also refreshes the snapshot if an action settles before
+// takeover. An existing revocation receipt remains bound to the same epoch.
+func (l *Ledger) InventoryHandoff(ctx context.Context, id string, inventory Inventory) error {
+	inventory, err := canonicalInventory(inventory)
+	if err != nil {
+		return err
 	}
 	data, err := json.Marshal(inventory)
 	if err != nil {
 		return err
 	}
-	return l.advanceHandoff(ctx, `UPDATE handoffs SET phase='inventoried',inventory=? WHERE id=? AND phase='quiescing'`, string(data), id)
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var session, phase, snapshot string
+	err = tx.QueryRowContext(ctx, `SELECT session,phase,inventory FROM handoffs WHERE id=? AND phase IN ('quiescing','inventoried','revoked')`, id).Scan(&session, &phase, &snapshot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrTransition
+	}
+	if err != nil {
+		return err
+	}
+	if err = matchSessionActions(ctx, tx, session, inventory.Actions); err != nil {
+		return err
+	}
+	if phase != "quiescing" {
+		stored, err := decodeInventory(snapshot)
+		if err != nil {
+			return err
+		}
+		if !sameExecutorEvidence(stored, inventory) {
+			return ErrTransition
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE handoffs SET phase=CASE WHEN phase='quiescing' THEN 'inventoried' ELSE phase END,inventory=? WHERE id=?`, string(data), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (l *Ledger) RevokeHandoff(ctx context.Context, id, receipt string) error {
 	if receipt == "" {
@@ -130,10 +223,10 @@ func (l *Ledger) advanceHandoff(ctx context.Context, query string, args ...any) 
 
 // TakeOver requires the exact inventoried snapshot and a verified takeover receipt.
 func (l *Ledger) TakeOver(ctx context.Context, id string, inventory Inventory, receipt string) error {
-	if receipt == "" || !validInventory(inventory) {
+	if receipt == "" {
 		return ErrTransition
 	}
-	data, err := json.Marshal(inventory)
+	inventory, err := canonicalInventory(inventory)
 	if err != nil {
 		return err
 	}
@@ -151,8 +244,15 @@ func (l *Ledger) TakeOver(ctx context.Context, id string, inventory Inventory, r
 	if err != nil {
 		return err
 	}
-	if snapshot != string(data) {
+	stored, err := decodeInventory(snapshot)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(stored.Actions, inventory.Actions) || !sameExecutorEvidence(stored, inventory) {
 		return ErrTransition
+	}
+	if err = matchSessionActions(ctx, tx, session, inventory.Actions); err != nil {
+		return err
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE sessions SET executor=?,epoch=?,active=1 WHERE id=? AND executor=? AND epoch=? AND active=0`, newExec, newEpoch, session, oldExec, oldEpoch)
 	if err != nil {
@@ -170,4 +270,16 @@ func (l *Ledger) TakeOver(ctx context.Context, id string, inventory Inventory, r
 		return err
 	}
 	return tx.Commit()
+}
+
+func decodeInventory(snapshot string) (Inventory, error) {
+	var inventory Inventory
+	if err := json.Unmarshal([]byte(snapshot), &inventory); err != nil {
+		return Inventory{}, err
+	}
+	return canonicalInventory(inventory)
+}
+
+func sameExecutorEvidence(a, b Inventory) bool {
+	return slices.Equal(a.Processes, b.Processes) && slices.Equal(a.Files, b.Files)
 }

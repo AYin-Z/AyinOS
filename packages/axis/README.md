@@ -7,3 +7,11 @@
 会话交接持久记录盘点、收权和接管。调用方负责验证收权与接管凭证。独立的 `CheckWriter` 检查与外部系统写入之间需要宿主侧写权隔离。
 
 运行 `python3 ops/scripts/run_go_tests.py --module packages/axis` 执行 vet 和竞态检测。基线使用临时数据库、合成提供方和独立进程中断，无需连接现役服务。
+
+要求五道门禁的任务由可信协调方调用 `StartGatedRun`。候选摘要使用 `ArtifactDigest` 对最终传入 `CompleteRun` 的交付内容计算 SHA-256。启动事务固定摘要、运行代次和已认证的执行者身份。协调方将返回的 `GateTarget` 交给各阶段，按 review、test、build、publish、verify 顺序用已认证身份调用 `PassRunGate`。成功结算与交付记录共用事务，结算前核查五条证据。已验证停止使用独立的结算路径。原有 `StartRun` 和 `PassGate` 继续服务现有调用方，历史任务级记录仅供观察。
+
+新调用方使用 `DispatchWithResult` 和 `ReconcileWithResult`。结果状态为 `not_claimed`、`awaiting_receipt`、`confirmed` 或 `rejected`，同时返回数据库和传输错误。`confirmed` 携带已持久化的回执。派发凭据不匹配返回 `ErrDispatchCredentials`，预留仍归原动作。可信协调方可用 `Get` 读出的动作 revision 调用 `RevokePending`，以事务撤销仍处于 pending 的同一版本并释放预留。
+
+交接以业务键核对会话的 pending、dispatched 和 unknown 动作。进程按引用、文件按路径核对，来源记录为执行方观测。三类清单按键排序并拒绝重复项。动作在接管前结算时，可以重新调用 `InventoryHandoff` 刷新动作清单，进程和文件证据仍须匹配原盘点。
+
+引用动作使用 `PrepareWithReference`，传入 `ReferenceBinding{QueryActionID, Digest}`。摘要须与动作的 `Hash` 一致，查询动作须是同一运行内已确认的 L1 本地查询。引用、动作和预算一起提交，可按准备后的动作 ID 调用 `GetReferenceBinding` 读回。需要展示引用的调用方仍负责在读取数据时复核可见性。
