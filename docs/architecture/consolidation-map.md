@@ -12,16 +12,16 @@
 | **AyinLink**（EasyTier + Mihomo + SSH + R10） | `/home/ayin/Current_Works/AyinLink` | **Ring-0 网络与出口底座** | **保留独立分仓**；P2 补齐 `ayinlink inspect --json` 与命名出口策略池，砍掉独立 Web UI 改暴露 CLI 原语给 Ops Surface | `ADR-0001` 已定 |
 | **aTrust + cloudflared + Authelia + FRP** | `/srv/apps/` & systemd | **Ring-0 专网与带外逃生入口** | **保持原位不动**，作为 AyinLink 共存与带外救援边界 | `ADR-0001` 已定 |
 | **Hermesrelay（Ayin-Relay）** | `/home/ayin/Current_Works/Hermesrelay` | **Leaf GUI / 桌面与手机桥接提供方** | **收缩边界保留**：常规命令与文件传输逐步让位给 AyinLink 原生 SSH / R10；Relay 专注 Windows 桌面 GUI 交互与手机端能力桥 | 随 AyinLink P2 推进 |
-| **ayin-paseo** | `/srv/apps/ayin-paseo` | **工程侧多 Harness 交互底座 / 或执行引擎** | `[待拍板]` 评估作为单入口工程交互主面板（L1/L2 上游追踪），或降级为 `ayin-vessel` 下游编排引擎 | **OD-01** |
-| **hermes-gateway（多 Profile）+ Web UI / Dashboard** | `~/.hermes` & user systemd | **外部通道网关 / 历史个人助手** | `[待拍板]` 审计 8 个 Profile 与多实例网关的真实使用率，将飞书/微信/通知通道抽离收敛，减少常驻 Python 进程内存底噪 | **OD-01** |
+| **ayin-paseo** | `/srv/apps/ayin-paseo` | **可复用组件来源 / 后端执行引擎候选** | **不作顶层外壳**（`ADR-0003`）：纳入 **Audit-1** 评估其多 Harness 会话、worktree 与移动端协议的复用价值，决定拆组件复用还是降级为后端适配引擎 | `ADR-0003` 已定方向；细项待 **Audit-1** |
+| **hermes-gateway（多 Profile）+ Web UI / Dashboard** | `~/.hermes` & user systemd | **重点解耦与拆解对象** | **先解耦再独立裁决**（`ADR-0003`）：纳入 **Audit-1** 彻底剥离附着在其上的业务、通道、定时任务与 Profile，逐项决定保留适配 / 抽离重构 / 降级 / 退役 | `ADR-0003` 已定方向；细项待 **Audit-1** |
 | **acp-bridge**（`3099`） | user systemd | **`ayin-vessel` ACP 协议适配样本** | **保留研究并泛化**：作为 ACP 一等公民适配模式的现成验证底座 | 与 `docs/specs/` 联动 |
-| **ayin-control-core & ayin-autoloop** | `/home/ayin/Current_Works/coworking/ayin-control-core`、`/srv/apps/ayin-control`、`ayin-autoloop` | **不可变微内核原语来源** | `[待拍板]` 抽取其已验证的 PG 状态机、预算预留锁、`awaiting_acceptance` 门禁与幂等账本；停止在其内自研通用编码执行器，改由 `ayin-vessel` 调度 Codex/DSH/Antigravity | **OD-01** |
-| **wemux / dsh-web / cloudcli / ayin-portal** | `/srv/apps/` & `Current_Works/` | **历史多入口 / 并行协作面板** | `[待拍板]` 逐项盘点高频依赖后制定温和退役或整合进 Ops Console 的清单 | **OD-01** |
+| **ayin-control-core & ayin-autoloop** | `/home/ayin/Current_Works/coworking/ayin-control-core`、`/srv/apps/ayin-control`、`ayin-autoloop` | **自研不可变微内核原语的主要复用来源** | **抽取复用**（`ADR-0003`）：经 **Audit-1** 抽取 PG 状态机、预算预留锁、`awaiting_acceptance` 门禁与幂等账本，剥离其内自研通用编码执行器 | `ADR-0003` 已定方向；细项待 **Audit-1** |
+| **wemux / dsh-web / cloudcli / ayin-portal** | `/srv/apps/` & `Current_Works/` | **历史多入口 / 并行协作面板** | 纳入 **Audit-1** 盘点真实使用频率与可复用片段，产出温和收编/退役清单 | `ADR-0003` / **Audit-1** |
 | **ayin-wechat** | `/home/ayin/Current_Works/ayin-wechat`、`/srv/apps/ayin-wechat` | **Tier-0 私有数据源采集器（首批接入）** | **保留独立采集与不可变归档**；未来以 L1 薄适配器接入统一 `Ingestion Event Schema` 与 `ayin-chronos` 语义静默窗 | 遵循 `ADR-0002` |
 | **ayin-magic** | `/home/ayin/Current_Works/ayin-magic`、`/srv/apps/ayin-magic` | **Tier-0 录音采集器与纠错原型** | **保留独立采集**；将其“不可变原件 + 版本绑定用户纠错 + 任务账本”升格为 `ayin-strata` 全源通用契约 | 遵循 `ADR-0002` |
-| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 长期记忆后端候选** | `[待拍板]` 评估保留加硬护栏/内存限额，或逐步向轻量“事件湖 + 向量 + 明文 Markdown 核心记忆”收敛以释放 Neo4j ~2 GiB 内存 | **OD-02** |
-| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **`ayin-lens` Trace 后端候选** | `[待拍板]` 评估常驻、按需启停或轻量 OTel/SQLite 方案，并打通跨 Harness 统一 Trace ID | **OD-02** |
-| **basalt（Qwen4-35B-A3B-NVFP4）+ Whisper STT** | `/home/ayin/opt/basalt-q4`、`dsh-stt-whisper` | **本地 Tier-0 隐私推理与语音转写算力** | `[待拍板]` 决定 24h 常驻（需先腾出内存压降 Swap）还是按需/夜间调度，并引入 16 GB VRAM 互斥仲裁 | **OD-03** |
+| **MemOS（Neo4j + Qdrant + Redis + Dream）** | `/srv/apps/memos` & Docker | **`ayin-strata` 记忆后端（评估对比中）** | `[评估前置]` 纳入 **Audit-2** 定量评估现有数据迁移成本，并对比新轻量底座在**未来多模态记忆与架构兼容**上的优劣后定夺 | **OD-02** / **Audit-2** |
+| **Langfuse（ClickHouse + PG + MinIO + Redis）** | `/srv/apps/langfuse` | **`ayin-lens` Trace 后端候选** | `[评估前置]` 随 **Audit-2** 评估常驻资源成本、按需运行或轻量 OTel 替代方案 | **OD-02** / **Audit-2** |
+| **basalt（Qwen4-35B-A3B-NVFP4）+ Whisper STT** | `/home/ayin/opt/basalt-q4`、`dsh-stt-whisper` | **本地 Tier-0 隐私推理与语音转写算力** | **已拍板按需拉起**（`ADR-0004`）：取消 24h 常驻，纳入本地 16 GB VRAM 租约调度与离线批处理窗口 | `ADR-0004` 已定 |
 | **/srv/ops + /srv/dsh-bridge + Restic/夸克备份** | `/srv/ops`、`/srv/dsh-bridge` | **带外可维护操作面（Ops Surface）雏形** | **直接演进升格**：复用 `dsh-bridge` 只读白名单机制、`inventory/` 事实库与 `AyinLink` 原子回滚范式，封装为统一 `ayin-ops` 原语 | Phase 1 优先落地 |
 
 ---

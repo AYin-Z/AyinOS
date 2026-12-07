@@ -10,3 +10,4 @@
 - 沉淀截至 2026-12-07 的架构总纲（`docs/architecture/overview.md`）、现役资产收敛矩阵（`docs/architecture/consolidation-map.md`）与 2026 竞品调研（`docs/architecture/market-research-2026.md`）。
 - 确立首批架构决策记录：`ADR-0001`（项目范围与仓库边界）、`ADR-0002`（架构核心原则与不可违背底线）。
 - 预置 `docs/specs/`、`docs/rfc/`、`registry/`、`packages/`、`adapters/`、`ops/`、`tests/` 目录骨架与职责边界说明。
+- **2026-12-07（首轮战略拍板）**：采纳 `ADR-0003`（控制面定制重构自研 + Hermes 先解耦再审视去留）与 `ADR-0004`（本地 GPU 按需拉起 + V1 主从拓扑 + 个人资产图纳入议程）；确立 Phase 0.5 三大前置只读盘点与评估主线（`Audit-1` 控制面与 Hermes 解耦、`Audit-2` 记忆迁移成本与多模态兼容性、`Audit-3` 全域资产盘点与资产图）。

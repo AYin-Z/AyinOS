@@ -14,5 +14,7 @@
 |---|---|---|---|
 | [ADR-0001](0001-project-charter-and-repo-boundary.md) | 项目立项范围、唯一开发入口与跨仓边界 | Accepted | 2026-12-07 |
 | [ADR-0002](0002-architectural-principles-and-invariants.md) | 核心架构分层原则与不可违背工程底线 | Accepted | 2026-12-07 |
+| [ADR-0003](0003-control-plane-consolidation-and-hermes-decoupling.md) | 控制面重构自研路线与 Hermes 功能解耦前置 | Accepted | 2026-12-07 |
+| [ADR-0004](0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) | 本地 GPU 按需调度策略与 V1 主从节点拓扑 | Accepted | 2026-12-07 |
 
-> 注：`docs/project/status.md` 中的待拍板决策 `OD-01 ~ OD-04` 在确认后将依次固化为 `ADR-0003` ~ `ADR-0006`。
+> 注：`OD-02`（记忆底座迁移成本与多模态兼容性）及“个人资产图（Asset Graph）”方案将在完成对应评估后固化为后续编号 ADR。

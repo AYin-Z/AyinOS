@@ -3,7 +3,7 @@
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
 - **最后更新**：2026-12-07（Asia/Shanghai）
-- **当前阶段**：`Phase 0 · 立项与架构总纲收敛`（尚未进入内核编码与现役服务切流）
+- **当前阶段**：`Phase 0.5 · 核心路线已拍板，进入三大前置盘点与评估`（尚未进入内核编码与现役服务切流）
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
@@ -12,41 +12,53 @@
 ## 1. 已完成里程碑
 
 - [x] **M0.1 概念架构基线（V2.1）**：完成五平面分层、双形态节点、可维护操作面与工蜂解耦、民主集中制代表大会、时间流引擎、上游注册表与 Feature Card 概念设计。
-- [x] **M0.2 Ring-0 边界审视**：确立 `AyinLink` 作为零向上依赖底座的定位及四个待预留接口边界（节点角色正交化、命名出口策略池、CLI 运维原语替代独立 Web UI、纳入上游注册表）。
-- [x] **M0.3 2026 社区与商业竞品调研**：完成六大赛道全景扫描，明确优先兼容 ACP/MCP/A2A、吸收 Sentinel 替身凭据边界与写时溯源门禁、黑盒纳管成熟采集能力等反哺建议。
-- [x] **M0.4 真实环境盘点与现实校准**：完成 `ayin-server` 硬件/内存/显存水位、多端设备网与现役 53 user services / 19 containers 资产映射。
-- [x] **M0.5 正式立项与唯一工作区落盘**：建立 `/home/ayin/Current_Works/AyinOS` 独立 Git 仓、施工纪律 `AGENTS.md`、初始 ADR（`0001`、`0002`）与 `/srv/ops` 登记。
+- [x] **M0.2 Ring-0 边界审视**：确立 `AyinLink` 作为零向上依赖底座的定位及四个待预留接口边界。
+- [x] **M0.3 2026 社区与商业竞品调研**：完成六大赛道全景扫描与四条直接架构反哺。
+- [x] **M0.4 真实环境盘点与现实校准**：完成 `ayin-server` 硬件/内存/显存水位、设备网与现役服务资产初盘。
+- [x] **M0.5 正式立项与唯一工作区落盘**：建立 `/home/ayin/Current_Works/AyinOS` 独立 Git 仓、`AGENTS.md`、初始 ADR（`0001`、`0002`）与 `/srv/ops` 登记。
+- [x] **M0.6 首轮战略拍板（OD-01 / OD-03 / OD-04）**：固化 [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md)（重构自研统一控制面 + Hermes 先解耦再审视）与 [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md)（本地 GPU 按需拉起 + V1 主从拓扑 + 资产图纳入议程）。
 
 ---
 
-## 2. 当前待拍板架构决策（Open Decisions）
+## 2. 核心架构决策台账
 
-以下 4 项为进入 **Phase 1（V3 现实落地架构图 + 核心协议 Specs + 最小闭环 MVP）** 前必须由用户拍板的核心取舍；拍板后逐项转为编号 `ADR`：
-
-| 编号 | 决策主题 | 核心选项 / 权衡焦点 | 状态 |
+| 编号 | 决策主题 | 当前结论 | 状态 / 落盘 |
 |---|---|---|---|
-| **OD-01** | **现役四套控制面收口**（`ayin-paseo` / `hermes-gateway` / `ayin-control & autoloop` / `wemux`） | A. 以 `Paseo` 承接工程侧多 Harness 统一交互与移动控制，外包一层旁路秘书 + 统一通知网关 + 从 `ayin-control` 抽取极薄确定性状态/账本内核；<br>B. 自研统一入口壳层，将 `Paseo` 也降级为后端执行引擎之一。<br>同时需明确 `hermes-gateway`（8 Profile）与 `wemux` 哪些保留、哪些进入收敛退役队列。 | `待拍板` |
-| **OD-02** | **记忆层与可观测性瘦身**（`MemOS` & `Langfuse`） | 在 45 GiB RAM 红线下：<br>A. 保留现役 `MemOS`（Neo4j + Qdrant + Redis + Dream）并加资源上限与契约护栏；<br>B. 逐步轻量化为“不可变原始事件湖（SQLite/PG）+ 向量检索 + 明文可审计 Markdown 核心记忆”，释放 Neo4j 内存。<br>`Langfuse`（ClickHouse 全家桶）同理决定常驻、按需启停或轻量替代。 | `待拍板` |
-| **OD-03** | **本地 `Qwen4-35B-A3B` 与 16 GB VRAM 策略** | 当前 `basalt` 单进程占 ~23 GiB RAM + 15 GiB VRAM：<br>A. 24h 常驻作为 Tier-0 隐私与轻量路由底座（前提：先裁剪其他常驻服务释放内存/Swap）；<br>B. 按需拉起/空闲卸载/夜间批处理，白天为 Whisper STT / 训练等任务让出显存与内存。 | `待拍板` |
-| **OD-04** | **V1 多节点主从与离线自治边界** | A. V1 采用“`ayin-server` 唯一权威主核（Primary Full Node）+ `ayin-win1`/`ayin-win2` 本地采集队列与单机 CLI 降级自治”，把复杂的多全功能节点对等选主留到 V2；<br>B. V1 即要求 `ayin-win1` 脱网独立运行完整时间流与多 Agent 调度。 | `待拍板` |
+| **OD-01** | 现役四套控制面收口与单入口路线 | 复用可用组件，大刀阔斧定制二开/自研 AyinOS 统一控制面与单入口；**先对 Hermes 及附着功能做彻底解耦盘点**，再独立裁决去留/降级/拆组件重构。 | `已拍板` → [ADR-0003](../adr/0003-control-plane-consolidation-and-hermes-decoupling.md) |
+| **OD-02** | 记忆层（`MemOS` vs 轻量架构）与 `Langfuse` 取舍 | 不盲目迁移或保留；**先定量评估记忆迁移工作量**，并重点对比两者对**未来超级 AI 多模态记忆及长期演进**的兼容性。 | `评估前置` → 见 **Audit-2** |
+| **OD-03** | 本地 `Qwen4-35B-A3B` 与 16 GB VRAM 策略 | **按需拉起（On-Demand）** + 显存租约/批处理调度，不作 24h 常驻进程。 | `已拍板` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
+| **OD-04** | V1 节点拓扑与资产盘点 | V1 先做**主从拓扑**；同步将**全域资产盘点与资产图（Asset Graph）设计**纳入正式议程。 | `已拍板（拓扑）` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md)；资产图见 **Audit-3** |
 
 ---
 
-## 3. 下一阶段路线（Phase 1 草案）
+## 3. 当前主线：三大前置只读盘点与评估（Phase 0.5）
 
-1. 完成 **OD-01 ~ OD-04** 拍板，产出 `ADR-0003` ~ `ADR-0006`。
-2. 基于拍板结果冻结 **AyinOS V3 现实落地架构图** 与 **现役服务分批收敛/退役计划**（压降 `ayin-server` Swap 与常驻内存）。
-3. 在 `docs/specs/` 落盘五份核心契约规范：
-   - `harness-adapter-protocol.md`（优先兼容 ACP/MCP）
-   - `node-capability-manifest.md`（对接 `ayinlink inspect --json`）
-   - `ingestion-event-schema.md`（统一 `ayin-wechat`、`ayin-magic` 及未来采集器）
-   - `ops-surface-primitives.md`（从 `/srv/ops` 与 `/srv/dsh-bridge` 抽离的无 LLM 原语清单）
-   - `upstream-registry-schema.md`（Feature Card + 协议一致性测试套规范）
-4. 启动最小闭环 MVP（不重造轮子，优先打通单入口 + 首个 Ops Surface 原语集 + 真实内存减熵）。
+在动手画 V3 实施架构图与冻结 `docs/specs/` 之前，按证据优先原则依次推进三项只读评估（每项产出结构化报告落盘于 `docs/architecture/` 或 `docs/project/`）：
+
+1. **Audit-1 · Hermes 与存量控制面解耦盘点**（承接 `ADR-0003`）
+   - 彻底清点 `Hermes` 本体与附着其上的全部业务、8 个 Profile、飞书/微信/TG/Napcat 通道、cron/Magic/备份任务、MCP 与 Langfuse 钩子；
+   - 同步拆解 `ayin-paseo`、`ayin-control-core / ayin-autoloop`、`wemux`、`dsh-web` 中**值得复用的模块/代码**与**可剥离的历史包袱**；
+   - 产出逐项《解耦与处置决策表》（保留适配 / 拆组件复用 / 降级 / 退役）。
+2. **Audit-2 · 记忆底座迁移成本与多模态兼容性评估**（承接 `OD-02`）
+   - 实测本机 `MemOS`（Neo4j 节点/边规模、Qdrant 向量规模、Redis、Dream checkpoint、全部上下游读写方）的真实资产量与迁移工作量；
+   - 从**多模态记忆（文本/图片/录音/未来智能眼镜视频帧/实体-时间图谱）**、资源占用、防投毒/纠错契约、可维护性四个维度，对比“保留并加固 MemOS”与“新一代轻量多模态分层记忆底座”（及混合演进路线）；
+   - 顺带评估 `Langfuse` 的资源成本与替代/按需运行策略，最终支撑 `ADR-0005` 拍板。
+3. **Audit-3 · 全域个人资产盘点与“资产图（Asset Graph）”方案设计**（承接 `ADR-0004`）
+   - 盘清系统拓扑内的全部节点（物理机、云 ECS/VPS、移动/穿戴端、容器宿主机、专网出口、网盘/备份仓、外部账号与数据源）；
+   - 设计可版本化、脱敏声明式的 **Personal Asset Graph** 模型（打通 `/srv/ops/inventory/`、`AyinLink` 与 `AyinOS` 调度/驾驶舱视图）。
 
 ---
 
-## 4. 风险与现场阻断提示
+## 4. 后续路线（Phase 1）
 
-- **高优先级现场隐患**：截至 2026-12-07 观测，`ayin-server` 内存已用 33 GiB / 45 GiB，**Swap 已用 15 GiB / 15 GiB（剩余 742 MiB）**。在开启任何新常驻服务前，必须优先评估并治理内存与 Swap 压力。
-- **跨项目并行提醒**：`AyinLink` 当前停在 P1 Step 3C（`ayin-win1` 模式 A 零打扰准备），其后续施工继续在 `/home/ayin/Current_Works/AyinLink` 推进，不受本仓架构讨论阻塞。
+完成 Audit-1 ~ Audit-3 并拍板 `ADR-0005`（记忆与观测）及 `ADR-0006`（资产图与节点模型）后：
+1. 冻结 **AyinOS V3 现实落地架构图** 与 **分阶段旧服务解耦/退役路线图**；
+2. 编写 `docs/specs/` 核心契约（Harness Adapter / Node & Asset Graph / Ingestion Event / Ops Surface / Upstream Registry / Chronos Ledger）；
+3. 启动 Phase 1 最小闭环施工（优先带外 `Ops Surface` + 资源减熵 + 自研统一控制面骨架）。
+
+---
+
+## 5. 风险与现场阻断提示
+
+- **高优先级现场隐患**：`ayin-server` 当前内存 33 GiB / 45 GiB、**Swap 15 GiB / 15 GiB（仅剩 742 MiB）**。已拍板本地 `basalt` 未来改为按需拉起（`ADR-0004`），但在用户显式下达运维操作指令前，本阶段全部保持只读审计，不擅自停启任何现役服务。
+- **跨项目并行提醒**：`AyinLink` 停在 P1 Step 3C（`ayin-win1` 模式 A 准备），继续在其独立仓库推进。
