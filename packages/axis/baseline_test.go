@@ -2,6 +2,7 @@ package axis
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,8 +17,9 @@ type baselineCase struct {
 	Provenance    string                     `json:"provenance"`
 	Preconditions map[string]json.RawMessage `json:"preconditions"`
 	Commands      []struct {
-		Op    string `json:"op"`
-		Count int    `json:"count"`
+		Op      string `json:"op"`
+		Count   int    `json:"count"`
+		Reserve int64  `json:"reserve"`
 	} `json:"command_sequence"`
 	State   map[string]json.RawMessage `json:"expected_state"`
 	Errors  []string                   `json:"expected_errors"`
@@ -48,6 +50,10 @@ func TestControlCoreBaselineReplay(t *testing.T) {
 		t.Run(c.ID, func(t *testing.T) {
 			if c.Provenance != "legacy" && c.Provenance != "target" {
 				t.Fatalf("unknown provenance %q", c.Provenance)
+			}
+			if len(c.Commands) == 1 && (c.Commands[0].Op == "start" || c.Commands[0].Op == "stop") {
+				replayRunTransition(t, c)
+				return
 			}
 			if len(c.Commands) != 1 || (c.Commands[0].Op != "prepare_parallel" && c.ID != "lock_concurrent") {
 				t.Fatalf("%s baseline: replay not implemented for operations %v", c.Provenance, c.Commands)
@@ -164,4 +170,76 @@ func compareBaseline(t *testing.T, label string, expected map[string]json.RawMes
 			t.Errorf("%s.%s = %s, want %s", label, key, encoded, want)
 		}
 	}
+}
+
+// replayRunTransition sets up durable state and observes the real transaction results.
+func replayRunTransition(t *testing.T, c baselineCase) {
+	t.Helper()
+	ctx := context.Background()
+	l, err := Open(filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err = l.InitBudget(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.CreateTask(ctx, "task", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	var task string
+	if raw, ok := c.Preconditions["task"]; ok {
+		if err = json.Unmarshal(raw, &task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if task == "awaiting_acceptance" {
+		if _, err = l.db.ExecContext(ctx, `UPDATE tasks SET state=? WHERE id='task'`, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.ID == "budget_exhaust" {
+		if _, err = l.db.ExecContext(ctx, `UPDATE budget SET spent=95`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.Commands[0].Op == "stop" {
+		if err = l.StartRun(ctx, "task", "run", 10); err != nil {
+			t.Fatal(err)
+		}
+		if err = l.MarkRunStarted(ctx, "run"); err != nil {
+			t.Fatal(err)
+		}
+		err = l.StopRun(ctx, "run")
+	} else {
+		err = l.StartRun(ctx, "task", "run", c.Commands[0].Reserve)
+	}
+	errors := []string{}
+	if err != nil {
+		errors = append(errors, err.Error())
+	}
+	if fmt.Sprint(errors) != fmt.Sprint(c.Errors) {
+		t.Errorf("errors = %v, want %v", errors, c.Errors)
+	}
+	var reserved, spent int64
+	if err = l.db.QueryRowContext(ctx, `SELECT state FROM tasks WHERE id='task'`).Scan(&task); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.db.QueryRowContext(ctx, `SELECT reserved,spent FROM budget WHERE id=1`).Scan(&reserved, &spent); err != nil {
+		t.Fatal(err)
+	}
+	state := map[string]any{"task": task, "reserved": reserved, "spent": spent}
+	var run string
+	if err = l.db.QueryRowContext(ctx, `SELECT state FROM runs WHERE id='run'`).Scan(&run); err == nil {
+		state["run"] = run
+	} else if err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
+	var count int
+	if err = l.db.QueryRowContext(ctx, `SELECT count(*) FROM runs`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	effects := map[string]any{"reserved": reserved, "reservations": count, "execute_calls": 0, "acceptances": 0}
+	compareBaseline(t, "state", c.State, state)
+	compareBaseline(t, "side effects", c.Effects, effects)
 }
