@@ -190,22 +190,24 @@ class ForgeStoreTests(unittest.TestCase):
             return {"run_id": run_id, "worker_kind": "codex"}
 
         # Tick 1: dispatches M0-1 (which finishes immediately into verifying)
-        step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
         self.assertEqual(dispatched, ["M0-1"])
 
         # Tick 2: verifies & merges M0-1 -> unlocks & dispatches M0-2
-        step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
         self.assertEqual(ap_store.get_intent_detail("M0-1")["status"], "verified")
         self.assertTrue((repo / "m0-1.txt").exists())
         self.assertEqual(dispatched, ["M0-1", "M0-2"])
 
-        # Tick 3: verifies & merges M0-2 -> reaches target M0 -> auto-completes!
-        res3 = step_autopilot(ap_store, dispatcher=fake_dispatcher, worktree_root=wt_root)
+        # Tick 3: verifies & merges M0-2 -> reaches target M0 -> auto-completes + creates M0 digest!
+        res3 = step_autopilot(ap_store, dispatcher=fake_dispatcher, planner_fn=None, worktree_root=wt_root)
         self.assertEqual(ap_store.get_intent_detail("M0-2")["status"], "verified")
         self.assertTrue((repo / "m0-2.txt").exists())
         self.assertEqual(res3["state"]["status"], "completed")
+        digests = ap_store.get_snapshot()["digests"]
+        self.assertTrue(any(d["milestone"] == "M0" for d in digests))
 
-        # Now prove sanitization gate blocks secret leaks and stops retrying after max_retries=1
+        # Now prove sanitization gate blocks secret leaks and stops retrying after max_retries=0
         ap_store.update_autopilot_state(status="running", target_milestone="M1", max_parallel=1, max_retries=0)
 
         def leaky_dispatcher(st: ForgeStore, **kwargs: object) -> dict[str, object]:
@@ -222,10 +224,58 @@ class ForgeStoreTests(unittest.TestCase):
             st.finish_worker_run(run_id=run_id, exit_code=0, diff_stat="leak.txt", stdout_tail="", full_trace_text="")
             return {"run_id": run_id, "worker_kind": "codex"}
 
-        step_autopilot(ap_store, dispatcher=leaky_dispatcher, worktree_root=wt_root)
-        step_autopilot(ap_store, dispatcher=leaky_dispatcher, worktree_root=wt_root)
+        step_autopilot(ap_store, dispatcher=leaky_dispatcher, planner_fn=None, worktree_root=wt_root)
+        step_autopilot(ap_store, dispatcher=leaky_dispatcher, planner_fn=None, worktree_root=wt_root)
         self.assertFalse((repo / "leak.txt").exists())
         self.assertEqual(ap_store.get_intent_detail("M1-1")["status"], "blocked")
+
+    def test_planner_mutation_spawns_sub_intent_and_hint(self) -> None:
+        from planner import apply_planner_mutation
+
+        self.store.seed_v01_if_empty()
+        self.store.set_intent_status("M0-1", "verified")
+        self.store.set_intent_status("M0-2", "verified")
+        res = apply_planner_mutation(
+            self.store,
+            {
+                "replan_note": "Split M1-1 into targeted script audit + attach hint",
+                "new_intents": [
+                    {
+                        "id": "M1-1a",
+                        "domain_id": "D1",
+                        "milestone": "M1",
+                        "title": "核验脚本依赖拓扑",
+                        "goal": "确认非 Hermes 脚本独立于 venv",
+                        "acceptance": ["依赖清册完整"],
+                        "depends_on": ["M0-2"],
+                        "parent_intent_id": "M1-1",
+                        "worker_kind": "dsh",
+                        "priority": 9,
+                        "prompt_template": "盘点脚本",
+                        "verify_cmd": "",
+                    }
+                ],
+                "update_intents": [{"id": "M1-1", "priority": 8, "worker_kind": "", "prompt_append": "注意脱敏"}],
+                "new_facts": [
+                    {
+                        "intent_id": "M1-1",
+                        "domain_id": "D1",
+                        "fact_type": "hint",
+                        "title": "优先避开生产 venv 写操作",
+                        "body": "36 个 systemd 单元硬编码引用 ~/.hermes venv，严禁删改",
+                        "evidence_ref": "docs/audits/audit-1-hermes-and-control-planes.md",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(res["added_intents"], ["M1-1a"])
+        self.assertEqual(len(res["added_facts"]), 1)
+        sub = self.store.get_intent_detail("M1-1a")
+        self.assertEqual(sub["parent_intent_id"], "M1-1")
+        self.assertEqual(sub["status"], "ready")
+        self.assertEqual(sub["priority"], 9)
+        snap = self.store.get_snapshot()
+        self.assertGreater(snap["domains"][0]["real_coverage"]["total_files"], 0)
 
     def test_mcp_server_tools_and_ui_resource(self) -> None:
         html_file = Path(self.tmp.name) / "board.html"

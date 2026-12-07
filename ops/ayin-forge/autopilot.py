@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from planner import run_stateless_planner_tick
 from store import ForgeStore, git_head_info, utc_now_iso
 from worker import DEFAULT_WORKTREE_ROOT, dispatch_worker, is_pid_alive
 
@@ -184,17 +185,20 @@ def verify_and_integrate_intent(
 
 
 DispatchFn = Callable[..., dict[str, Any]]
+PlannerFn = Callable[..., dict[str, Any]]
 
 
 def step_autopilot(
     store: ForgeStore,
     *,
     dispatcher: DispatchFn = dispatch_worker,
+    planner_fn: PlannerFn | None = run_stateless_planner_tick,
     worktree_root: Path = DEFAULT_WORKTREE_ROOT,
 ) -> dict[str, Any]:
     """Execute one stateless event-driven tick of the ARTEX autopilot loop."""
     ap = store.get_autopilot_state()
     status = str(ap["status"])
+    mode = str(ap.get("mode") or "planner")
     target_rank = milestone_rank(str(ap["target_milestone"]))
     max_parallel = max(1, int(ap["max_parallel"]))
     max_retries = max(0, int(ap["max_retries"]))
@@ -202,6 +206,7 @@ def step_autopilot(
 
     snap = store.get_snapshot()
     events: list[str] = []
+    significant_events: list[str] = []
 
     # 1. Reconcile orphaned running workers whose wrapper PID died unexpectedly
     for item in snap["intents"]:
@@ -239,8 +244,10 @@ def step_autopilot(
                     domain_id=item["domain_id"],
                 )
                 events.append(f"{item['id']} 达重试上限已挂起")
+                significant_events.append(f"intent {item['id']} blocked: {last_tail[:160]}")
             else:
                 events.append(f"{item['id']} 失败，已排入自动重试")
+                significant_events.append(f"intent {item['id']} failed (retry queued): {last_tail[:160]}")
 
     # 3. Verify & integrate completed (verifying) intents
     snap = store.get_snapshot()
@@ -267,6 +274,7 @@ def step_autopilot(
                 evidence_ref=changed_files[0] if changed_files else "",
             )
             events.append(f"{item['id']} 验收通过并合入 {merged_commit}")
+            significant_events.append(f"intent {item['id']} verified & merged ({merged_commit}): {msg}")
         else:
             next_st = store.record_retry_or_block(item["id"], msg, max_retries)
             if next_st == "blocked":
@@ -278,16 +286,30 @@ def step_autopilot(
                     domain_id=item["domain_id"],
                 )
                 events.append(f"{item['id']} 验收未过已挂起")
+                significant_events.append(f"intent {item['id']} blocked on verify gate: {msg[:180]}")
             else:
                 events.append(f"{item['id']} 验收未过，自动重试: {msg[:80]}")
+                significant_events.append(f"intent {item['id']} verify failed (retrying): {msg[:180]}")
 
-    # 4. Dispatch new ready intents if running
+    # 3.5 Event-driven Stateless Planner Tick (only when a significant graph event occurred!)
+    if status == "running" and mode == "planner" and planner_fn is not None and significant_events:
+        plan_res = planner_fn(store, "; ".join(significant_events))
+        if plan_res.get("ok"):
+            added = len(plan_res.get("added_intents", []))
+            hints = len(plan_res.get("added_facts", []))
+            if added or hints:
+                events.append(f"Planner 自组织更新: +{added}意图 +{hints}提示 ({plan_res.get('replan_note', '')[:50]})")
+
+    # 4. Dispatch new ready intents if running (ordered by priority DESC, milestone ASC)
     snap = store.get_snapshot()
     in_scope = [i for i in snap["intents"] if milestone_rank(i["milestone"]) <= target_rank]
     running_count = sum(1 for i in snap["intents"] if i["status"] in ("running", "verifying"))
 
     if status == "running":
-        ready_list = [i for i in in_scope if i["status"] == "ready"]
+        ready_list = sorted(
+            [i for i in in_scope if i["status"] == "ready"],
+            key=lambda x: (-int(x.get("priority", 5)), milestone_rank(str(x["milestone"])), str(x["id"])),
+        )
         slots = max(0, max_parallel - running_count)
         for item in ready_list[:slots]:
             prompt = build_stateless_prompt(store, item)
@@ -333,19 +355,22 @@ def start_autopilot_daemon(
     store: ForgeStore,
     *,
     target_milestone: str = "M3",
+    mode: str = "planner",
     max_parallel: int = 2,
     max_retries: int = 2,
     target_branch: str = "main",
 ) -> dict[str, Any]:
     """Start single-instance detached autopilot loop."""
+    safe_mode = "static" if mode == "static" else "planner"
     ap = store.get_autopilot_state()
     old_pid = int(ap.get("pid") or 0)
     if ap.get("status") == "running" and old_pid > 0 and is_pid_alive(old_pid):
         return store.update_autopilot_state(
+            mode=safe_mode,
             target_milestone=target_milestone,
             max_parallel=max_parallel,
             max_retries=max_retries,
-            last_event=f"自动推进运行中（PID {old_pid}），目标更新为 {target_milestone}",
+            last_event=f"自动推进运行中（PID {old_pid}，模式 {safe_mode}），目标 {target_milestone}",
         )
 
     logs_dir = store.db_path.parent / "logs"
@@ -373,13 +398,14 @@ def start_autopilot_daemon(
 
     return store.update_autopilot_state(
         status="running",
+        mode=safe_mode,
         target_milestone=target_milestone,
         target_branch=target_branch,
         max_parallel=max(1, min(max_parallel, 4)),
         max_retries=max(0, min(max_retries, 4)),
         pid=proc.pid,
         started_at=utc_now_iso(),
-        last_event=f"ARTEX 自动推进已启动（目标 {target_milestone}，最大并发 {max_parallel}，PID {proc.pid}）",
+        last_event=f"ARTEX 自主编排已启动（{safe_mode} · 目标 {target_milestone} · 并发≤{max_parallel}）",
     )
 
 

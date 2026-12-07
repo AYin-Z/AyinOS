@@ -21,7 +21,7 @@ VALID_INTENT_STATUSES: frozenset[str] = frozenset(
     {"queued", "ready", "running", "verifying", "verified", "blocked", "failed"}
 )
 VALID_FACT_TYPES: frozenset[str] = frozenset(
-    {"decision", "baseline", "contract", "test_proof", "artifact", "blocker"}
+    {"decision", "baseline", "contract", "test_proof", "artifact", "blocker", "hint"}
 )
 
 
@@ -143,9 +143,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS traces_fts USING fts5(
     tokenize='unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS digests (
+    id TEXT PRIMARY KEY,
+    milestone TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    member_intent_ids_json TEXT NOT NULL DEFAULT '[]',
+    fact_count INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS autopilot_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     status TEXT NOT NULL DEFAULT 'idle',
+    mode TEXT NOT NULL DEFAULT 'planner',
     target_milestone TEXT NOT NULL DEFAULT 'M3',
     target_branch TEXT NOT NULL DEFAULT 'main',
     max_parallel INTEGER NOT NULL DEFAULT 2,
@@ -509,15 +521,33 @@ class ForgeStore:
             conn.execute("ALTER TABLE intents ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
         if "last_error" not in cols:
             conn.execute("ALTER TABLE intents ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+        if "priority" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN priority INTEGER NOT NULL DEFAULT 6")
+        if "parent_intent_id" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN parent_intent_id TEXT NOT NULL DEFAULT ''")
+        if "origin" not in cols:
+            conn.execute("ALTER TABLE intents ADD COLUMN origin TEXT NOT NULL DEFAULT 'seed'")
+        ap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(autopilot_state)")}
+        if "mode" not in ap_cols:
+            conn.execute("ALTER TABLE autopilot_state ADD COLUMN mode TEXT NOT NULL DEFAULT 'planner'")
         now = utc_now_iso()
         conn.execute(
             """
             INSERT OR IGNORE INTO autopilot_state (
-                id, status, target_milestone, target_branch, max_parallel, max_retries, pid, updated_at, last_event
-            ) VALUES (1, 'idle', 'M3', 'main', 2, 2, 0, ?, '待机中，点击「自动推进」启动 ARTEX 自主编排')
+                id, status, mode, target_milestone, target_branch, max_parallel, max_retries, pid, updated_at, last_event
+            ) VALUES (1, 'idle', 'planner', 'M3', 'main', 2, 2, 0, ?, '待机中，点击「自动推进」启动 ARTEX 自主编排')
             """,
             (now,),
         )
+        # Set sensible default priorities (P9 highest for foundation/critical path)
+        prio_map = {
+            "M0-1": 9, "M0-2": 9, "M1-1": 9, "M1-2": 9,
+            "M2-1": 9, "M2-2": 8, "M3-1": 9, "M3-2": 9, "M3-3": 8,
+            "M4-1": 8, "M4-2": 8, "M5-1": 7,
+        }
+        for iid, pr in prio_map.items():
+            conn.execute("UPDATE intents SET priority = ? WHERE id = ? AND priority = 6", (pr, iid))
+        self._refresh_milestone_digests(conn, now)
         # Backfill missing execution specs for seeded intents without overwriting user customizations
         for iid, spec in DEFAULT_EXEC_SPECS.items():
             conn.execute(
@@ -645,6 +675,54 @@ class ForgeStore:
             stack.extend(adj.get(cur, []))
         return False
 
+    def _refresh_milestone_digests(self, conn: sqlite3.Connection, now: str) -> None:
+        """Auto-maintain Digest summary records for completed milestones (ARTEX digest folding)."""
+        rows = conn.execute("SELECT id, milestone, status, title FROM intents ORDER BY milestone, id").fetchall()
+        by_m: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            by_m.setdefault(str(r["milestone"]), []).append(r)
+
+        milestone_names = {
+            "M0": "施工插件与带外操作面原型",
+            "M1": "散落资产归拢与行为基线",
+            "M2": "4 组最小跨域结构契约",
+            "M3": "断电可恢复业务核心闭环",
+            "M4": "独立上下文统一安全加固",
+            "M5": "终审审计与人类交付包",
+        }
+        for m, items in by_m.items():
+            if items and all(str(r["status"]) == "verified" for r in items):
+                ids = [str(r["id"]) for r in items]
+                placeholders = ",".join("?" for _ in ids)
+                fact_cnt = conn.execute(
+                    f"SELECT COUNT(*) FROM facts WHERE intent_id IN ({placeholders})", ids
+                ).fetchone()[0]
+                summary = f"已完成 {len(ids)} 项意图、沉淀 {fact_cnt} 条验证事实：" + "；".join(
+                    str(r["title"]) for r in items[:3]
+                )
+                conn.execute(
+                    """
+                    INSERT INTO digests (id, milestone, title, summary, member_intent_ids_json, fact_count, active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(milestone) DO UPDATE SET
+                        summary = excluded.summary,
+                        member_intent_ids_json = excluded.member_intent_ids_json,
+                        fact_count = excluded.fact_count,
+                        active = 1
+                    """,
+                    (
+                        f"DIGEST-{m}",
+                        m,
+                        f"{m} 阶段摘要 · {milestone_names.get(m, m)}",
+                        summary,
+                        json.dumps(ids, ensure_ascii=False),
+                        int(fact_cnt),
+                        now,
+                    ),
+                )
+            else:
+                conn.execute("UPDATE digests SET active = 0 WHERE milestone = ?", (m,))
+
     def _recompute_ready_states(self, conn: sqlite3.Connection, now: str) -> None:
         """Promote queued intents whose dependencies are all verified to ready (and vice versa)."""
         statuses: dict[str, str] = {
@@ -665,6 +743,7 @@ class ForgeStore:
                     "UPDATE intents SET status = ?, updated_at = ? WHERE id = ?",
                     (desired, now, iid),
                 )
+        self._refresh_milestone_digests(conn, now)
 
     def upsert_intent(
         self,
@@ -681,6 +760,11 @@ class ForgeStore:
         files_touched: list[str] | None = None,
         summary_fact: str | None = None,
         head_commit: str | None = None,
+        priority: int | None = None,
+        parent_intent_id: str | None = None,
+        origin: str = "human",
+        prompt_template: str | None = None,
+        verify_cmd: str | None = None,
     ) -> dict[str, Any]:
         if status is not None and status not in VALID_INTENT_STATUSES:
             raise ValueError(f"Invalid status: {status}")
@@ -697,8 +781,9 @@ class ForgeStore:
                     INSERT INTO intents (
                         id, domain_id, milestone, title, goal, acceptance_json, status,
                         worker_kind, base_commit, head_commit, files_touched_json, summary_fact,
+                        priority, parent_intent_id, origin, prompt_template, verify_cmd,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         intent_id,
@@ -713,6 +798,11 @@ class ForgeStore:
                         head_commit or "",
                         json.dumps(files_touched or [], ensure_ascii=False),
                         summary_fact or "",
+                        priority if priority is not None else 6,
+                        parent_intent_id or "",
+                        origin,
+                        prompt_template or "",
+                        verify_cmd or "",
                         now,
                         now,
                     ),
@@ -723,7 +813,12 @@ class ForgeStore:
                     UPDATE intents SET
                         domain_id = ?, milestone = ?, title = ?, goal = ?,
                         acceptance_json = ?, status = ?, worker_kind = ?,
-                        head_commit = ?, files_touched_json = ?, summary_fact = ?, updated_at = ?
+                        head_commit = ?, files_touched_json = ?, summary_fact = ?,
+                        priority = COALESCE(?, priority),
+                        parent_intent_id = COALESCE(?, parent_intent_id),
+                        prompt_template = COALESCE(?, prompt_template),
+                        verify_cmd = COALESCE(?, verify_cmd),
+                        updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -743,6 +838,10 @@ class ForgeStore:
                             ensure_ascii=False,
                         ),
                         summary_fact if summary_fact is not None else existing["summary_fact"],
+                        priority,
+                        parent_intent_id,
+                        prompt_template,
+                        verify_cmd,
                         now,
                         intent_id,
                     ),
@@ -1006,9 +1105,73 @@ class ForgeStore:
                 "last_event": "",
             }
 
+    def patch_intent_plan(
+        self,
+        intent_id: str,
+        *,
+        priority: int | None = None,
+        worker_kind: str = "",
+        prompt_append: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM intents WHERE id = ?", (intent_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown intent: {intent_id}")
+            new_prompt = str(row["prompt_template"] or "")
+            if prompt_append.strip():
+                new_prompt = (new_prompt + "\n\n[Planner 补充指引] " + prompt_append.strip()).strip()
+            conn.execute(
+                """
+                UPDATE intents
+                SET priority = COALESCE(?, priority),
+                    worker_kind = CASE WHEN ? != '' THEN ? ELSE worker_kind END,
+                    prompt_template = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (priority, worker_kind, worker_kind, new_prompt, now, intent_id),
+            )
+        return self.get_intent_detail(intent_id)
+
+    def scan_domain_coverage(self, owner_paths: list[str]) -> dict[str, int]:
+        """Deterministically scan actual files under a domain's owned paths (Dual-Graph truth)."""
+        total_files = 0
+        code_files = 0
+        test_files = 0
+        doc_files = 0
+        seen: set[Path] = set()
+        code_exts = {".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".sql", ".sh"}
+        for rel in owner_paths:
+            target = self.repo_path / rel.rstrip("/")
+            if not target.exists():
+                continue
+            candidates = [target] if target.is_file() else list(target.rglob("*"))
+            for p in candidates:
+                if not p.is_file() or p in seen:
+                    continue
+                if any(part in ("node_modules", ".git", "__pycache__", "dist", ".local-state") for part in p.parts):
+                    continue
+                seen.add(p)
+                total_files += 1
+                name_lower = p.name.lower()
+                if "test" in name_lower or "tests" in p.parts:
+                    test_files += 1
+                if p.suffix.lower() in code_exts:
+                    code_files += 1
+                elif p.suffix.lower() in (".md", ".json", ".yaml", ".yml"):
+                    doc_files += 1
+        return {
+            "total_files": total_files,
+            "code_files": code_files,
+            "test_files": test_files,
+            "doc_files": doc_files,
+        }
+
     def update_autopilot_state(self, **fields: Any) -> dict[str, Any]:
         allowed = {
             "status",
+            "mode",
             "target_milestone",
             "target_branch",
             "max_parallel",
@@ -1118,18 +1281,29 @@ class ForgeStore:
         for d in domains_raw:
             dc = domain_counts.get(d["id"], {"total": 0, "verified": 0, "running": 0, "ready": 0, "blocked": 0})
             pct = int(round((dc["verified"] / dc["total"]) * 100)) if dc["total"] else 0
+            owner_paths = json.loads(d["owner_paths_json"])
             domains.append(
                 {
                     "id": d["id"],
                     "code": d["code"],
                     "name": d["name"],
                     "milestone_scope": d["milestone_scope"],
-                    "owner_paths": json.loads(d["owner_paths_json"]),
+                    "owner_paths": owner_paths,
                     "summary": d["summary"],
                     "counts": dc,
                     "progress_pct": pct,
+                    "real_coverage": self.scan_domain_coverage(owner_paths),
                 }
             )
+
+        with self._connect() as conn:
+            digests = [
+                {
+                    **dict(r),
+                    "member_intent_ids": json.loads(r["member_intent_ids_json"]),
+                }
+                for r in conn.execute("SELECT * FROM digests WHERE active = 1 ORDER BY milestone")
+            ]
 
         return {
             "generated_at": utc_now_iso(),
@@ -1147,6 +1321,7 @@ class ForgeStore:
             "domains": domains,
             "intents": intents,
             "edges": edges,
+            "digests": digests,
             "recent_facts": facts,
             "recent_runs": runs,
             "autopilot": self.get_autopilot_state(),

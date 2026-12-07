@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from autopilot import start_autopilot_daemon, stop_autopilot_daemon
+from planner import run_stateless_planner_tick
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
 
@@ -55,11 +56,16 @@ def main() -> None:
 
     p_ap_start = sub.add_parser("autopilot-start", help="Start ARTEX autonomous autopilot daemon")
     p_ap_start.add_argument("--target", default="M3")
+    p_ap_start.add_argument("--mode", default="planner", choices=["planner", "static"])
     p_ap_start.add_argument("--parallel", type=int, default=2)
     p_ap_start.add_argument("--retries", type=int, default=2)
 
     sub.add_parser("autopilot-stop", help="Pause autonomous autopilot daemon")
     sub.add_parser("autopilot-status", help="Show autonomous autopilot status")
+
+    p_plan = sub.add_parser("planner-tick", help="Run one stateless LLM planner pass")
+    p_plan.add_argument("--reason", default="manual CLI replan")
+    p_plan.add_argument("--model", default="gpt-6.1-terra")
 
     args = parser.parse_args()
     store = ForgeStore(db_path=Path(args.db), repo_path=Path(args.repo))
@@ -106,13 +112,28 @@ def main() -> None:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.cmd == "autopilot-start":
         store.seed_v01_if_empty()
-        print(json.dumps(start_autopilot_daemon(store, target_milestone=args.target, max_parallel=args.parallel, max_retries=args.retries), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                start_autopilot_daemon(
+                    store,
+                    target_milestone=args.target,
+                    mode=args.mode,
+                    max_parallel=args.parallel,
+                    max_retries=args.retries,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     elif args.cmd == "autopilot-stop":
         print(json.dumps(stop_autopilot_daemon(store), ensure_ascii=False, indent=2))
     elif args.cmd == "autopilot-status":
         ap = store.get_autopilot_state()
         ap["pid_alive"] = int(ap.get("pid") or 0) > 0 and is_pid_alive(int(ap.get("pid") or 0))
         print(json.dumps(ap, ensure_ascii=False, indent=2))
+    elif args.cmd == "planner-tick":
+        store.seed_v01_if_empty()
+        print(json.dumps(run_stateless_planner_tick(store, args.reason, model=args.model), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

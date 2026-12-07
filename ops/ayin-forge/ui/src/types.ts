@@ -1,3 +1,10 @@
+export interface RealCoverage {
+  total_files: number;
+  code_files: number;
+  test_files: number;
+  doc_files: number;
+}
+
 export interface DomainSummary {
   id: string;
   code: string;
@@ -13,6 +20,7 @@ export interface DomainSummary {
     blocked: number;
   };
   progress_pct: number;
+  real_coverage?: RealCoverage;
 }
 
 export interface IntentItem {
@@ -32,7 +40,23 @@ export interface IntentItem {
   files_touched: string[];
   summary_fact: string;
   depends_on: string[];
+  priority?: number;
+  parent_intent_id?: string;
+  origin?: string;
+  retry_count?: number;
+  last_error?: string;
   updated_at: string;
+}
+
+export interface DigestItem {
+  id: string;
+  milestone: string;
+  title: string;
+  summary: string;
+  member_intent_ids: string[];
+  fact_count: number;
+  active: number;
+  created_at: string;
 }
 
 export interface WorkerRun {
@@ -68,6 +92,7 @@ export interface IntentDetail extends IntentItem {
 
 export interface AutopilotState {
   status: string;
+  mode: string;
   target_milestone: string;
   target_branch: string;
   max_parallel: number;
@@ -100,6 +125,7 @@ export interface ForgeSnapshot {
   domains: DomainSummary[];
   intents: IntentItem[];
   edges: Array<{ from: string; to: string }>;
+  digests?: DigestItem[];
   recent_facts: FactItem[];
   recent_runs: WorkerRun[];
   autopilot?: AutopilotState;
@@ -115,34 +141,51 @@ export interface SearchHit {
   excerpt: string;
 }
 
-export type CardKind = 'root' | 'milestone' | 'intent' | 'fact' | 'proof' | 'blocker' | 'domain';
+export type CardKind =
+  | 'root'
+  | 'digest'
+  | 'milestone'
+  | 'intent'
+  | 'hint'
+  | 'fact'
+  | 'proof'
+  | 'blocker'
+  | 'domain';
+
+export type EdgeSemantic = 'goal' | 'spawn' | 'depends' | 'produces' | 'proves' | 'blocks' | 'domain';
 
 export interface ForgeNodeData extends Record<string, unknown> {
   kind: CardKind;
   code: string;
   badge?: string;
+  priority?: string;
   title: string;
   subtitle?: string;
   status?: string;
   progressPct?: number;
   metaRight?: string;
   dimmed?: boolean;
+  collapsible?: boolean;
+  expanded?: boolean;
   intentId?: string;
+  milestoneId?: string;
   domainId?: string;
   factId?: string;
   evidenceRef?: string;
+  coverageText?: string;
 }
 
 export const STATUS_LABELS: Record<string, string> = {
   verified: '已验收',
   running: '施工中',
-  verifying: '待验收',
+  verifying: '校验中',
   ready: '就绪',
-  queued: '排队',
-  blocked: '阻塞',
+  queued: '待解锁',
+  blocked: '已阻塞',
   failed: '失败',
   active: '推进中',
   done: '已达成',
+  horizon: '后续阶段',
 };
 
 export const MILESTONE_TITLES: Record<string, string> = {

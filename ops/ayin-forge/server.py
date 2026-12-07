@@ -20,6 +20,7 @@ from mcp import types
 from mcp.server.fastmcp import FastMCP
 
 from autopilot import start_autopilot_daemon, stop_autopilot_daemon
+from planner import run_stateless_planner_tick
 from store import ForgeStore
 from worker import dispatch_worker, is_pid_alive
 
@@ -211,17 +212,56 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
     @mcp.tool(name="forge_autopilot_start", title="Start Autonomous ARTEX Autopilot")
     def forge_autopilot_start(
         target_milestone: str = "M3",
+        mode: str = "planner",
         max_parallel: int = 2,
         max_retries: int = 2,
     ) -> str:
-        """Start the autonomous background orchestrator loop to advance ready intents up to target_milestone."""
+        """Start the autonomous background orchestrator loop (mode: planner|static) up to target_milestone."""
         state = start_autopilot_daemon(
             store,
             target_milestone=target_milestone,
+            mode=mode,
             max_parallel=max_parallel,
             max_retries=max_retries,
         )
         return json.dumps(state, ensure_ascii=False, indent=2)
+
+    @mcp.tool(name="forge_planner_tick", title="Run Stateless ARTEX Planner Self-Organization")
+    def forge_planner_tick(reason: str = "manual replan", model: str = "gpt-6.1-terra") -> str:
+        """Run one stateless LLM Planner pass to dynamically decompose, reprioritize, or attach hints on the intent graph."""
+        res = run_stateless_planner_tick(store, reason, model=model)
+        if res.get("ok"):
+            store.update_autopilot_state(
+                last_event=f"Planner 规划完成: +{len(res.get('added_intents', []))}意图 +{len(res.get('added_facts', []))}提示 · {res.get('replan_note', '')[:60]}"
+            )
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    @mcp.tool(name="forge_submit_goal", title="Submit New Dev or OOB Maintenance Goal")
+    def forge_submit_goal(
+        intent_id: str,
+        title: str,
+        goal: str,
+        domain_id: str = "D0",
+        milestone: str = "M2",
+        depends_on: list[str] | None = None,
+        worker_kind: str = "codex",
+        priority: int = 8,
+        trigger_source: str = "human",
+    ) -> str:
+        """Inject a new dev or OOB self-maintenance (RFC/alert) intent into the live DAG."""
+        detail = store.upsert_intent(
+            intent_id=intent_id,
+            domain_id=domain_id,
+            milestone=milestone,
+            title=title,
+            goal=goal,
+            depends_on=depends_on or [],
+            worker_kind=worker_kind,
+            priority=priority,
+            origin=trigger_source,
+        )
+        store.update_autopilot_state(last_event=f"注入新目标 [{trigger_source}] {intent_id}: {title}")
+        return json.dumps({"id": detail["id"], "status": detail["status"]}, ensure_ascii=False)
 
     @mcp.tool(name="forge_autopilot_stop", title="Pause Autonomous ARTEX Autopilot")
     def forge_autopilot_stop() -> str:
@@ -280,16 +320,18 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
     @mcp.tool(name="forge_ui_autopilot_start", meta=APP_ONLY_META)
     def forge_ui_autopilot_start(
         target_milestone: str = "M3",
+        mode: str = "planner",
         max_parallel: int = 2,
     ) -> types.CallToolResult:
         start_autopilot_daemon(
             store,
             target_milestone=target_milestone,
+            mode=mode,
             max_parallel=max_parallel,
         )
         snap = _enriched_snapshot()
         return types.CallToolResult(
-            content=[types.TextContent(type="text", text=f"autopilot started -> {target_milestone}")],
+            content=[types.TextContent(type="text", text=f"autopilot started -> {target_milestone} ({mode})")],
             structuredContent=snap,
         )
 
@@ -299,6 +341,34 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         snap = _enriched_snapshot()
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="autopilot pausing")],
+            structuredContent=snap,
+        )
+
+    @mcp.tool(name="forge_ui_submit_goal", meta=APP_ONLY_META)
+    def forge_ui_submit_goal(
+        intent_id: str,
+        title: str,
+        goal: str,
+        domain_id: str = "D0",
+        milestone: str = "M2",
+        worker_kind: str = "codex",
+        priority: int = 8,
+    ) -> types.CallToolResult:
+        store.upsert_intent(
+            intent_id=intent_id,
+            domain_id=domain_id,
+            milestone=milestone,
+            title=title,
+            goal=goal,
+            depends_on=[],
+            worker_kind=worker_kind,
+            priority=priority,
+            origin="human",
+        )
+        store.update_autopilot_state(last_event=f"从看板注入新意图 {intent_id}: {title}")
+        snap = _enriched_snapshot()
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"submitted {intent_id}")],
             structuredContent=snap,
         )
 

@@ -11,18 +11,30 @@ import {
   Panel,
   ReactFlow,
   ReactFlowProvider,
+  useEdgesState,
+  useNodesState,
+  useReactFlow,
+  type Edge,
   type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
   Compass,
+  Eye,
   FileCode2,
   Flag,
   FlaskConical,
   GitBranch,
   Layers,
+  LayoutGrid,
+  Lightbulb,
+  PackageCheck,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -35,6 +47,7 @@ import { createRoot } from 'react-dom/client';
 import { z } from 'zod';
 import { buildDomainCoverageGraph, buildExplorationGraph } from './graphBuilder';
 import { minimapNodeColor, NODE_TYPES } from './nodes';
+import { EDGE_PALETTE, NODE_PALETTE } from './palette';
 import {
   STATUS_LABELS,
   type ForgeNodeData,
@@ -45,22 +58,191 @@ import {
 
 type TabId = 'explore' | 'domains' | 'feed';
 
-const app = new App({ name: 'Ayin Forge', version: '0.2.0' }, {});
+const app = new App({ name: 'Ayin Forge', version: '0.3.0' }, {});
+
+interface FlowCanvasProps {
+  tab: 'explore' | 'domains';
+  computedNodes: Node<ForgeNodeData>[];
+  computedEdges: Edge[];
+  layoutVersion: number;
+  focusMode: boolean;
+  onToggleFocus: () => void;
+  onRelayout: () => void;
+  onOpenNewGoal: () => void;
+  onNodePosChange: (id: string, pos: { x: number; y: number }) => void;
+  onNodeClick: (_: React.MouseEvent, node: Node<ForgeNodeData>) => void;
+}
+
+function FlowCanvas({
+  tab,
+  computedNodes,
+  computedEdges,
+  layoutVersion,
+  focusMode,
+  onToggleFocus,
+  onRelayout,
+  onOpenNewGoal,
+  onNodePosChange,
+  onNodeClick,
+}: FlowCanvasProps) {
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<ForgeNodeData>>(computedNodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(computedEdges);
+  const [showLegend, setShowLegend] = useState<boolean>(false);
+  const { fitView } = useReactFlow();
+
+  useEffect(() => {
+    setNodes(computedNodes);
+    setEdges(computedEdges);
+  }, [computedNodes, computedEdges, setNodes, setEdges]);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.14, maxZoom: 1.0, duration: 240 });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [tab, layoutVersion, focusMode, fitView]);
+
+  return (
+    <ReactFlow
+      nodes={nodes}
+      edges={edges}
+      nodeTypes={NODE_TYPES}
+      onNodesChange={onNodesChange}
+      onEdgesChange={onEdgesChange}
+      onNodeDragStop={(_, node) => onNodePosChange(node.id, node.position)}
+      onNodeClick={onNodeClick}
+      fitView
+      fitViewOptions={{ padding: 0.14, maxZoom: 1.0 }}
+      minZoom={0.28}
+      maxZoom={1.7}
+      nodesDraggable
+      nodesConnectable={false}
+      proOptions={{ hideAttribution: true }}
+    >
+      <Background
+        variant={BackgroundVariant.Dots}
+        gap={20}
+        size={1.2}
+        color="var(--dot-color)"
+      />
+      <Controls showInteractive={false} position="bottom-left" />
+      <MiniMap
+        position="bottom-right"
+        style={{ width: 156, height: 102 }}
+        bgColor="var(--minimap-bg)"
+        maskColor="var(--minimap-mask)"
+        nodeColor={minimapNodeColor}
+        nodeStrokeColor="transparent"
+        nodeBorderRadius={4}
+        pannable
+        zoomable
+      />
+
+      {tab === 'explore' && (
+        <Panel position="top-left">
+          {showLegend ? (
+            <div className="legend-card">
+              <div className="legend-row">
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.root.color }}><Flag size={9} /></span>起点
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.digest.color }}><PackageCheck size={9} /></span>摘要
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.milestone.color }}><Target size={9} /></span>目标
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.intent.color }}><Compass size={9} /></span>意图
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.hint.color }}><Lightbulb size={9} /></span>提示
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.fact.color }}><FlaskConical size={9} /></span>事实
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.proof.color }}><ShieldCheck size={9} /></span>证明
+                </span>
+                <span className="legend-item">
+                  <span className="legend-dot" style={{ background: NODE_PALETTE.blocker.color }}><AlertTriangle size={9} /></span>阻塞
+                </span>
+                <button type="button" className="dom-pill" onClick={() => setShowLegend(false)} title="收起图例">
+                  <X size={11} />
+                </button>
+              </div>
+              <div className="legend-row">
+                {(['goal', 'spawn', 'depends', 'produces', 'proves', 'blocks'] as const).map((k) => (
+                  <span key={k} className="legend-item">
+                    <span className="legend-line" style={{ background: EDGE_PALETTE[k].color }} />
+                    {EDGE_PALETTE[k].label}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <button type="button" className="icon-btn" onClick={() => setShowLegend(true)}>
+              图例
+            </button>
+          )}
+        </Panel>
+      )}
+
+      <Panel position="top-right">
+        <div className="canvas-tools">
+          {tab === 'explore' && (
+            <button
+              type="button"
+              className={`icon-btn${focusMode ? ' active' : ''}`}
+              onClick={onToggleFocus}
+              title="聚焦前沿会自动折叠已完成摘要和远期阶段，点击折叠卡片可原地展开"
+            >
+              <Eye size={12} />
+              {focusMode ? '聚焦前沿' : '全图展开'}
+            </button>
+          )}
+          <button type="button" className="icon-btn" onClick={onRelayout} title="重新按拓扑层级排版">
+            <LayoutGrid size={12} />
+            排版
+          </button>
+          <button type="button" className="icon-btn" onClick={onOpenNewGoal} title="注入新开发或自维护意图">
+            <Plus size={12} />
+            新意图
+          </button>
+        </div>
+      </Panel>
+    </ReactFlow>
+  );
+}
 
 function AyinForgeApp() {
   const [snapshot, setSnapshot] = useState<ForgeSnapshot | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('explore');
   const [filterDomain, setFilterDomain] = useState<string | null>(null);
+  const [focusMode, setFocusMode] = useState<boolean>(true);
+  const [expandedMilestones, setExpandedMilestones] = useState<Set<string>>(() => new Set());
+  const [layoutVersion, setLayoutVersion] = useState<number>(1);
+  const [preserveDrag, setPreserveDrag] = useState<boolean>(true);
+  const prevPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+
   const [selectedDetail, setSelectedDetail] = useState<IntentDetail | null>(null);
-  const [showLegend, setShowLegend] = useState<boolean>(true);
   const [autoPoll, setAutoPoll] = useState<boolean>(false);
   const [targetMilestone, setTargetMilestone] = useState<string>('M3');
+  const [autopilotMode, setAutopilotMode] = useState<'planner' | 'static'>('planner');
+  const [menuOpen, setMenuOpen] = useState<boolean>(false);
+  const [goalModalOpen, setGoalModalOpen] = useState<boolean>(false);
+  const [newIntentId, setNewIntentId] = useState<string>('');
+  const [newIntentTitle, setNewIntentTitle] = useState<string>('');
+  const [newIntentGoal, setNewIntentGoal] = useState<string>('');
+  const [newIntentDomain, setNewIntentDomain] = useState<string>('D0');
+
   const [canMessage, setCanMessage] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [toast, setToast] = useState<string>('');
   const toastTimer = useRef<number | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -68,18 +250,32 @@ function AyinForgeApp() {
     toastTimer.current = window.setTimeout(() => setToast(''), 2600);
   }, []);
 
-  const fetchIntentDetail = useCallback(async (intentId: string) => {
-    try {
-      const res = await app.callServerTool({
-        name: 'forge_ui_intent_detail',
-        arguments: { intent_id: intentId },
-      });
-      const detail = res.structuredContent as IntentDetail | undefined;
-      if (detail?.id) setSelectedDetail(detail);
-    } catch (err) {
-      notify(`加载详情失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }, [notify]);
+  // Close custom dropdown when clicking outside
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as globalThis.Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  const fetchIntentDetail = useCallback(
+    async (intentId: string) => {
+      try {
+        const res = await app.callServerTool({
+          name: 'forge_ui_intent_detail',
+          arguments: { intent_id: intentId },
+        });
+        const detail = res.structuredContent as IntentDetail | undefined;
+        if (detail?.id) setSelectedDetail(detail);
+      } catch (err) {
+        notify(`加载详情失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [notify],
+  );
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -90,6 +286,10 @@ function AyinForgeApp() {
       const sc = res.structuredContent as ForgeSnapshot | undefined;
       if (sc && Array.isArray(sc.domains)) {
         setSnapshot(sc);
+        if (sc.autopilot?.target_milestone) setTargetMilestone(sc.autopilot.target_milestone);
+        if (sc.autopilot?.mode === 'static' || sc.autopilot?.mode === 'planner') {
+          setAutopilotMode(sc.autopilot.mode);
+        }
       }
     } catch (err) {
       notify(`刷新失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -103,9 +303,7 @@ function AyinForgeApp() {
       const sc = result.structuredContent as ForgeSnapshot | undefined;
       if (sc && Array.isArray(sc.domains)) {
         setSnapshot(sc);
-        if (sc.selected_intent_id) {
-          void fetchIntentDetail(sc.selected_intent_id);
-        }
+        if (sc.selected_intent_id) void fetchIntentDetail(sc.selected_intent_id);
       }
     };
 
@@ -131,9 +329,7 @@ function AyinForgeApp() {
         setCanMessage(Boolean(caps && 'message' in caps && caps.message));
         await fetchSnapshot();
       } catch (err) {
-        if (alive) {
-          setBootError(err instanceof Error ? err.message : String(err));
-        }
+        if (alive) setBootError(err instanceof Error ? err.message : String(err));
       }
     })();
 
@@ -159,15 +355,15 @@ function AyinForgeApp() {
     try {
       const res = await app.callServerTool({
         name: 'forge_ui_autopilot_start',
-        arguments: { target_milestone: targetMilestone, max_parallel: 2 },
+        arguments: { target_milestone: targetMilestone, mode: autopilotMode, max_parallel: 2 },
       });
       const sc = res.structuredContent as ForgeSnapshot | undefined;
       if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
-      notify(`已启动 ARTEX 自动推进 → 目标 ${targetMilestone}`);
+      notify(`已启动 ARTEX 自主编排（${autopilotMode === 'planner' ? '自组织规划' : '静态DAG'} → ${targetMilestone}）`);
     } catch (err) {
       notify(`启动失败: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [notify, targetMilestone]);
+  }, [autopilotMode, notify, targetMilestone]);
 
   const stopAutopilot = useCallback(async () => {
     try {
@@ -177,11 +373,46 @@ function AyinForgeApp() {
       });
       const sc = res.structuredContent as ForgeSnapshot | undefined;
       if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
-      notify('已发送暂停指令（停止派发新意图，等待在途工蜂收尾）');
+      notify('已发送暂停指令：停止派发新意图，等待在途工蜂收尾');
     } catch (err) {
       notify(`暂停失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, [notify]);
+
+  const submitNewGoal = useCallback(async () => {
+    const id = newIntentId.trim() || `RFC-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+    const title = newIntentTitle.trim();
+    const goal = newIntentGoal.trim() || title;
+    if (!title) {
+      notify('请输入意图标题');
+      return;
+    }
+    try {
+      const res = await app.callServerTool({
+        name: 'forge_ui_submit_goal',
+        arguments: {
+          intent_id: id,
+          title,
+          goal,
+          domain_id: newIntentDomain,
+          milestone: targetMilestone,
+          worker_kind: 'codex',
+          priority: 8,
+        },
+      });
+      const sc = res.structuredContent as ForgeSnapshot | undefined;
+      if (sc && Array.isArray(sc.domains)) setSnapshot(sc);
+      setGoalModalOpen(false);
+      setNewIntentId('');
+      setNewIntentTitle('');
+      setNewIntentGoal('');
+      prevPositionsRef.current.clear();
+      setLayoutVersion((v) => v + 1);
+      notify(`已注入新意图 ${id}`);
+    } catch (err) {
+      notify(`注入失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [newIntentDomain, newIntentGoal, newIntentId, newIntentTitle, notify, targetMilestone]);
 
   const openWorkspaceFile = useCallback(
     async (relOrAbs: string) => {
@@ -212,6 +443,8 @@ function AyinForgeApp() {
         const sc = res.structuredContent as { detail?: IntentDetail; snapshot?: ForgeSnapshot } | undefined;
         if (sc?.snapshot) setSnapshot(sc.snapshot);
         if (sc?.detail) setSelectedDetail(sc.detail);
+        prevPositionsRef.current.clear();
+        setLayoutVersion((v) => v + 1);
         notify(`${intentId} → ${STATUS_LABELS[status] ?? status}`);
       } catch (err) {
         notify(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -262,25 +495,64 @@ function AyinForgeApp() {
   );
 
   const exploreGraph = useMemo(
-    () => (snapshot ? buildExplorationGraph(snapshot, filterDomain) : { nodes: [], edges: [] }),
-    [snapshot, filterDomain],
+    () =>
+      snapshot
+        ? buildExplorationGraph(snapshot, {
+            filterDomain,
+            focusMode,
+            expandedMilestones,
+            prevPositions: prevPositionsRef.current,
+            preserveDrag,
+          })
+        : { nodes: [], edges: [] },
+    [snapshot, filterDomain, focusMode, expandedMilestones, preserveDrag, layoutVersion],
   );
 
   const domainGraph = useMemo(
-    () => (snapshot ? buildDomainCoverageGraph(snapshot) : { nodes: [], edges: [] }),
-    [snapshot],
+    () =>
+      snapshot
+        ? buildDomainCoverageGraph(snapshot, prevPositionsRef.current, preserveDrag)
+        : { nodes: [], edges: [] },
+    [snapshot, preserveDrag, layoutVersion],
   );
+
+  const handleRelayout = useCallback(() => {
+    prevPositionsRef.current.clear();
+    setPreserveDrag(false);
+    setLayoutVersion((v) => v + 1);
+    window.setTimeout(() => setPreserveDrag(true), 80);
+  }, []);
+
+  const handleToggleFocus = useCallback(() => {
+    prevPositionsRef.current.clear();
+    setFocusMode((f) => !f);
+    setLayoutVersion((v) => v + 1);
+  }, []);
 
   const onNodeClick = useCallback(
     (_: React.MouseEvent, node: Node<ForgeNodeData>) => {
       const data = node.data;
+      if (data.collapsible && data.milestoneId) {
+        const mid = data.milestoneId;
+        prevPositionsRef.current.clear();
+        setExpandedMilestones((prev) => {
+          const next = new Set(prev);
+          if (next.has(mid)) next.delete(mid);
+          else next.add(mid);
+          return next;
+        });
+        setLayoutVersion((v) => v + 1);
+        return;
+      }
       if (data.intentId) {
         void fetchIntentDetail(data.intentId);
         return;
       }
       if (data.kind === 'domain' && data.domainId) {
+        prevPositionsRef.current.clear();
         setFilterDomain(data.domainId);
         setTab('explore');
+        setLayoutVersion((v) => v + 1);
         notify(`已切换至探索链路并筛选 ${data.domainId}`);
       }
     },
@@ -297,7 +569,7 @@ function AyinForgeApp() {
   }
 
   if (!snapshot) {
-    return <div className="boot">正在加载 Ayin Forge 探索链路图...</div>;
+    return <div className="boot">正在加载 Ayin Forge 自组织图谱...</div>;
   }
 
   const s = snapshot.summary;
@@ -317,6 +589,7 @@ function AyinForgeApp() {
           <span className="pill ok">已验 {s.verified}/{s.total_intents}</span>
           {s.running > 0 && <span className="pill run">施工中 {s.running}</span>}
           {s.ready > 0 && <span className="pill warn">就绪 {s.ready}</span>}
+          {s.blocked > 0 && <span className="pill err">阻塞 {s.blocked}</span>}
         </div>
 
         <div className="header-right">
@@ -347,48 +620,75 @@ function AyinForgeApp() {
             </button>
           </div>
 
-          <select
-            className="target-select"
-            value={targetMilestone}
-            onChange={(e) => setTargetMilestone(e.target.value)}
-            title="选择自动推进目标里程碑"
-          >
-            <option value="M2">目标 M2</option>
-            <option value="M3">目标 M3</option>
-            <option value="M4">目标 M4</option>
-            <option value="M5">目标 M5</option>
-          </select>
-
-          {isAutopilotRunning ? (
+          <div className="dropdown-wrap" ref={dropdownRef}>
             <button
               type="button"
-              className="icon-btn warn"
-              onClick={() => void stopAutopilot()}
-              title="暂停自动编排（不再派发新意图）"
+              className="icon-btn"
+              onClick={() => setMenuOpen((o) => !o)}
+              aria-expanded={menuOpen}
             >
+              <span style={{ fontFamily: 'var(--mono)' }}>
+                {targetMilestone} · {autopilotMode === 'planner' ? '自组织' : '静态'}
+              </span>
+              <ChevronDown size={12} />
+            </button>
+            {menuOpen && (
+              <div className="dropdown-menu">
+                <div className="dropdown-group-label">推进目标里程碑</div>
+                {(['M2', 'M3', 'M4', 'M5'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`dropdown-item${targetMilestone === m ? ' selected' : ''}`}
+                    onClick={() => {
+                      setTargetMilestone(m);
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <span>目标 {m}</span>
+                    {targetMilestone === m && <Check size={13} />}
+                  </button>
+                ))}
+                <div className="dropdown-divider" />
+                <div className="dropdown-group-label">编排模式</div>
+                <button
+                  type="button"
+                  className={`dropdown-item${autopilotMode === 'planner' ? ' selected' : ''}`}
+                  onClick={() => {
+                    setAutopilotMode('planner');
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span>ARTEX 自组织（含 Planner）</span>
+                  {autopilotMode === 'planner' && <Check size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className={`dropdown-item${autopilotMode === 'static' ? ' selected' : ''}`}
+                  onClick={() => {
+                    setAutopilotMode('static');
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span>确定性执行（仅 DAG）</span>
+                  {autopilotMode === 'static' && <Check size={13} />}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {isAutopilotRunning ? (
+            <button type="button" className="icon-btn warn" onClick={() => void stopAutopilot()}>
               <Pause size={12} />
               暂停推进
             </button>
           ) : (
-            <button
-              type="button"
-              className="icon-btn primary"
-              onClick={() => void startAutopilot()}
-              title="启动 ARTEX 自主编排闭环（自动派发、验收、合入并解锁下游）"
-            >
+            <button type="button" className="icon-btn primary" onClick={() => void startAutopilot()}>
               <Play size={12} />
               自动推进
             </button>
           )}
 
-          <button
-            type="button"
-            className={`icon-btn${autoPoll || isAutopilotRunning ? ' active' : ''}`}
-            onClick={() => setAutoPoll((v) => !v)}
-            title="每 4 秒自动刷新状态"
-          >
-            {autoPoll || isAutopilotRunning ? '实时' : '轮询'}
-          </button>
           <button
             type="button"
             className="icon-btn"
@@ -400,120 +700,67 @@ function AyinForgeApp() {
         </div>
       </div>
 
-      {snapshot.autopilot && (
-        <div className="autopilot-ticker">
-          <div className="autopilot-ticker-left">
-            {isAutopilotRunning && <span className="live-dot" />}
-            <span className={`pill${isAutopilotRunning ? ' run' : snapshot.autopilot.status === 'completed' ? ' ok' : ''}`}>
-              Autopilot: {snapshot.autopilot.status} → {snapshot.autopilot.target_milestone}
-            </span>
-            <span>{snapshot.autopilot.last_event || '待机中'}</span>
-          </div>
-          <span className="pill mono">并发≤{snapshot.autopilot.max_parallel} · 重试≤{snapshot.autopilot.max_retries}</span>
+      <div className="sub-strip">
+        <div className="sub-strip-left">
+          {isAutopilotRunning && <span className="live-dot" />}
+          <span
+            className={`pill${isAutopilotRunning ? ' run' : snapshot.autopilot?.status === 'completed' ? ' ok' : ''}`}
+          >
+            {snapshot.autopilot?.status ?? 'idle'} → {snapshot.autopilot?.target_milestone ?? targetMilestone}
+          </span>
+          <span className="ticker-text" title={snapshot.autopilot?.last_event ?? ''}>
+            {snapshot.autopilot?.last_event || '待机中，点击「自动推进」启动 ARTEX 自主编排'}
+          </span>
         </div>
-      )}
+
+        {tab === 'explore' && (
+          <div className="filter-strip">
+            <button
+              type="button"
+              className={`dom-pill${filterDomain === null ? ' active' : ''}`}
+              onClick={() => {
+                prevPositionsRef.current.clear();
+                setFilterDomain(null);
+                setLayoutVersion((v) => v + 1);
+              }}
+            >
+              全部
+            </button>
+            {snapshot.domains.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                className={`dom-pill${filterDomain === d.id ? ' active' : ''}`}
+                onClick={() => {
+                  prevPositionsRef.current.clear();
+                  setFilterDomain(filterDomain === d.id ? null : d.id);
+                  setLayoutVersion((v) => v + 1);
+                }}
+                title={`${d.name} (${d.counts.verified}/${d.counts.total})`}
+              >
+                {d.code}
+                <span style={{ opacity: 0.65 }}>{d.counts.verified}/{d.counts.total}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       {tab !== 'feed' ? (
         <div className="canvas-stage">
           <ReactFlowProvider>
-            <ReactFlow
-              key={tab}
-              nodes={tab === 'explore' ? exploreGraph.nodes : domainGraph.nodes}
-              edges={tab === 'explore' ? exploreGraph.edges : domainGraph.edges}
-              nodeTypes={NODE_TYPES}
+            <FlowCanvas
+              tab={tab}
+              computedNodes={tab === 'explore' ? exploreGraph.nodes : domainGraph.nodes}
+              computedEdges={tab === 'explore' ? exploreGraph.edges : domainGraph.edges}
+              layoutVersion={layoutVersion}
+              focusMode={focusMode}
+              onToggleFocus={handleToggleFocus}
+              onRelayout={handleRelayout}
+              onOpenNewGoal={() => setGoalModalOpen(true)}
+              onNodePosChange={(id, pos) => prevPositionsRef.current.set(id, pos)}
               onNodeClick={onNodeClick}
-              fitView
-              fitViewOptions={{ padding: 0.16, maxZoom: 1 }}
-              minZoom={0.25}
-              maxZoom={1.7}
-              nodesDraggable={false}
-              nodesConnectable={false}
-              proOptions={{ hideAttribution: true }}
-            >
-              <Background
-                variant={BackgroundVariant.Dots}
-                gap={20}
-                size={1.2}
-                color="var(--dot-color)"
-              />
-              <Controls showInteractive={false} position="bottom-left" />
-              <MiniMap
-                position="bottom-right"
-                nodeColor={minimapNodeColor}
-                maskColor="rgba(15, 23, 42, 0.35)"
-                pannable
-                zoomable
-              />
-
-              {tab === 'explore' && (
-                <Panel position="top-left">
-                  {showLegend ? (
-                    <div className="legend-panel">
-                      <div className="legend-row">
-                        <span className="legend-item">
-                          <span className="legend-dot" style={{ background: '#64748b' }}><Flag size={9} /></span>起点
-                        </span>
-                        <span className="legend-item">
-                          <span className="legend-dot" style={{ background: '#10b981' }}><Target size={9} /></span>目标
-                        </span>
-                        <span className="legend-item">
-                          <span className="legend-dot" style={{ background: '#3b82f6' }}><Compass size={9} /></span>意图
-                        </span>
-                        <span className="legend-item">
-                          <span className="legend-dot" style={{ background: '#f59e0b' }}><FlaskConical size={9} /></span>事实
-                        </span>
-                        <span className="legend-item">
-                          <span className="legend-dot" style={{ background: '#14b8a6' }}><ShieldCheck size={9} /></span>证明
-                        </span>
-                        <button
-                          type="button"
-                          className="dom-pill"
-                          onClick={() => setShowLegend(false)}
-                          title="收起图例"
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                      <div className="legend-row">
-                        <span className="legend-item"><span className="legend-line" style={{ background: '#10b981' }} />派生</span>
-                        <span className="legend-item"><span className="legend-line" style={{ background: '#6366f1' }} />依赖</span>
-                        <span className="legend-item"><span className="legend-line" style={{ background: '#f59e0b' }} />产出/证明</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <button type="button" className="icon-btn" onClick={() => setShowLegend(true)}>
-                      图例
-                    </button>
-                  )}
-                </Panel>
-              )}
-
-              {tab === 'explore' && (
-                <Panel position="top-right">
-                  <div className="domain-filter-panel">
-                    <button
-                      type="button"
-                      className={`dom-pill${filterDomain === null ? ' active' : ''}`}
-                      onClick={() => setFilterDomain(null)}
-                    >
-                      全部
-                    </button>
-                    {snapshot.domains.map((d) => (
-                      <button
-                        key={d.id}
-                        type="button"
-                        className={`dom-pill${filterDomain === d.id ? ' active' : ''}`}
-                        onClick={() => setFilterDomain(filterDomain === d.id ? null : d.id)}
-                        title={`${d.name} (${d.counts.verified}/${d.counts.total})`}
-                      >
-                        {d.code}
-                        <span style={{ opacity: 0.65 }}>{d.counts.verified}/{d.counts.total}</span>
-                      </button>
-                    ))}
-                  </div>
-                </Panel>
-              )}
-            </ReactFlow>
+            />
           </ReactFlowProvider>
 
           {selectedDetail && (
@@ -523,6 +770,9 @@ function AyinForgeApp() {
                   <div className="chip-row" style={{ marginBottom: 6 }}>
                     <span className="pill mono">{selectedDetail.id}</span>
                     <span className="pill mono">{selectedDetail.domain_id}</span>
+                    {selectedDetail.priority && (
+                      <span className="forge-prio-pill">P{selectedDetail.priority}</span>
+                    )}
                     <span className={`status-chip st-${selectedDetail.status}`}>
                       <span className="status-chip-dot" />
                       {STATUS_LABELS[selectedDetail.status] ?? selectedDetail.status}
@@ -530,11 +780,7 @@ function AyinForgeApp() {
                   </div>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>{selectedDetail.title}</div>
                 </div>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  onClick={() => setSelectedDetail(null)}
-                >
+                <button type="button" className="icon-btn" onClick={() => setSelectedDetail(null)}>
                   <X size={13} />
                 </button>
               </div>
@@ -556,18 +802,21 @@ function AyinForgeApp() {
 
                 <div className="chip-row">
                   <span className="pill mono">worker: {selectedDetail.worker_kind}</span>
-                  {selectedDetail.base_commit && (
-                    <span className="pill mono">base: {selectedDetail.base_commit}</span>
-                  )}
-                  {selectedDetail.head_commit && (
-                    <span className="pill mono">head: {selectedDetail.head_commit}</span>
-                  )}
+                  {selectedDetail.base_commit && <span className="pill mono">base: {selectedDetail.base_commit}</span>}
+                  {selectedDetail.head_commit && <span className="pill mono">head: {selectedDetail.head_commit}</span>}
                 </div>
 
                 {selectedDetail.summary_fact && (
                   <div className="info-card">
                     <div className="section-label">压缩结论</div>
                     <div style={{ fontSize: 12, color: 'var(--fg-1)' }}>{selectedDetail.summary_fact}</div>
+                  </div>
+                )}
+
+                {selectedDetail.last_error && (
+                  <div className="info-card" style={{ borderColor: 'var(--err)' }}>
+                    <div className="section-label" style={{ color: 'var(--err)' }}>最近报错</div>
+                    <pre className="log-pre">{selectedDetail.last_error}</pre>
                   </div>
                 )}
 
@@ -587,12 +836,7 @@ function AyinForgeApp() {
                     <div className="section-label">关联文件（点击侧边打开）</div>
                     <div className="chip-row">
                       {selectedDetail.files_touched.map((f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          className="file-chip"
-                          onClick={() => void openWorkspaceFile(f)}
-                        >
+                        <button key={f} type="button" className="file-chip" onClick={() => void openWorkspaceFile(f)}>
                           <FileCode2 size={11} />
                           {f}
                         </button>
@@ -664,7 +908,7 @@ function AyinForgeApp() {
             }}
           >
             <input
-              className="search-input"
+              className="field-input"
               type="search"
               placeholder="FTS5 跨工蜂检索：输入关键词（如 CAS / Authelia / idempotency / M1）..."
               value={searchQuery}
@@ -744,6 +988,54 @@ function AyinForgeApp() {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {goalModalOpen && (
+        <div className="modal-backdrop" onClick={() => setGoalModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong>注入新开发 / 自维护意图（归属 {targetMilestone}）</strong>
+              <button type="button" className="icon-btn" onClick={() => setGoalModalOpen(false)}>
+                <X size={12} />
+              </button>
+            </div>
+            <div className="chip-row">
+              {snapshot.domains.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  className={`dom-pill${newIntentDomain === d.id ? ' active' : ''}`}
+                  onClick={() => setNewIntentDomain(d.id)}
+                >
+                  {d.code} · {d.name}
+                </button>
+              ))}
+            </div>
+            <input
+              className="field-input"
+              placeholder="可选编号（留空自动生成 RFC-XXXX）"
+              value={newIntentId}
+              onChange={(e) => setNewIntentId(e.target.value)}
+            />
+            <input
+              className="field-input"
+              placeholder="意图标题（如：修复微信桥接哈希漂移）"
+              value={newIntentTitle}
+              onChange={(e) => setNewIntentTitle(e.target.value)}
+            />
+            <textarea
+              className="field-textarea"
+              rows={3}
+              placeholder="具体目标与验收边界..."
+              value={newIntentGoal}
+              onChange={(e) => setNewIntentGoal(e.target.value)}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="icon-btn" onClick={() => setGoalModalOpen(false)}>取消</button>
+              <button type="button" className="icon-btn primary" onClick={() => void submitNewGoal()}>注入到画布</button>
             </div>
           </div>
         </div>
