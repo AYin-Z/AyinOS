@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "handoff_id": "sample",
+  "session_id": "sample",
+  "old_executor": "sample",
+  "new_executor": "sample",
+  "old_epoch": 0,
+  "new_epoch": 0,
+  "phase": "quiescing",
+  "inflight_actions": [],
+  "subprocesses": [],
+  "dirty_files": []
+}

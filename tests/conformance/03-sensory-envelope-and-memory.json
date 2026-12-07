@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "space_id": "sample",
+  "event_id": "018f0000-0000-7000-8000-000000000001",
+  "event_type": "env.user.synthetic",
+  "source": {
+    "source_instance": "sample",
+    "reset_epoch": 0,
+    "source_key": "sample",
+    "source_version": "sample"
+  },
+  "occurred_at": "2026-01-01T00:00:00Z",
+  "received_at": "2026-01-01T00:00:00Z",
+  "committed_at": "2026-01-01T00:00:00Z",
+  "privacy_tier": "sample",
+  "modality": "sample",
+  "blobs": []
+}

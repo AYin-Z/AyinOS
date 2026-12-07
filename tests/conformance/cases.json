@@ -1,0 +1,14 @@
+[
+ {"id":"first","kind":"submission","existing":"","incoming":"hash-a","expected":"created"},
+ {"id":"duplicate","kind":"submission","existing":"hash-a","incoming":"hash-a","expected":"reused"},
+ {"id":"different-payload","kind":"submission","existing":"hash-a","incoming":"hash-b","expected":"conflict"},
+ {"id":"late-correction","kind":"correction","target":"v1","versions":["v1","v2"],"expected":"appended"},
+ {"id":"missing-target","kind":"correction","target":"v0","versions":["v1","v2"],"expected":"unknown_target"},
+ {"id":"reference","kind":"receipt","level":"reference_received","bytes":false,"local":false,"independent":false,"expected":"reference_received"},
+ {"id":"bytes","kind":"receipt","level":"bytes_verified","bytes":true,"local":false,"independent":false,"expected":"bytes_verified"},
+ {"id":"durable","kind":"receipt","level":"local_durable","bytes":true,"local":true,"independent":false,"expected":"local_durable"},
+ {"id":"independent","kind":"receipt","level":"independent_replica_verified","bytes":true,"local":true,"independent":true,"expected":"independent_replica_verified"},
+ {"id":"false-independent","kind":"receipt","level":"independent_replica_verified","bytes":true,"local":true,"independent":false,"expected":"insufficient_evidence"},
+ {"id":"stale-restore","kind":"watermark","snapshot":3,"latest":5,"applied":3,"expected":"blocked"},
+ {"id":"current-restore","kind":"watermark","snapshot":3,"latest":5,"applied":5,"expected":"open"}
+]

@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "action_id": "sample",
+  "business_key": "sample",
+  "parameter_hash": "sample",
+  "principal": {
+    "principal_id": "sample",
+    "actor_type": "human",
+    "source_class": "sample"
+  },
+  "authorization_version": "sample",
+  "task_epoch": 0,
+  "budget_reservation": {
+    "amount": 0,
+    "unit": "sample"
+  },
+  "approval": {
+    "level": "L0",
+    "decision": "pending",
+    "policy_version": "sample"
+  },
+  "dispatch_state": "pending",
+  "acceptance": {
+    "state": "pending"
+  }
+}
