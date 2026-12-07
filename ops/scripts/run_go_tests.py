@@ -52,6 +52,10 @@ def main() -> int:
     env.setdefault("GOCACHE", "/tmp/ayinos-go-cache")
 
     modules = discover_go_modules(ROOT, only=args.module or None)
+    missing = sorted(set(args.module) - {mod.relative_to(ROOT).as_posix() for mod in modules})
+    if missing:
+        print(f"FAIL: unknown Go module path(s): {', '.join(missing)}", file=sys.stderr)
+        return 1
     if not modules:
         print("FAIL: no Go modules found under packages/, adapters/, or tests/", file=sys.stderr)
         return 1

@@ -7,10 +7,10 @@ import (
 )
 
 type Case struct {
-	ID, Kind, Existing, Incoming, Target, Level string
-	Versions                                    []string
-	Bytes, Local, Independent                   bool
-	Snapshot, Latest, Applied                   int
+	ID, Kind, Existing, Incoming, Target, Level, Expected string
+	Versions                                              []string
+	Bytes, Local, Independent                             bool
+	Snapshot, Latest, Applied                             int
 }
 
 func classify(c Case) string {

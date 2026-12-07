@@ -133,6 +133,18 @@ func TestDrillChild(t *testing.T) {
 		fmt.Println("FENCED")
 		_, err = os.Stdin.Read(command[:])
 		check(t, err)
+	case "restore-crash":
+		if len(os.Args) != 9 {
+			t.Fatal("restore-crash requires backup, target, revocations and interruption point")
+		}
+		check(t, restoreFiles(t.Context(), os.Args[5], os.Args[6], os.Args[7], func(point string) {
+			if point == os.Args[8] {
+				fmt.Println("interrupt", point)
+				check(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+				select {}
+			}
+		}))
+		t.Fatal("restore returned without interruption")
 	case "restore":
 		if len(os.Args) != 8 {
 			t.Fatal("restore requires backup, target and revocation paths")

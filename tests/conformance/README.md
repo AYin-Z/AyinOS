@@ -1,5 +1,7 @@
 # 合成契约一致性样例
 
-在仓库根目录运行 `python3 ops/scripts/check_repo.py`；需要 Python 的 `jsonschema`（支持 Draft 2020-12）和 Go。可用 `GO` 指定编译器。门禁校验四份冻结 Schema 与对应合成结构样例、`cases.json` 中的预期分类及 Go/Python 的独立结果，再检查脱敏、Markdown 本地链接与规范索引一致性。
+在仓库根目录运行 `python3 ops/scripts/check_repo.py`；需要 Python 的 `jsonschema`（支持 Draft 2020-12）和 Go。可用 `GO` 指定编译器。门禁校验四份冻结 Schema 与对应合成结构样例、`cases.json` 中的预期分类及 Go/Python 参考分类器的独立结果。它也运行生产 Go API 对照测试，再检查脱敏、Markdown 本地链接与规范索引一致性。
 
 样例覆盖同键重放与异载荷、针对历史版本的迟到纠错、四档原件回执及缺失证据、恢复时最新撤销水位。回执布尔值是合成证据，并非实际存储或独立故障域证明；恢复样例也不证明生产备份可恢复。Schema 检查只覆盖结构，不替代事务、授权与跨介质运行时验收。脱敏检查为启发式，文档新鲜度检查限于规范索引及本样例说明，均不能证明全面无误。
+
+生产对照将同一批样例中的提交交给 Axis `Prepare`，将纠错及原件回执交给 Strata。独立副本样例用合成故障域登记验证回执准入。恢复水位当前没有生产 API，由参考样例和[恢复演练](../resilience/README.md)覆盖。

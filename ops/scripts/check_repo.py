@@ -19,7 +19,8 @@ except ImportError:
 
 def check_schema() -> None:
     schemas = sorted((ROOT / "docs/specs").glob("*.schema.json"))
-    assert len(schemas) == 4, "expected four frozen schemas"
+    if len(schemas) != 4:
+        raise ValueError("expected four frozen schemas")
     for path in schemas:
         schema = json.loads(path.read_text())
         jsonschema.Draft202012Validator.check_schema(schema)
@@ -30,15 +31,19 @@ def check_schema() -> None:
 def check_conformance() -> None:
     cases = json.loads((ROOT / "tests/conformance/cases.json").read_text())
     expected = {case["id"]: case["expected"] for case in cases}
-    assert len(expected) == len(cases), "duplicate case IDs"
+    if len(expected) != len(cases):
+        raise ValueError("duplicate case IDs")
     python = json.loads(subprocess.check_output([sys.executable, "tests/conformance/runner.py"], text=True))
     go = os.environ.get("GO", "go")
     if Path("/snap/go/current/bin/go").exists() and go == "go":
         go = "/snap/go/current/bin/go"
     env = dict(os.environ, GOCACHE=os.environ.get("GOCACHE", "/tmp/ayinos-go-cache"))
     actual = json.loads(subprocess.check_output([go, "run", "tests/conformance/main.go"], text=True, env=env))
-    assert python == expected, f"Python mismatch: {python} != {expected}"
-    assert actual == expected, f"Go mismatch: {actual} != {expected}"
+    if python != expected:
+        raise ValueError(f"Python mismatch: {python} != {expected}")
+    if actual != expected:
+        raise ValueError(f"Go mismatch: {actual} != {expected}")
+    subprocess.run([go, "test", "-count=1", "./..."], cwd=ROOT / "tests/conformance", env=env, check=True)
 
 
 def files() -> list[Path]:
@@ -66,7 +71,8 @@ def check_redaction(paths: list[Path]) -> None:
                     continue
                 if addr.is_global:
                     failures.append(f"{path.relative_to(ROOT)}:{n}: public IP")
-    assert not failures, "\n".join(failures)
+    if failures:
+        raise ValueError("\n".join(failures))
 
 
 def check_links(paths: list[Path]) -> None:
@@ -84,17 +90,21 @@ def check_links(paths: list[Path]) -> None:
             candidate = path.parent / unquote(parts.path)
             if parts.path and not candidate.exists():
                 failures.append(f"{path.relative_to(ROOT)}: {target}")
-    assert not failures, "\n".join(failures)
+    if failures:
+        raise ValueError("\n".join(failures))
 
 
 def check_docs() -> None:
     index = (ROOT / "docs/specs/README.md").read_text()
     for schema in (ROOT / "docs/specs").glob("*.schema.json"):
-        assert schema.name in index and schema.name.replace(".schema.json", ".md") in index, f"spec index missing {schema.name}"
+        if schema.name not in index or schema.name.replace(".schema.json", ".md") not in index:
+            raise ValueError(f"spec index missing {schema.name}")
     for name in ("docs/project/status.md", "CHANGELOG.md", "tests/conformance/README.md"):
-        assert (ROOT / name).is_file(), f"missing {name}"
+        if not (ROOT / name).is_file():
+            raise ValueError(f"missing {name}")
     readme = (ROOT / "tests/conformance/README.md").read_text()
-    assert "check_repo.py" in readme and "cases.json" in readme, "conformance documentation is stale"
+    if "check_repo.py" not in readme or "cases.json" not in readme:
+        raise ValueError("conformance documentation is stale")
 
 
 def main() -> int:
