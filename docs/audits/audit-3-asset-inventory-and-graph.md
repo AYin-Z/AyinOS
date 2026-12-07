@@ -161,7 +161,7 @@
 | 分类域 | 外部平台 / 生态 | 交互方向与能力范围 | 宿主机承载服务 / 接口（实测） | 隐私 / 出口与风险注记 |
 |---|---|---|---|---|
 | **即时通讯与社交通道** | **飞书（Feishu）** | 双向对话交互、流式卡片回复、个人 Beta 作用域桥接、自检通知 | `hermes-gateway`、`hermes-feishu-card`、`ayin-personal-beta` | 耦合于 Hermes Gateway（Audit-1 重点解耦对象） |
-| | **微信（WeChat 个人归档）** | 单向只读全账号持续采集（979 会话 / 149 万+消息，原件留 PC1 `E:\`）、两会话受控 MemOS 桥接、6 个只读 MCP 查询工具 | PC1 `Ayin-WeChat-TwoConversations` + `/srv/apps/ayin-wechat` + `integration--ayin-wechat-memos.timer` | **Tier-0 极高敏私有数据**；全账号模型处理已关闭，每日估算预算预留 ¥1 |
+| | **微信（WeChat 个人归档）** | 单向只读全账号持续采集（979 会话 / 149 万+消息，原件留 PC1 `E:\`）、两会话受控 MemOS 桥接、6 个只读 MCP 查询工具 | PC1 `Ayin-WeChat-TwoConversations` + `/srv/apps/ayin-wechat` + `integration--ayin-wechat-memos.timer` | **Tier-0 极高敏私有数据**；全账号模型处理已关闭，每日估算预算预留 ¥1。**【2026-12-07 批注】**：个人微信双向/主动接入纳入远期专项研究（见 `strategic-horizons.md`），**明确不加入一期工程建设** |
 | | **微信（iLink 机器人）** | 班级管理系统双向长轮询对话与主动事务通知 | `class-mansys-ilink`、`class-mansys-channel-notify` | 面向班级业务作用域，独立于个人归档 |
 | | **QQ（NapCat）** | 双向消息网关（白名单约束） | Docker `napcat`（host 网络）+ `hermes-gateway` | 原路径回退保留；需防账号风控 |
 | | **知乎（Zhihu）** | 经反检测浏览器发布文章/回答 + 4 个只读检索/热榜 MCP 工具 | `zhihu-publish` + `camofox` + Hermes MCP（`zhihu-*`） | 涉及外部内容发布，需人工验收门禁 |

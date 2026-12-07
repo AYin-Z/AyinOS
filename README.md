@@ -59,6 +59,8 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 - **真实硬件与现役环境基线（脱敏）**：[docs/project/environment-baseline.md](docs/project/environment-baseline.md)
 - **架构总纲（V3 草案 · 三张清晰拓扑图）**：[docs/architecture/overview.md](docs/architecture/overview.md)
 - **现役资产收敛矩阵**：[docs/architecture/consolidation-map.md](docs/architecture/consolidation-map.md)
+- **远期战略构想与预留边界**：[docs/architecture/strategic-horizons.md](docs/architecture/strategic-horizons.md)
+- **施工域划分、高自动脚手架与文档保鲜规范**：[docs/engineering/work-domains-and-scaffolding.md](docs/engineering/work-domains-and-scaffolding.md)
 - **2026 社区与商业竞品调研**：[docs/architecture/market-research-2026.md](docs/architecture/market-research-2026.md)
 - **2026 前沿记忆与轻量可观测性专题调研**：[docs/architecture/memory-and-observability-frontier-2026.md](docs/architecture/memory-and-observability-frontier-2026.md)
 - **架构决策记录（ADR）**：[docs/adr/README.md](docs/adr/README.md)
@@ -69,7 +71,8 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 | 目录 | 职责 | 状态 |
 |---|---|---|
 | `docs/project/` | 立项章程、唯一进度交接表（`status.md`）、真实环境基线 | 现役维护 |
-| `docs/architecture/` | V3 架构总纲、现役系统收敛路线图、竞品与前沿技术调研 | 现役维护 |
+| `docs/architecture/` | V3 架构总纲、现役系统收敛路线图、远期战略边界与前沿技术调研 | 现役维护 |
+| `docs/engineering/` | 六大施工域划分、检查点自治施工脚手架与文档保鲜门禁规范 | 现役维护 |
 | `docs/audits/` | 严格只读、脱敏的宿主机与存量系统实证审计归档 | 已完成 Phase 0.5 |
 | `docs/adr/` | 不可推翻或需显式替代的编号架构决策记录（ADR） | 现役维护 |
 | `docs/specs/` | 核心协议契约、Feature Card 规范与 Ops Surface 接口定义 | 规范起草区 |

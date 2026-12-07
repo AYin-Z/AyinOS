@@ -61,8 +61,9 @@ AyinOS 不是从一张白纸开始的全新单体 App，而是在 `ayin-server`�
   - **规划 / 架构 / 验收 Agent**（Antigravity / Gemini）：需求对齐、架构把关、ADR/Spec 审定、独立复审与任务拆解；
   - **主力实现 / 审计 Agent**（本机 `codex exec`）：核心实现、契约测试、代码审计与受控验证；
   - **轻量快工 Agent**（本机 `dsh`）：小范围精确改动、只读调研与结构化整理。
-- **Worktree 隔离与提交流程**：
-  - 并行施工统一在隔离 Git Worktree（`/home/ayin/Worktrees/AyinOS/<task-slug>`）执行并在 `/srv/ops/inventory/worktrees/` 登记，严禁多 Agent 无锁并发写同一工作树；
+- **Worktree 隔离、施工域与提交流程**：
+  - 并行开发遵循 [work-domains-and-scaffolding.md](docs/engineering/work-domains-and-scaffolding.md) 定义的六大施工域（`D0–D5`）与检查点自治脚手架规范；并行施工统一在隔离 Git Worktree（`/home/ayin/Worktrees/AyinOS/<domain>-<slug>`）执行并在 `/srv/ops/inventory/worktrees/` 登记，严禁多 Agent 无锁并发写同一工作树；
+  - 严禁在仓库内堆砌大量碎片过程报告 Markdown（中间过程 trace 走本地不入 Git 的 `.local-state/` 账本），同时每次改动公开契约、边界或状态必须同步更新对应 `docs/`、`status.md` 与 `CHANGELOG.md`（时间精确到秒级 `YYYY-MM-DD HH:MM:SS +08:00`），避免多 Agent 读到落后文档；
   - 每批完整改进独立提交，遵循 `type(scope): subject`（`feat/fix/docs/refactor/test/chore/adr/spec`），合入 `main` 前须过测试与独立复审。
 - **语言级底线**（继承 `project-standards/CODE_RULES.md`）：禁止空 `catch` 块；TypeScript 禁止 `any` 且过 `typecheck`；Python 函数带完整类型标注；Go 严禁忽略 `error`；所有业务代码禁止硬编码密钥/令牌。
 

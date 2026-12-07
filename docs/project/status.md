@@ -55,5 +55,15 @@
 ## 4. 下一阶段路线（Phase 1）
 
 1. 完成 **OD-05（单入口交互与微内核栈）**、**ADR-0005（记忆与观测）** 与 **ADR-0006（个人资产图与盲区核销）** 拍板；
-2. 冻结 **AyinOS V3 现实落地架构总图** 与 **分波次减熵/解耦施工计划（Wave 0 止血 → Wave 1 依赖剥离 → Wave 2 控制面与记忆切流）**；
-3. 起草 `docs/specs/` 核心协议规范并启动最小闭环开发。
+2. 执行 `AGENTS.md 1.1` 规定的**前项目散落组件归拢台账**，并冻结 **AyinOS V3 架构总图**、**六大施工域与轻量施工脚手架**（[work-domains-and-scaffolding.md](../engineering/work-domains-and-scaffolding.md)）及分波次减熵计划（Wave 0 止血 → Wave 1 依赖剥离 → Wave 2 控制面与记忆切流）；
+3. 起草 `docs/specs/` 核心协议规范并启动检查点自治开发。
+
+## 5. 远期专题候选（明确不纳入 Phase 1）
+
+以下构想已完整记录于 [strategic-horizons.md](../architecture/strategic-horizons.md)，一期仅保留极轻接口/字段预留，不拉入首期施工范围：
+- 个人微信双向/主动接入专项研究（一期保持 `ayin-wechat` 只读归档不动）；
+- 服务与项目双层注册自动投影；
+- 从用户态向不可变定制 Linux 镜像 / AI-Native OS 的三阶下沉演进；
+- 家人/朋友共享生活域、受托代维域与跨 AyinOS 实例联邦协作；
+- 基于单一数据源的多维图谱 / 多层透视图交互式架构可视化看板；
+- 前沿领域研究定期吸收雷达（Frontier Research Radar → L2 代表大会 → RSI）。
