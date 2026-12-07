@@ -1,6 +1,8 @@
 # 离线业务状态页
 
-`OpenStatus` 返回一个只读 HTTP handler。向它请求 `GET /status?action=<业务动作键>`，即可查看任务状态、引用事件与版本、审批人、模拟回执及验收人。页面根据 axis 已提交的决策与交付记录渲染，从 lens 取得不透明的检索动作 ID，回读账本引用，用动作摘要核对版本并在渲染前重新裁决来源谱系。
+`OpenStatus` 返回一个只读 HTTP handler。向它请求 `GET /status?action=<业务动作键>`，即可查看任务状态、引用事件与版本、审批人、模拟回执及验收人。页面根据 axis 已提交的决策与交付记录渲染，从 Axis 的权威绑定回读前序检索回执，并核对所绑定的引用摘要。渲染前重新裁决来源谱系。缺少权威绑定时返回 503。
+
+`PrepareReference` 在同一个 Axis 事务提交动作、预算预留与引用绑定。Lens 记录只包含两个动作 ID，可在写入失败或数据库丢失后用 `ReplayReferenceTrace` 按准备动作 ID 补写。状态页可以在 Lens 缺失时打开。
 
 从仓库根目录执行 `python3 ops/scripts/run_go_tests.py --module packages/web` 可重放完整示例。测试在临时目录内建立账本和 CAS，用进程内 HTTP 请求读取页面。模拟租户按 UTC 自然月给每条新消息预留一次最终回复额度；额度耗尽后保留本地消息，ACK 的 ReplyReserved 为 false。离线测试中的已核验身份由夹具提供。
 

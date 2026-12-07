@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,7 +96,7 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	check(archive.Put(ctx, source, "timetable Tuesday"))
 	traces, err := lens.Open(path("lens"))
 	check(err)
-	defer traces.Close()
+	check(traces.Close())
 	owner := `["tenant","owner"]` // simulated trusted fixture identity, separate from message text
 	lookup := vessel.NewLookup(archive, run, "local", query, source.EventID)
 	routine, err := ledger.Prepare(ctx, axis.Action{Key: lookup.Key(), Hash: lookup.Intent(), Run: run, Principal: "local-worker", ActorType: "agent", Source: "offline", Authorization: "local-search", Policy: "v1", Level: "L1"})
@@ -105,6 +106,18 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	check(ledger.Dispatch(ctx, routine.Key, 0, routine.Authorization, lookup))
 	action, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, axis.Action{Key: task + "-publish", Run: run, Principal: owner, ActorType: "human", Source: "offline", Authorization: "local-receipt", Policy: "v1", Level: "L2", Amount: 1})
 	check(err)
+	stored, err := ledger.Get(ctx, action.Key)
+	check(err)
+	binding, err := ledger.GetReferenceBinding(ctx, action.ID)
+	check(err)
+	if stored.ID != action.ID || binding.QueryActionID != routine.ID || binding.Digest != action.Hash {
+		t.Fatalf("unbound action after Lens write failure: action=%+v binding=%+v", stored, binding)
+	}
+	retry, err := web.PrepareReference(ctx, ledger, archive, traces, routine.Key, action)
+	check(err)
+	if retry.ID != action.ID {
+		t.Fatalf("retry created a second action: %q, want %q", retry.ID, action.ID)
+	}
 	provider, err := vessel.Open(path("receipts"), action.Key)
 	check(err)
 	defer provider.Close()
@@ -137,7 +150,18 @@ func TestOfflineBusinessLoop(t *testing.T) {
 		t.Fatal("unsigned acceptance")
 	}
 	check(ledger.Accept(ctx, task, receipt, axis.AuthenticatedIdentity(owner, "human")))
-	status, err := web.OpenStatus(path("axis"), traces, archive)
+	traces, err = lens.Open(path("lens"))
+	check(err)
+	check(web.ReplayReferenceTrace(ctx, ledger, traces, action.ID))
+	check(web.ReplayReferenceTrace(ctx, ledger, traces, action.ID))
+	trace, err := traces.Get(ctx, action.ID)
+	check(err)
+	if trace.Reference != routine.ID || trace.Detail != "" {
+		t.Fatalf("trace carried archive metadata: %+v", trace)
+	}
+	check(traces.Close())
+	check(os.Remove(path("lens")))
+	status, err := web.OpenStatus(path("axis"), nil, archive)
 	check(err)
 	defer status.Close()
 	response := httptest.NewRecorder()
@@ -150,12 +174,6 @@ func TestOfflineBusinessLoop(t *testing.T) {
 			t.Errorf("missing %q in status", value)
 		}
 	}
-	trace, err := traces.Get(ctx, action.ID)
-	check(err)
-	if trace.Reference != routine.ID || trace.Detail != "" {
-		t.Fatalf("trace carried archive metadata: %+v", trace)
-	}
-
 	// A private correction must also close the exit for a previously rendered reference.
 	const marker = "SYNTHETIC_PRIVATE_CORRECTION"
 	source.EventID = "018f0000-0000-7000-8000-000000000003"
@@ -168,7 +186,7 @@ func TestOfflineBusinessLoop(t *testing.T) {
 	if response.Code != 503 || strings.Contains(response.Body.String(), marker) || strings.Contains(response.Body.String(), "revision-two") {
 		t.Fatalf("status exposed restricted lineage: %d %s", response.Code, response.Body.String())
 	}
-	if _, err = web.PrepareReference(ctx, ledger, archive, traces, routine.Key, action); !errors.Is(err, strata.ErrProjection) {
+	if _, err = web.PrepareReference(ctx, ledger, archive, nil, routine.Key, action); !errors.Is(err, strata.ErrProjection) {
 		t.Fatalf("restricted lineage reached reference preparation: %v", err)
 	}
 

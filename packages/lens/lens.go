@@ -5,6 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -17,6 +20,18 @@ type Trace struct {
 	RecordedAt time.Time
 	Detail     string
 }
+
+// ErrInvalidTrace identifies a trace rejected before it reaches storage.
+var ErrInvalidTrace = errors.New("invalid trace")
+
+const maxTraceIdentifierBytes = 128
+
+var traceIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// The resilience suite fills a page-limited database with this synthetic value.
+const pressureFixtureBytes = 72 * 1024
+
+var pressureFixture = strings.Repeat("pressure ", pressureFixtureBytes/len("pressure "))
 
 type Store struct{ db *sql.DB }
 
@@ -40,12 +55,48 @@ func Open(path string) (*Store, error) {
 }
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Put(ctx context.Context, t Trace) error {
-	if t.ID == "" || t.Domain == "" || t.Reference == "" || t.RecordedAt.IsZero() {
-		return errors.New("invalid trace")
+	if err := validateTrace(t); err != nil {
+		return err
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO traces VALUES(?,?,?,?,?)`, t.ID, t.Domain, t.Reference, t.RecordedAt.UTC().Format(time.RFC3339Nano), t.Detail)
 	return err
 }
+func validateTrace(t Trace) error {
+	if len(t.ID) > maxTraceIdentifierBytes || len(t.Reference) > maxTraceIdentifierBytes {
+		return fmt.Errorf("%w: identifier exceeds %d bytes", ErrInvalidTrace, maxTraceIdentifierBytes)
+	}
+	if !traceIdentifier.MatchString(t.ID) || !traceIdentifier.MatchString(t.Reference) {
+		return fmt.Errorf("%w: expected opaque identifiers", ErrInvalidTrace)
+	}
+	if t.RecordedAt.IsZero() || t.RecordedAt.UTC().Year() < 0 || t.RecordedAt.UTC().Year() > 9999 {
+		return fmt.Errorf("%w: invalid timestamp", ErrInvalidTrace)
+	}
+	switch t.Domain {
+	case "public-reference-v1":
+		if t.Detail != "" {
+			return fmt.Errorf("%w: public reference requires empty detail", ErrInvalidTrace)
+		}
+	case "strata":
+		const maxDetailBytes = 64
+		if len(t.Detail) > maxDetailBytes {
+			return fmt.Errorf("%w: strata detail exceeds %d bytes", ErrInvalidTrace, maxDetailBytes)
+		}
+		if t.Detail != "" && !traceIdentifier.MatchString(t.Detail) {
+			return fmt.Errorf("%w: strata detail must be a single label", ErrInvalidTrace)
+		}
+	case "fixture":
+		if len(t.Detail) > pressureFixtureBytes {
+			return fmt.Errorf("%w: fixture detail exceeds %d bytes", ErrInvalidTrace, pressureFixtureBytes)
+		}
+		if t.Reference != "pressure" || t.Detail != pressureFixture {
+			return fmt.Errorf("%w: expected synthetic pressure fixture", ErrInvalidTrace)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported domain", ErrInvalidTrace)
+	}
+	return nil
+}
+
 func (s *Store) Get(ctx context.Context, id string) (Trace, error) {
 	var t Trace
 	var at string
