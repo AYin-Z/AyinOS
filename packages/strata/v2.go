@@ -110,7 +110,7 @@ const activeEvent = notRevoked + ` AND NOT EXISTS (
 // QueryActive selects authorized candidates in a single SQLite snapshot. The
 // caller supplies already-authorized spaces and handles delivery-time rechecks.
 // Legacy results retain SchemaVersion 1.0 with local-only egress and low authority.
-func (s *Store) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV2, error) {
+func (s *Reader) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV2, error) {
 	if filter.Limit <= 0 || !validEgressRank(filter.MaxEgressRank) {
 		return nil, errors.New("invalid query limit or egress rank")
 	}

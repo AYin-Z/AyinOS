@@ -77,6 +77,8 @@ def main() -> None:
 
     approve = sub.add_parser("approve-candidate", help="Approve a protected-path candidate by explicit full SHA (interactive human TTY only)")
     approve.add_argument("intent_id")
+    approve.add_argument("--base-sha", help="Reviewed target base commit SHA")
+    approve.add_argument("--final-tree-sha", help="Reviewed final tree SHA")
     approve.add_argument("--sha", required=True, help="Explicit full candidate commit SHA")
     resolve = sub.add_parser("resolve-fact", help="Resolve an active blocker or hint")
     resolve.add_argument("fact_id")
@@ -167,6 +169,8 @@ def main() -> None:
                 store.approve_candidate(
                     args.intent_id,
                     args.sha,
+                    base_sha=args.base_sha,
+                    final_tree_sha=args.final_tree_sha,
                     approved_by=os_user,
                     approval_channel="cli",
                 ),

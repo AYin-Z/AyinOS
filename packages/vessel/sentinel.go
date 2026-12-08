@@ -3,6 +3,8 @@ package vessel
 import (
 	"context"
 	"errors"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -21,6 +23,7 @@ type SentinelMiddleware interface {
 type RunRankFence func(context.Context, string, func(EgressRank) error) error
 
 type Sentinel struct {
+	cassette   map[string]string
 	profile    string
 	ranks      RunRankFence
 	policy     *EgressPolicy
@@ -43,8 +46,24 @@ func NewSentinel(policy *EgressPolicy, profile string, middleware SentinelMiddle
 	return &Sentinel{profile: profile, ranks: ranks, policy: policy, middleware: middleware}, nil
 }
 
+// NewDemoSentinel replays synthetic POST bodies from a launcher-supplied
+// fixture. A demo instance has no network transport for any provider.
+func NewDemoSentinel(policy *EgressPolicy, ranks RunRankFence, cassette map[string]string) (*Sentinel, error) {
+	s, err := NewSentinel(policy, "demo", nil, ranks)
+	if err != nil {
+		return nil, err
+	}
+	s.cassette = maps.Clone(cassette)
+	return s, nil
+}
+
+var ErrMissingCassette = errors.New("missing cassette fixture or request entry")
+
 // DestinationClearance supplies the server-side ceiling used at token issuance.
 func (s *Sentinel) DestinationClearance(providerID string) (EgressRank, error) {
+	if s.profile == "demo" && providerID == "cassette" {
+		return T2Shareable, nil
+	}
 	p, ok := s.policy.providers[providerID]
 	if !ok || s.profile == "demo" || (s.profile == "private-bench" && !p.local && p.kind != "official_compliant_direct") {
 		return 0, errDestination
@@ -96,7 +115,11 @@ func (s *Sentinel) ValidateHotSwap(ctx context.Context, run, provider string) er
 // Client checks the initial send and every redirect at the transport boundary.
 // Direct transport has no environment proxy or caller-controlled dial hook.
 func (s *Sentinel) Client(run, provider string, dataRank EgressRank) *http.Client {
-	return &http.Client{Timeout: 10 * time.Second, Transport: &sentinelTransport{s, run, provider, dataRank, &http.Transport{DisableKeepAlives: true}},
+	t := &sentinelTransport{sentinel: s, run: run, provider: provider, dataRank: dataRank}
+	if s.profile != "demo" {
+		t.direct = &http.Transport{DisableKeepAlives: true}
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: t,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 || len(via) >= 10 || req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return errDestination
@@ -121,6 +144,9 @@ func (t *sentinelTransport) RoundTrip(req *http.Request) (resp *http.Response, e
 	}()
 	if !t.dataRank.valid() || req.URL == nil || req.URL.Opaque != "" || req.URL.Host == "" || (req.Host != "" && req.Host != req.URL.Host) {
 		return nil, errDestination
+	}
+	if t.sentinel.profile == "demo" {
+		return t.replay(req)
 	}
 	err = t.sentinel.ranks(req.Context(), t.run, func(rank EgressRank) error {
 		if !rank.valid() {
@@ -159,4 +185,42 @@ func (t *sentinelTransport) RoundTrip(req *http.Request) (resp *http.Response, e
 		return nil
 	})
 	return resp, err
+}
+
+// replay looks up the exact synthetic POST body. Only the final lookup and
+// response selection run inside the rank fence.
+func (t *sentinelTransport) replay(req *http.Request) (*http.Response, error) {
+	if t.provider != "cassette" || req.Method != http.MethodPost || req.URL.String() != "http://cassette/replay" {
+		return nil, errDestination
+	}
+	if req.Body == nil {
+		return nil, ErrMissingCassette
+	}
+	const maxBody = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(req.Body, maxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBody {
+		return nil, ErrMissingCassette
+	}
+	var reply string
+	err = t.sentinel.ranks(req.Context(), t.run, func(rank EgressRank) error {
+		if !rank.valid() {
+			return errDestination
+		}
+		if err := t.sentinel.checkRank(max(rank, t.dataRank), t.provider); err != nil {
+			return err
+		}
+		var ok bool
+		reply, ok = t.sentinel.cassette[string(body)]
+		if !ok {
+			return ErrMissingCassette
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply)), Request: req}, nil
 }

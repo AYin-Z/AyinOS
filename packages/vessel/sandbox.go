@@ -57,7 +57,13 @@ type S1Step struct {
 	Sentinel, MCP, Egress http.Handler
 }
 
+type S1SandboxOptions struct {
+	CgroupController         CgroupController
+	AllowPGIDFallbackForTest bool
+}
+
 type S1Sandbox struct {
+	options   S1SandboxOptions
 	admission sync.RWMutex
 	minEpoch  int64
 	floors    map[string]EgressRank
@@ -72,6 +78,13 @@ type S1Sandbox struct {
 // worktrees is a host-controlled directory containing only approved worktrees.
 // It must be distinct from service state, secrets, home and socket directories.
 func NewS1Sandbox(worktrees string, taint MountTaintRecorder) (*S1Sandbox, error) {
+	return NewS1SandboxWithOptions(worktrees, taint, S1SandboxOptions{})
+}
+
+func NewS1SandboxWithOptions(worktrees string, taint MountTaintRecorder, opts S1SandboxOptions) (*S1Sandbox, error) {
+	if opts.CgroupController == nil {
+		opts.CgroupController = linuxCgroupController{}
+	}
 	if taint == nil || !filepath.IsAbs(worktrees) {
 		return nil, errors.New("trusted worktree root and taint recorder required")
 	}
@@ -82,7 +95,7 @@ func NewS1Sandbox(worktrees string, taint MountTaintRecorder) (*S1Sandbox, error
 	if root == "/" {
 		return nil, errors.New("invalid worktree root")
 	}
-	return &S1Sandbox{worktrees: root, floors: make(map[string]EgressRank), taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
+	return &S1Sandbox{options: opts, worktrees: root, floors: make(map[string]EgressRank), taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
 }
 
 type S1Handle struct {
@@ -97,6 +110,9 @@ func (h *S1Handle) Wait() error {
 
 type sandboxProcess struct {
 	cgroup     string
+	controller CgroupController
+	groupMu    sync.Mutex
+	groupEmpty bool
 	run        string
 	egress     *genericEgress
 	cmd        *exec.Cmd
@@ -165,66 +181,129 @@ func (p *sandboxProcess) close() error {
 	return errors.Join(err, p.releaseCgroup(), os.RemoveAll(p.dir))
 }
 
-// Axis reserves /sys/fs/cgroup/ayinos/<step digest>/<lease>. Launch directly
-// into the lease cgroup when that subtree is delegated to this daemon.
-func (p *sandboxProcess) prepareCgroup(step S1Step) (*os.File, error) {
-	if step.LeaseID == "" {
-		return nil, nil
+// Prepare returns a directory FD for atomic CLONE_INTO_CGROUP placement on
+// Linux. Controllers without a kernel FD must implement attachment in Attach.
+type CgroupController interface {
+	Prepare(leaseID, path string) (*os.File, error)
+	Attach(path string, pid int) error
+	FreezeKillAndConfirmEmpty(ctx context.Context, path string) error
+}
+
+type linuxCgroupController struct{}
+
+const cgroupRoot = "/sys/fs/cgroup/ayinos"
+
+func (linuxCgroupController) Prepare(leaseID, path string) (_ *os.File, err error) {
+	if !identifier.MatchString(leaseID) || filepath.Base(path) != leaseID {
+		return nil, errors.New("invalid lease cgroup")
 	}
-	if !identifier.MatchString(step.LeaseID) {
-		return nil, errors.New("invalid lease id")
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(cgroupRoot, &fs); err != nil {
+		return nil, fmt.Errorf("delegated cgroup v2 required: %w", err)
 	}
-	root := "/sys/fs/cgroup/ayinos"
-	if _, err := os.Stat(filepath.Join(root, "cgroup.controllers")); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
+	const cgroup2SuperMagic = 0x63677270
+	if fs.Type != cgroup2SuperMagic {
+		return nil, errors.New("delegation is not a cgroup v2 filesystem")
 	}
-	parent := filepath.Join(root, fmt.Sprintf("%x", sha256.Sum256([]byte(step.ID))))
+	parent := filepath.Dir(path)
 	if err := os.Mkdir(parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		if errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) {
-			return nil, nil
+		return nil, err
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.Remove(path))
 		}
+	}()
+	for _, name := range []string{"cgroup.procs", "cgroup.freeze", "cgroup.kill"} {
+		f, err := os.OpenFile(filepath.Join(path, name), os.O_WRONLY, 0)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	}
+	empty, err := cgroupEvent(path, "populated 0")
+	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(parent, step.LeaseID)
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return nil, err
+	if !empty {
+		return nil, errors.New("lease cgroup not empty at launch")
 	}
-	p.cgroup = dir
-	return os.Open(dir)
+	return os.Open(path)
+}
+
+func (linuxCgroupController) Attach(path string, pid int) error {
+	return writeControl(path, "cgroup.procs", fmt.Sprint(pid))
+}
+
+func writeControl(path, name, value string) error {
+	f, err := os.OpenFile(filepath.Join(path, name), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(value)
+	return errors.Join(err, f.Close())
+}
+
+func cgroupEvent(path, event string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(path, "cgroup.events"))
+	if err != nil {
+		return false, err
+	}
+	for line := range strings.Lines(string(data)) {
+		if strings.TrimSpace(line) == event {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func waitCgroup(ctx context.Context, path, event string) error {
+	for {
+		match, err := cgroupEvent(path, event)
+		if err != nil || match {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for %s: %w", event, ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// Only retire the lease directory after the kernel confirms its subtree empty.
+func (linuxCgroupController) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
+	if err := writeControl(path, "cgroup.freeze", "1"); err != nil {
+		return err
+	}
+	freezeErr := waitCgroup(ctx, path, "frozen 1")
+	if err := writeControl(path, "cgroup.kill", "1"); err != nil {
+		return errors.Join(freezeErr, err)
+	}
+	if err := errors.Join(freezeErr, waitCgroup(ctx, path, "populated 0")); err != nil {
+		return err
+	}
+	return os.Remove(path)
 }
 
 func (p *sandboxProcess) releaseCgroup() error {
-	if p.cgroup == "" {
+	p.groupMu.Lock()
+	defer p.groupMu.Unlock()
+	if p.controller == nil || p.groupEmpty {
 		return nil
 	}
-	if err := p.waitCgroup("populated 0"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.controller.FreezeKillAndConfirmEmpty(ctx, p.cgroup); err != nil {
 		return err
 	}
-	if err := os.Remove(p.cgroup); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
+	p.groupEmpty = true
 	return nil
-}
-func (p *sandboxProcess) waitCgroup(event string) error {
-	if p.cgroup == "" {
-		return nil
-	}
-	deadline := time.Now().Add(time.Second)
-	for {
-		data, err := os.ReadFile(filepath.Join(p.cgroup, "cgroup.events"))
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(data), event+"\n") {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("cgroup failed to report %s", event)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 }
 
 func sandboxArgs(step S1Step, socketDir string) []string {
@@ -243,7 +322,7 @@ func sandboxArgs(step S1Step, socketDir string) []string {
 }
 
 func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
-	if !identifier.MatchString(step.ID) || !identifier.MatchString(step.Worktree) || len(step.Argv) == 0 {
+	if !identifier.MatchString(step.LeaseID) || !identifier.MatchString(step.ID) || !identifier.MatchString(step.Worktree) || len(step.Argv) == 0 {
 		return nil, errors.New("invalid step manifest")
 	}
 	mountRank := T0LocalOnly
@@ -317,27 +396,24 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	defer hold.Close()
 	p.cmd.ExtraFiles = []*os.File{tree, hold}
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	group, err := p.prepareCgroup(step)
+	p.cgroup = filepath.Join(cgroupRoot, fmt.Sprintf("%x", sha256.Sum256([]byte(step.ID))), step.LeaseID)
+	group, err := s.options.CgroupController.Prepare(step.LeaseID, p.cgroup)
 	if err != nil {
-		return nil, errors.Join(err, lifetime.Close(), p.close())
+		unavailable := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+		if !s.options.AllowPGIDFallbackForTest || !unavailable {
+			return nil, errors.Join(err, lifetime.Close(), p.close())
+		}
+	} else {
+		p.controller = s.options.CgroupController
 	}
 	if group != nil {
 		defer group.Close()
 		p.cmd.SysProcAttr.UseCgroupFD = true
 		p.cmd.SysProcAttr.CgroupFD = int(group.Fd())
 	}
-	// Kill the launcher group. bwrap's PID namespace and die-with-parent
-	// cover descendants that started their own process groups.
 	p.cmd.Cancel = func() error {
-		if p.cgroup != "" {
-			freeze := os.WriteFile(filepath.Join(p.cgroup, "cgroup.freeze"), []byte("1"), 0600)
-			if freeze == nil {
-				freeze = p.waitCgroup("frozen 1")
-			}
-			kill := os.WriteFile(filepath.Join(p.cgroup, "cgroup.kill"), []byte("1"), 0600)
-			if kill == nil {
-				return freeze
-			}
+		if p.controller != nil {
+			return p.releaseCgroup()
 		}
 		if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone
@@ -349,6 +425,15 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		return nil, errors.Join(err, lifetime.Close(), p.close())
 	}
 	s.active[step.ID] = p
+	var attachErr error
+	if p.controller != nil && group == nil {
+		attachErr = p.controller.Attach(p.cgroup, p.cmd.Process.Pid)
+		if attachErr != nil {
+			// Attachment failed. Terminate the unregistered launcher as well.
+			attachErr = errors.Join(attachErr, p.cmd.Process.Kill())
+			cancel()
+		}
+	}
 	for i, server := range p.servers {
 		listener := p.listeners[i]
 		p.serving.Go(func() {
@@ -359,8 +444,11 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	}
 	go func() {
 		runErr := p.cmd.Wait()
+		// The launcher may exit before descendants close the lifetime FD.
+		// Reap the entire lease before waiting for their descriptors.
+		groupErr := p.releaseCgroup()
 		_, drainErr := io.Copy(io.Discard, lifetime)
-		p.cleanupErr = errors.Join(drainErr, lifetime.Close(), p.close())
+		p.cleanupErr = errors.Join(groupErr, drainErr, lifetime.Close(), p.close())
 		p.err = errors.Join(runErr, p.cleanupErr)
 		s.mu.Lock()
 		if p.cleanupErr == nil {
@@ -369,6 +457,9 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		close(p.done)
 		s.mu.Unlock()
 	}()
+	if attachErr != nil {
+		return nil, attachErr
+	}
 	return &S1Handle{Taint: taint, process: p}, nil
 }
 
@@ -383,6 +474,9 @@ func (s *S1Sandbox) RevokeAndTerminate(stepID string) error {
 	}
 	s.mu.Unlock()
 	if p != nil {
+		if err := p.releaseCgroup(); err != nil {
+			return err
+		}
 		select {
 		case <-p.done:
 			if p.cleanupErr != nil {
@@ -391,8 +485,10 @@ func (s *S1Sandbox) RevokeAndTerminate(stepID string) error {
 					return errors.Join(p.cleanupErr, err)
 				}
 			}
-			if err := syscall.Kill(-p.cmd.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
-				return errors.New("process group termination unconfirmed")
+			if p.controller == nil {
+				if err := syscall.Kill(-p.cmd.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
+					return errors.New("process group termination unconfirmed")
+				}
 			}
 			s.mu.Lock()
 			if s.active[stepID] == p {
@@ -439,17 +535,16 @@ func (s *S1Sandbox) Promote(run string, rank EgressRank) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.floors[run] = max(s.floors[run], rank)
-	if rank < T0TrustedAPI {
+	if rank == T2Shareable {
 		return nil
 	}
+	var err error
 	for _, p := range s.active {
 		if p.run == run && p.egress != nil {
-			if err := p.egress.close(); err != nil {
-				return err
-			}
+			err = errors.Join(err, p.egress.close())
 		}
 	}
-	return nil
+	return err
 }
 
 type genericEgress struct {

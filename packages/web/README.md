@@ -4,7 +4,7 @@
 
 `ayinosd` 默认在 `127.0.0.1:8780` 提供首页、`GET /api/v1/health`、`GET /api/v1/profile` 与按当前会话列出事项 ID 的 `GET /api/v1/matters`。默认构建内置占位页，`cockpit_embed` 构建嵌入 `webdist/`，仓内含可独立构建的首页。
 
-已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。服务端在 PTY 签票和兑换时核对主体、活动 lease ID、writer epoch、grant epoch 与过期时间。
+已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。签票和兑换都复核会话主体、用途、Run、授权代次与时效。持有读取权限的观察者可兑换读票。写票另需在两次检查时均持有当前写锁和活动租约，接管后旧写票失效。
 
 ```json
 {"endpoint":"stream","matter_id":"m","run_id":"r","purpose":"events"}

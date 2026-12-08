@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -21,7 +22,8 @@ import (
 
 type application struct {
 	kernel               *axis.Kernel
-	user                 *strata.Store
+	user                 *strata.Reader
+	traces               *lens.Store
 	tokens               *vessel.TokenRegistry
 	sentinel             *vessel.Sentinel
 	sandbox              *vessel.S1Sandbox
@@ -59,25 +61,30 @@ func start(c config) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
-	storeDir := c.dir
-	if c.profile == axis.ProfilePrivateBench {
-		// Isolate archive, CAS and telemetry while preserving the launcher socket path.
-		dir, err := os.MkdirTemp("", "ayinos-private-bench-")
-		if err != nil {
-			return nil, err
-		}
-		storeDir = dir
+	if c.snapshotDir != "" && c.profile != axis.ProfilePrivateBench || c.cassette != "" && c.profile != axis.ProfileDemo {
+		return nil, errors.New("fixture conflicts with instance profile")
 	}
 	a := &application{runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 3)}
-	if c.profile == axis.ProfilePrivateBench {
-		a.closeStores = append(a.closeStores, func() error { return os.RemoveAll(storeDir) })
-	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, a.close())
 		}
 	}()
-	a.sentinel, err = vessel.NewSentinel(policy, string(c.profile), nil, a.withRunRank)
+	if c.profile == axis.ProfileDemo {
+		var fixture map[string]string
+		if c.cassette != "" {
+			data, err := os.ReadFile(c.cassette)
+			if err != nil {
+				return nil, fmt.Errorf("load cassette fixture: %w", err)
+			}
+			if err := json.Unmarshal(data, &fixture); err != nil {
+				return nil, fmt.Errorf("invalid cassette fixture: %w", err)
+			}
+		}
+		a.sentinel, err = vessel.NewDemoSentinel(policy, a.withRunRank, fixture)
+	} else {
+		a.sentinel, err = vessel.NewSentinel(policy, string(c.profile), nil, a.withRunRank)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -87,17 +94,34 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	a.closeStores = append(a.closeStores, a.kernel.Close)
-	var system *strata.Store
-	a.user, system, err = strata.OpenDual(storeDir)
-	if err != nil {
-		return nil, err
+	if c.profile == axis.ProfilePrivateBench {
+		a.user, err = strata.OpenSnapshot(c.snapshotDir, "user")
+		if err != nil {
+			return nil, err
+		}
+		a.closeStores = append(a.closeStores, a.user.Close)
+		system, err := strata.OpenSnapshot(c.snapshotDir, "system")
+		if err != nil {
+			return nil, err
+		}
+		a.closeStores = append(a.closeStores, system.Close)
+		a.traces, err = lens.OpenMemory()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		user, system, err := strata.OpenDual(c.dir)
+		if err != nil {
+			return nil, err
+		}
+		a.user = user.Reader
+		a.closeStores = append(a.closeStores, user.Close, system.Close)
+		a.traces, err = lens.Open(filepath.Join(c.dir, "lens.db"))
+		if err != nil {
+			return nil, err
+		}
 	}
-	a.closeStores = append(a.closeStores, a.user.Close, system.Close)
-	traces, err := lens.Open(filepath.Join(storeDir, "lens.db"))
-	if err != nil {
-		return nil, err
-	}
-	a.closeStores = append(a.closeStores, traces.Close)
+	a.closeStores = append(a.closeStores, a.traces.Close)
 	root, err := filepath.Abs(filepath.Join(c.dir, "worktrees"))
 	if err != nil {
 		return nil, err
@@ -114,7 +138,7 @@ func start(c config) (_ *application, err error) {
 			return nil, fmt.Errorf("expected private directory: %s", dir)
 		}
 	}
-	a.sandbox, err = vessel.NewS1Sandbox(root, mountRecorder{a.kernel})
+	a.sandbox, err = vessel.NewS1SandboxWithOptions(root, mountRecorder{a.kernel}, c.sandboxOptions)
 	if err != nil {
 		return nil, err
 	}

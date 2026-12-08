@@ -60,19 +60,31 @@ func OpenDSN(dsn string) (*Store, error) {
 	}
 	return openLocation(location)
 }
+
+// OpenMemory keeps both telemetry and SQLite temporary tables in memory.
+func OpenMemory() (*Store, error) {
+	return openDB(":memory:?_pragma=temp_store(MEMORY)&_pragma=foreign_keys(ON)", false)
+}
+
 func openLocation(location *url.URL) (*Store, error) {
 	options := location.Query()
 	options.Add("_pragma", "busy_timeout(5000)")
 	options.Add("_pragma", "synchronous(FULL)")
 	options.Add("_pragma", "foreign_keys(ON)")
 	location.RawQuery = options.Encode()
-	db, err := sql.Open("sqlite", location.String())
+	return openDB(location.String(), true)
+}
+
+func openDB(dsn string, persistent bool) (*Store, error) {
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := enableWAL(db); err != nil {
-		return nil, errors.Join(err, db.Close())
+	if persistent {
+		if err := enableWAL(db); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS traces(id TEXT PRIMARY KEY, domain TEXT NOT NULL, ref TEXT NOT NULL, recorded_at TEXT NOT NULL, detail TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS fault_incidents(service TEXT, kind TEXT, version TEXT, last INTEGER NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY(service,kind,version));

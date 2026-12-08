@@ -197,7 +197,7 @@ func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.T
 	if err != nil || run.MatterID != s.MatterID || run.State != "running" || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
 		return web.TicketIdentity{}, axis.ErrAccessDenied
 	}
-	if target.Endpoint == "pty" {
+	if target.Purpose == "pty.write" {
 		if err := a.kernel.CheckRunWriter(r.Context(), s.RunID, s.StepID, s.Subject, s.LeaseID, s.WriterEpoch); err != nil {
 			return web.TicketIdentity{}, err
 		}

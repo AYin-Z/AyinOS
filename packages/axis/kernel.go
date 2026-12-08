@@ -75,7 +75,7 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 		return nil, err
 	}
 	if opts.Profile == ProfilePrivateBench {
-		k.db, err = sql.Open("sqlite", ":memory:?_pragma=foreign_keys(ON)")
+		k.db, err = sql.Open("sqlite", ":memory:?_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)")
 		if err != nil {
 			return nil, errors.Join(err, k.lock.Close())
 		}

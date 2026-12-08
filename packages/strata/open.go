@@ -61,6 +61,46 @@ func OpenDual(dir string) (*Store, *Store, error) {
 	return user, system, nil
 }
 
+// OpenSnapshot accepts a launcher-provided, frozen and checkpointed archive.
+// immutable prevents SQLite from creating WAL/SHM sidecars on a read.
+func OpenSnapshot(dir, domain string) (*Reader, error) {
+	if dir == "" || (domain != "user" && domain != "system") {
+		return nil, errors.New("frozen Strata snapshot directory and domain required")
+	}
+	path, err := filepath.Abs(filepath.Join(dir, "strata-"+domain+".db"))
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("snapshot requires a regular database file")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); err == nil {
+			return nil, errors.New("snapshot must be offline and checkpointed")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	location := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1&_pragma=temp_store(MEMORY)&_pragma=query_only(ON)"}
+	db, err := sql.Open("sqlite", location.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	var stored string
+	if err := db.QueryRow("SELECT domain FROM archive_domain WHERE id=1").Scan(&stored); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if stored != domain {
+		return nil, errors.Join(ErrDomainMismatch, db.Close())
+	}
+	return &Reader{db: db}, nil
+}
+
 func checkDistinctDatabases(userPath, systemPath string) error {
 	system, err := os.Stat(systemPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -124,7 +164,7 @@ func Open(path, root, domain string) (*Store, error) {
 	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&filename); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return &Store{db: db, root: root, domain: domain, fencePath: filename + ".delivery.lock"}, nil
+	return &Store{Reader: &Reader{db: db, fencePath: filename + ".delivery.lock"}, root: root, domain: domain}, nil
 }
 
 func initialize(db *sql.DB, domain string) error {

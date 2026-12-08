@@ -52,9 +52,16 @@ type Envelope struct {
 	Blobs           []Blob `json:"blobs"`
 	CorrectsVersion string `json:"corrects_version,omitempty"`
 }
+
+// Reader exposes only the archive operations used for query and delivery.
+type Reader struct {
+	db        *sql.DB
+	fencePath string // empty only for a frozen snapshot
+}
+
 type Store struct {
-	db                      *sql.DB
-	root, domain, fencePath string
+	*Reader
+	root, domain string
 }
 type Record struct {
 	Envelope Envelope
@@ -65,8 +72,8 @@ var uuid7 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab]
 var hash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var ErrConflict = errors.New("immutable event conflict")
 
-func (s *Store) Close() error { return s.db.Close() }
-func validTime(v string) bool { _, err := time.Parse(time.RFC3339Nano, v); return err == nil }
+func (s *Reader) Close() error { return s.db.Close() }
+func validTime(v string) bool  { _, err := time.Parse(time.RFC3339Nano, v); return err == nil }
 func (s *Store) Put(ctx context.Context, e Envelope, text string) error {
 	if e.SchemaVersion != "1.0" || e.PrivacyTier == "" || !s.validEnvelope(e) {
 		return errors.New("invalid envelope")

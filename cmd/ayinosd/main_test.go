@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/lens"
 	"ayinos/strata"
 	"ayinos/vessel"
 )
@@ -36,6 +38,16 @@ func testConfig(t *testing.T, profile string) config {
 	c, err := parseArgs([]string{"--profile", profile, "--data-dir", dir, "--egress-policy", "../../registry/providers/egress-policy.yaml", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
 	requireOK(t, err)
 	return c
+}
+
+// Populate the eval fixture through an independent writable archive handle.
+func fixtureWriter(t *testing.T, a *application) *strata.Store {
+	t.Helper()
+	dir := filepath.Dir(a.runDir)
+	store, err := strata.Open(filepath.Join(dir, "strata-user.db"), filepath.Join(dir, "cas-user"), "user")
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, store.Close()) })
+	return store
 }
 
 func TestAssembly(t *testing.T) {
@@ -92,18 +104,19 @@ func TestAssembly(t *testing.T) {
 		AllowedTools:  map[string]struct{}{"strata.search": {}}, GrantEpoch: d.GrantEpoch, ExpiresAt: time.Now().Add(time.Minute)}
 	token, err := a.issueToken(ctx, "openai-official", scope)
 	requireOK(t, err)
+	archive := fixtureWriter(t, a)
 	put := func(i int, spaceID, text, source, version, corrects string, rank int) string {
 		t.Helper()
 		id := fmt.Sprintf("018f0000-0000-7000-8000-%012x", i)
 		const stamp = "2026-01-01T00:00:00Z"
 		e := strata.EnvelopeV2{SchemaVersion: "2.0", SpaceID: spaceID, EventID: id, EventType: "env.user.note", Source: strata.Source{Instance: "test", Key: source, Version: version}, OccurredAt: stamp, ReceivedAt: stamp, CommittedAt: stamp, EgressRank: rank, AuthorityRank: 50, Modality: "text", Blobs: []strata.Blob{}, CorrectsVersion: corrects}
-		requireOK(t, a.user.PutV2(ctx, e, "needle "+text))
+		requireOK(t, archive.PutV2(ctx, e, "needle "+text))
 		return id
 	}
 	put(1, space, "shareable", "shareable", "1", "", strata.EgressShareable)
 	put(2, space, "owner", "owner", "1", "", strata.EgressOwnerCloud)
 	dead := put(3, space, "revoked", "withdrawn", "1", "", strata.EgressShareable)
-	_, err = a.user.Revoke(ctx, space, dead, "withdrawn")
+	_, err = archive.Revoke(ctx, space, dead, "withdrawn")
 	requireOK(t, err)
 	put(4, space, "superseded", "history", "1", "", strata.EgressShareable)
 	put(5, space, "replacement", "history", "2", "1", strata.EgressLocalOnly)
@@ -250,6 +263,7 @@ func checkBrowserSurfaces(t *testing.T, a *application, scope vessel.TokenScope)
 func fixtureRun(t *testing.T) (*application, vessel.TokenScope) {
 	t.Helper()
 	c := testConfig(t, "eval")
+	c.sandboxOptions.AllowPGIDFallbackForTest = true
 	a, err := start(c)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, a.close()) })
@@ -279,7 +293,7 @@ func TestDeliveryVersionRace(t *testing.T) {
 			token, err := a.issueToken(ctx, "local-gpu", s)
 			requireOK(t, err)
 			event := fixtureEvent(1, 2)
-			requireOK(t, a.user.PutV2(ctx, event, "withheld"))
+			requireOK(t, fixtureWriter(t, a).PutV2(ctx, event, "withheld"))
 			queried, release := make(chan struct{}), make(chan struct{})
 			gateway, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{"strata.search": {Call: func(ctx context.Context, s vessel.TokenScope, raw json.RawMessage) (vessel.ToolResult, error) {
 				result, err := a.search(ctx, s, raw)
@@ -404,36 +418,63 @@ func TestPTYHandoff(t *testing.T) {
 	requireOK(t, err)
 	old, err := a.issueToken(ctx, "local-gpu", s)
 	requireOK(t, err)
-	mint := func(tok vessel.ScopedToken) int {
-		origin := "http://" + a.cockpit.Addr().String()
-		r, err := http.NewRequestWithContext(ctx, "POST", origin+"/api/v1/ws-ticket", strings.NewReader(`{"endpoint":"pty","matter_id":"m","run_id":"r","purpose":"pty.write"}`))
+	origin := "http://" + a.cockpit.Addr().String()
+	request := func(method, path, body string, tok vessel.ScopedToken) *http.Request {
+		r, err := http.NewRequestWithContext(ctx, method, origin+path, strings.NewReader(body))
 		requireOK(t, err)
 		r.Header.Set("Origin", origin)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.AddCookie(&http.Cookie{Name: "__Host-ayinos", Value: tok.JTI})
+		return r
+	}
+	mint := func(tok vessel.ScopedToken, purpose string, want int) string {
+		t.Helper()
+		r := request("POST", "/api/v1/ws-ticket", fmt.Sprintf(`{"endpoint":"pty","matter_id":"m","run_id":"r","purpose":%q}`, purpose), tok)
 		resp, err := http.DefaultClient.Do(r)
 		requireOK(t, err)
 		defer resp.Body.Close()
-		return resp.StatusCode
+		if resp.StatusCode != want {
+			t.Fatalf("mint %s as %s: HTTP %d, want %d", purpose, tok.Subject, resp.StatusCode, want)
+		}
+		if want != 200 {
+			return ""
+		}
+		var result struct{ Ticket string }
+		requireOK(t, json.NewDecoder(resp.Body).Decode(&result))
+		return result.Ticket
 	}
-	if mint(old) != 200 {
-		t.Fatal("lease holder cannot mint")
+	redeem := func(tok vessel.ScopedToken, ticket string, want int) {
+		t.Helper()
+		r := request("GET", "/api/v1/runs/r/pty?ticket="+ticket, "", tok)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		r.Header.Set("Sec-WebSocket-Key", "MDEyMzQ1Njc4OWFiY2RlZg==")
+		resp, err := http.DefaultClient.Do(r)
+		requireOK(t, err)
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("redeem as %s: HTTP %d, want %d", tok.Subject, resp.StatusCode, want)
+		}
 	}
+	pending := mint(old, "pty.write", 200)
 	s.WriterEpoch, err = a.kernel.AssignRunWriter(ctx, "r", "new-owner", lease.ID, s.WriterEpoch)
 	requireOK(t, err)
+	redeem(old, pending, 403)
+	mint(old, "pty.write", 403)
 	forged, err := a.issueToken(ctx, "local-gpu", s)
-	if err == nil && mint(forged) != 403 {
-		t.Fatal("old principal minted at new epoch")
-	}
-	if mint(old) != 403 {
-		t.Fatal("old session minted after handoff")
-	}
+	requireOK(t, err)
+	mint(forged, "pty.write", 403)
 	s.Subject = "new-owner"
 	next, err := a.issueToken(ctx, "local-gpu", s)
 	requireOK(t, err)
-	if mint(next) != 200 {
-		t.Fatal("new principal rejected")
-	}
+	redeem(next, mint(next, "pty.write", 200), 101)
+	s.Subject, s.LeaseID, s.WriterEpoch = "observer", "", 0
+	s.AllowedTools = map[string]struct{}{"cockpit.pty.read": {}}
+	reader, err := a.issueToken(ctx, "local-gpu", s)
+	requireOK(t, err)
+	redeem(reader, mint(reader, "pty.read", 200), 101)
+	mint(reader, "pty.write", 403)
 }
 
 func TestCrashSocketRestart(t *testing.T) {
@@ -471,29 +512,101 @@ func TestCrashSocketRestart(t *testing.T) {
 }
 
 func TestBenchIsolation(t *testing.T) {
+	ctx := t.Context()
+	c := testConfig(t, "private-bench")
+	if _, err := start(c); err == nil {
+		t.Fatal("bench accepted missing snapshot")
+	}
+	c.snapshotDir = t.TempDir()
+	user, system, err := strata.OpenDual(c.snapshotDir)
+	requireOK(t, err)
+	event := fixtureEvent(1, 3)
+	requireOK(t, user.PutV2(ctx, event, "private fixture"))
+	requireOK(t, user.Close())
+	requireOK(t, system.Close())
+	// Use a separate empty instance and temp directory, with a frozen input.
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	c := testConfig(t, "private-bench")
+	files := func(dir string) map[string][32]byte {
+		t.Helper()
+		out := make(map[string][32]byte)
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.Type().IsRegular() {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				out[path] = sha256.Sum256(data)
+			}
+			return nil
+		})
+		requireOK(t, err)
+		return out
+	}
+	frozen := files(c.snapshotDir)
 	a, err := start(c)
 	requireOK(t, err)
-	ephemeral, err := filepath.Glob(filepath.Join(tmp, "ayinos-private-bench-*"))
+	defer func() { requireOK(t, a.close()) }()
+	rows, err := a.user.QueryActive(ctx, strata.QueryFilter{SpaceIDs: []string{"fixture"}, MaxEgressRank: 3, Query: "private", Limit: 1})
 	requireOK(t, err)
-	if len(ephemeral) != 1 {
-		t.Fatal("missing isolated stores")
+	if len(rows) != 1 || rows[0].Text != "private fixture" {
+		t.Fatal("missing snapshot record")
 	}
-	entries, err := os.ReadDir(c.dir)
+	refs := []strata.VersionRef{{SpaceID: event.SpaceID, EventID: event.EventID, SourceKey: event.Source.Key, Version: event.Source.Version}}
+	requireOK(t, a.user.WithActiveVersions(ctx, refs, 3, func() error { return nil }))
+	requireOK(t, a.traces.Put(ctx, lens.Trace{ID: "bench", Domain: "strata", Reference: "test", Detail: "private", RecordedAt: time.Now()}))
+	trace, err := a.traces.Get(ctx, "bench")
 	requireOK(t, err)
-	if a.runDir != filepath.Join(c.dir, "run") {
-		t.Fatal("incorrect MCP socket path")
+	if trace.Detail != "private" || !reflect.DeepEqual(frozen, files(c.snapshotDir)) || len(files(c.dir)) != 0 || len(files(tmp)) != 0 {
+		t.Fatal("private-bench storage isolation failed")
 	}
-	for _, e := range entries {
-		if e.Name() != "run" && e.Name() != "worktrees" {
-			t.Fatal("bench database in configured instance", e.Name())
-		}
-	}
-	requireOK(t, a.close())
-	if _, err := os.Stat(ephemeral[0]); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("bench state survived")
+}
+
+func TestDemoOfflineCassette(t *testing.T) {
+	for _, supplied := range []bool{false, true} {
+		t.Run(fmt.Sprint(supplied), func(t *testing.T) {
+			c := testConfig(t, "demo")
+			if supplied {
+				c.cassette = filepath.Join(t.TempDir(), "demo.json")
+				requireOK(t, os.WriteFile(c.cassette, []byte(`{"prompt":"recorded response"}`), 0600))
+			}
+			a, err := start(c)
+			requireOK(t, err)
+			defer func() { requireOK(t, a.close()) }()
+			ctx := t.Context()
+			requireOK(t, a.kernel.CreateSpace(ctx, axis.Space{ID: "fixture", Kind: "project", MaxEgressRank: 0}))
+			requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: "m", SpaceID: "fixture", Title: "fixture", Domain: "user.task", MaxEgressRank: 0}))
+			requireOK(t, a.kernel.CreateRun(ctx, axis.RunInput{ID: "r", MatterID: "m", Strategy: "single_agent"}))
+			for _, p := range []string{"local-gpu", "deepseek-official", "bailian-official", "openai-official", "anthropic-official"} {
+				if err := a.sentinel.ValidateHotSwap(ctx, "r", p); err == nil {
+					t.Fatalf("demo accepted %s", p)
+				}
+				if _, err := a.sentinel.Client("r", p, 0).Post("http://cassette/replay", "text/plain", strings.NewReader("prompt")); err == nil || errors.Is(err, vessel.ErrMissingCassette) {
+					t.Fatalf("network provider %s: %v", p, err)
+				}
+			}
+			requireOK(t, a.sentinel.ValidateHotSwap(ctx, "r", "cassette"))
+			client := a.sentinel.Client("r", "cassette", 0)
+			for _, prompt := range []string{"prompt", "unrecorded"} {
+				resp, err := client.Post("http://cassette/replay", "text/plain", strings.NewReader(prompt))
+				if !supplied || prompt == "unrecorded" {
+					if !errors.Is(err, vessel.ErrMissingCassette) {
+						t.Fatalf("missing cassette: %v", err)
+					}
+					continue
+				}
+				requireOK(t, err)
+				data, err := io.ReadAll(resp.Body)
+				requireOK(t, err)
+				requireOK(t, resp.Body.Close())
+				if string(data) != "recorded response" {
+					t.Fatalf("replayed %q", data)
+				}
+			}
+		})
 	}
 }
 
@@ -505,17 +618,28 @@ func TestRunEgressPromotion(t *testing.T) {
 		}
 		t.Fatalf("Bubblewrap probe: %s: %v", out, err)
 	}
-	for _, rank := range []int{2, 3} {
+	for _, rank := range []int{1, 2, 3} {
 		t.Run(fmt.Sprint(rank), func(t *testing.T) {
 			a, s := fixtureRun(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			token, err := a.issueToken(ctx, "local-gpu", s)
 			requireOK(t, err)
-			requireOK(t, a.user.PutV2(ctx, fixtureEvent(1, rank), "classified-result"))
-			g, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{"strata.search": {Call: a.search}})
-			requireOK(t, err)
+			requireOK(t, fixtureWriter(t, a).PutV2(ctx, fixtureEvent(1, rank), "classified-result"))
 			drained := make(chan struct{})
+			g, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{"strata.search": {Call: func(ctx context.Context, scope vessel.TokenScope, args json.RawMessage) (vessel.ToolResult, error) {
+				result, err := a.search(ctx, scope, args)
+				if err != nil {
+					return result, err
+				}
+				select {
+				case <-drained:
+				default:
+					return vessel.ToolResult{}, errors.New("search data ready before egress handler drained")
+				}
+				return result, nil
+			}}})
+			requireOK(t, err)
 			proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(200)
 				// The first response is intentionally left outstanding at promotion.

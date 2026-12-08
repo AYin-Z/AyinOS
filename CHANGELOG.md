@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 17:00:18 +08:00`** 收口 `8fff29a` 审查余项。S1 要求 cgroup 清空证明，所有非公开秩均关闭通用出口。恢复 PTY 观察者读票，Forge 可核验显式批准三元组。私有盲评使用只读快照与内存遥测，demo 支持离线回放。Go 门禁默认强制执行可用的 Bubblewrap。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
+
 - **`2026-12-08 16:47:30 +08:00`** 修复 Sprint 1 审查的交付、S1 撤权与出口、预览隔离、PTY 租约、SQLite、实例恢复、Sentinel、Forge 审批及生产动词契约。加入实际 Bubblewrap 严格门禁与并发回归。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)
 
 - **`2026-12-08 16:24:06 +08:00`**：Sprint 1C 装配纯 Go 守护进程与 CLI、实时 grant epoch 和 S1 撤权围栏、双源 Web 骨架及经授权的 Strata MCP 检索。Forge 扩展策略加载器与 Sentinel 的审批保护。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)

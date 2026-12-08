@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -364,6 +365,63 @@ func requireUserNS(t *testing.T) {
 	t.Fatalf("unexpected bwrap probe failure: %v: %s", err, output)
 }
 
+// Model the kernel event independently from launcher exit. Revocation must
+// observe the event even after the process group and all sockets have closed.
+type testCgroup struct {
+	eventsDir string
+	pid       atomic.Int64
+	path      string
+}
+
+func (c *testCgroup) Prepare(leaseID, path string) (*os.File, error) {
+	if leaseID != "lease" || filepath.Base(path) != leaseID {
+		return nil, errors.New("wrong lease")
+	}
+	c.path = path
+	return nil, os.WriteFile(filepath.Join(c.eventsDir, "cgroup.events"), []byte("populated 1\n"), 0600)
+}
+func (c *testCgroup) Attach(path string, pid int) error {
+	if path != c.path || pid <= 0 {
+		return errors.New("wrong attachment")
+	}
+	c.pid.Store(int64(pid))
+	return nil
+}
+func (c *testCgroup) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
+	if path != c.path {
+		return errors.New("unattached")
+	}
+	if pid := c.pid.Swap(0); pid > 0 {
+		if err := syscall.Kill(-int(pid), syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+	}
+	return waitCgroup(ctx, c.eventsDir, "populated 0")
+}
+
+type unavailableCgroup struct{ testCgroup }
+
+func (*unavailableCgroup) Prepare(string, string) (*os.File, error) { return nil, os.ErrPermission }
+
+func TestS1RefusesUnavailableDelegation(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewS1SandboxWithOptions(root, epochTaint{}, S1SandboxOptions{CgroupController: &unavailableCgroup{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := S1Step{ID: "step", LeaseID: "lease", Worktree: "work", Argv: []string{"/usr/bin/true"}}
+	if h, err := s.Start(t.Context(), step); h != nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("start without delegation: %v", err)
+	}
+	step.LeaseID = ""
+	if h, err := s.Start(t.Context(), step); h != nil || err == nil {
+		t.Fatal("started without a lease")
+	}
+}
+
 func TestBubblewrapLoopbackAndRevocation(t *testing.T) {
 	requireUserNS(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
@@ -397,7 +455,8 @@ func TestBubblewrapLoopbackAndRevocation(t *testing.T) {
 	if err := os.Mkdir(work, 0700); err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewS1Sandbox(root, epochTaint{})
+	controller := &testCgroup{eventsDir: t.TempDir()}
+	s, err := NewS1SandboxWithOptions(root, epochTaint{}, S1SandboxOptions{CgroupController: controller})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +494,7 @@ else:
     os.wait()
 `
 	t.Setenv("VESSEL_FIXTURE_PRIVATE", "host-only")
-	step := S1Step{ID: "step", Worktree: "approved", MountMaxEgressRank: &rank, MCP: handler, Sentinel: handler, Egress: handler,
+	step := S1Step{ID: "step", LeaseID: "lease", Worktree: "approved", MountMaxEgressRank: &rank, MCP: handler, Sentinel: handler, Egress: handler,
 		Argv: []string{"/usr/bin/python3", "-c", script, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)}}
 	h, err := s.Start(ctx, step)
 	if err != nil {
@@ -474,7 +533,13 @@ else:
 	attempt := make(chan error, 1)
 	go func() { _, err := s.Start(ctx, stale); attempt <- err }()
 	s.mu.Unlock()
-	if err := <-revoked; err != nil {
+	if err := <-revoked; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("revocation without populated 0: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(controller.eventsDir, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeEpoch(1); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-attempt; err == nil {
@@ -653,7 +718,7 @@ func TestRevokeDuringMountReservation(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.Start(t.Context(), S1Step{ID: "pending", Worktree: "work", Argv: []string{"/usr/bin/true"}})
+		_, err := s.Start(t.Context(), S1Step{ID: "pending", LeaseID: "pending-lease", Worktree: "work", Argv: []string{"/usr/bin/true"}})
 		result <- err
 	}()
 	if r := <-entered; r != T0LocalOnly {

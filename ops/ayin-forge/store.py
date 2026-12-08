@@ -1329,12 +1329,17 @@ class ForgeStore:
         intent_id: str,
         candidate_sha: str,
         *,
+        base_sha: str | None = None,
+        final_tree_sha: str | None = None,
         approved_by: str = "",
         approval_channel: str = "",
     ) -> dict[str, Any]:
         sha = str(candidate_sha or "").strip()
         if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
             raise ValueError("Protected-path approval requires an explicit full candidate SHA")
+        for value in (base_sha, final_tree_sha):
+            if value is not None and not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
+                raise ValueError("Approval requires full base and tree SHAs when supplied")
         channel = str(approval_channel or "").strip().lower()
         if channel != "cli":
             raise ValueError("Protected-path approval requires the out-of-band human CLI channel ('cli')")
@@ -1347,17 +1352,20 @@ class ForgeStore:
             changed = conn.execute(
                 """UPDATE intents SET approved_candidate_sha=?, approved_base_sha=review_base_sha, approved_tree_sha=review_tree_sha, approved_by=?, approval_channel=?, approved_at=?,
                 pending_approval=0, status='verifying', updated_at=?
-                WHERE id=? AND status='awaiting_approval' AND candidate_sha=?""",
-                (sha, actor, channel, now, now, intent_id, sha),
-            ).rowcount
-            if not changed:
+                WHERE id=? AND status='awaiting_approval' AND candidate_sha=?
+                  AND review_base_sha=COALESCE(?, review_base_sha)
+                  AND review_tree_sha=COALESCE(?, review_tree_sha)
+                RETURNING approved_base_sha, approved_tree_sha""",
+                (sha, actor, channel, now, now, intent_id, sha, base_sha, final_tree_sha),
+            ).fetchone()
+            if changed is None:
                 raise ValueError("No matching candidate awaiting approval")
         self.record_fact(
             title=f"人工批准受保护路径候选 {intent_id}",
-            body=f"批准人 {actor}（渠道 {channel}）确认候选完整 SHA {sha}。",
+            body=f"批准人 {actor}（渠道 {channel}）确认候选 {sha}、目标基线 {changed[0]}、最终树 {changed[1]}。",
             fact_type="decision",
             intent_id=intent_id,
-            evidence_ref=f"approval:{channel}:{actor}:{sha}",
+            evidence_ref=f"approval:{channel}:{actor}:{sha}:{changed[0]}:{changed[1]}",
         )
         return self.get_intent_detail(intent_id)
 

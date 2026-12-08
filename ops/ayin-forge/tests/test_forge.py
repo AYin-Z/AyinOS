@@ -305,6 +305,21 @@ class ForgeIntegrationTests(unittest.TestCase):
                 "gate_id": "sh -c arbitrary", "scopes": ["business/a"]}]})
         self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], revision)
 
+    def test_explicit_approval_tuple(self) -> None:
+        self.goal("tuple", scopes=["packages/web"])
+        self.candidate("tuple", "packages/web/cockpit_v2.go", "package web\n")
+        self.assertFalse(self.integrate("tuple")[0])
+        review = self.store.get_intent_detail("tuple")
+        base, tree = review["review_base_sha"], review["review_tree_sha"]
+        for wrong_base, wrong_tree in [("0" * 40, tree), (base, "0" * 40)]:
+            with self.assertRaises(ValueError):
+                self.store.approve_candidate("tuple", review["candidate_sha"], base_sha=wrong_base,
+                                             final_tree_sha=wrong_tree, approved_by="owner", approval_channel="cli")
+        approved = self.store.approve_candidate("tuple", review["candidate_sha"], base_sha=base,
+                                                final_tree_sha=tree, approved_by="owner", approval_channel="cli")
+        self.assertEqual((approved["approved_candidate_sha"], approved["approved_base_sha"], approved["approved_tree_sha"]),
+                         (review["candidate_sha"], base, tree))
+
     def test_approval_expires_when_target_base_moves(self) -> None:
         self.goal("moved", scopes=["cmd/ayinosd"])
         self.candidate("moved", "cmd/ayinosd/authority.go", "package main\n")
@@ -716,7 +731,8 @@ class ForgeIntegrationTests(unittest.TestCase):
         try:
             tty_ok = subprocess.run(
                 [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path),
-                 "approve-candidate", "boundary", "--sha", detail["candidate_sha"]],
+                 "approve-candidate", "boundary", "--sha", detail["candidate_sha"],
+                 "--base-sha", detail["review_base_sha"], "--final-tree-sha", detail["review_tree_sha"]],
                 stdin=slave_fd, capture_output=True, text=True, check=False,
                 env={**os.environ, "USER": "spoofed_user"},
             )

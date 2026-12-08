@@ -10,10 +10,13 @@ import (
 	"syscall"
 
 	"ayinos/axis"
+	"ayinos/vessel"
 )
 
 type config struct {
 	profile                            axis.InstanceProfile
+	sandboxOptions                     vessel.S1SandboxOptions
+	snapshotDir, cassette              string
 	dir, policy, listen, previewListen string
 }
 
@@ -25,6 +28,8 @@ func parseArgs(args []string) (config, error) {
 	flags.StringVar(&c.policy, "egress-policy", "registry/providers/egress-policy.yaml", "Ring-0 policy path")
 	flags.StringVar(&c.listen, "listen", "127.0.0.1:8780", "Cockpit loopback address")
 	flags.StringVar(&c.previewListen, "preview-listen", "127.0.0.1:8781", "Preview loopback address")
+	flags.StringVar(&c.snapshotDir, "snapshot-dir", "", "frozen Strata snapshot directory for private-bench")
+	flags.StringVar(&c.cassette, "cassette", "", "offline synthetic response fixture for demo")
 	if err := flags.Parse(args); err != nil {
 		return c, err
 	}

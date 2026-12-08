@@ -45,11 +45,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run go vet and go test across all AyinOS Go modules")
     parser.add_argument("--no-race", action="store_true", help="Disable -race detector")
     parser.add_argument("--module", action="append", default=[], help="Specific module relative path (repeatable)")
+    parser.add_argument("--allow-skip-bwrap", action="store_true", help="Allow namespace tests to skip when Bubblewrap is unavailable")
     args = parser.parse_args()
 
     go_bin = find_go_binary()
     env = dict(os.environ)
     env.setdefault("GOCACHE", "/tmp/ayinos-go-cache")
+
+    if not args.allow_skip_bwrap and Path("/usr/bin/bwrap").exists():
+        env["AYINOS_REQUIRE_BWRAP"] = "1"
 
     modules = discover_go_modules(ROOT, only=args.module or None)
     missing = sorted(set(args.module) - {mod.relative_to(ROOT).as_posix() for mod in modules})
