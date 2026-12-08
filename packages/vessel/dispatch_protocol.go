@@ -85,18 +85,23 @@ const (
 	Failed        EventKind = "failed"
 )
 
+type ProcessIdentity struct{ PID, StartTicks int64 }
+
 type ExecutionEvent struct {
-	Kind        EventKind `json:"event_type"`
-	StepID      string    `json:"step_id,omitempty"`
-	RunID       string    `json:"run_id,omitempty"`
-	LeaseID     string    `json:"lease_id,omitempty"`
-	WriterEpoch int64     `json:"writer_epoch"`
-	DeltaText   string    `json:"delta_text,omitempty"`
-	ToolName    string    `json:"tool_name,omitempty"`
-	ActionKey   string    `json:"action_key,omitempty"`
-	Receipt     string    `json:"receipt,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
-	Turn        int       `json:"turn,omitempty"`
+	ExitConfirmed bool `json:"-"` // Host verified physical teardown for a terminal S1 event.
+	// Host evidence, never parsed from a worker event.
+	Process     *ProcessIdentity `json:"-"`
+	Kind        EventKind        `json:"event_type"`
+	StepID      string           `json:"step_id,omitempty"`
+	RunID       string           `json:"run_id,omitempty"`
+	LeaseID     string           `json:"lease_id,omitempty"`
+	WriterEpoch int64            `json:"writer_epoch"`
+	DeltaText   string           `json:"delta_text,omitempty"`
+	ToolName    string           `json:"tool_name,omitempty"`
+	ActionKey   string           `json:"action_key,omitempty"`
+	Receipt     string           `json:"receipt,omitempty"`
+	Reason      string           `json:"reason,omitempty"`
+	Turn        int              `json:"turn,omitempty"`
 }
 
 func (e ExecutionEvent) validate() error {
@@ -125,13 +130,33 @@ func ParseEvent(line []byte) (ExecutionEvent, error) {
 }
 
 // NDJSONSink serializes events already cleared for this destination.
-func NDJSONSink(w io.Writer) func(ExecutionEvent) error {
-	encoder := json.NewEncoder(w)
-	return func(e ExecutionEvent) error {
+func NDJSONSink(w io.Writer) func(context.Context, ExecutionEvent) error {
+	return func(ctx context.Context, e ExecutionEvent) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := e.validate(); err != nil {
 			return err
 		}
-		return encoder.Encode(e)
+		if _, ok := w.(*bytes.Buffer); ok {
+			return json.NewEncoder(w).Encode(e)
+		}
+		dw, ok := w.(interface{ SetWriteDeadline(time.Time) error })
+		if !ok {
+			return errors.New("event writer requires write deadlines")
+		}
+		// Use one cancellation clock. An independent socket timer could
+		// fire before the context records which deadline interrupted the run.
+		if err := dw.SetWriteDeadline(time.Time{}); err != nil {
+			return err
+		}
+		wake := make(chan error, 1)
+		stop := context.AfterFunc(ctx, func() { wake <- dw.SetWriteDeadline(time.Now()) })
+		err := json.NewEncoder(w).Encode(e)
+		if !stop() {
+			err = errors.Join(err, <-wake)
+		}
+		return errors.Join(context.Cause(ctx), ctx.Err(), err, dw.SetWriteDeadline(time.Time{}))
 	}
 }
 
@@ -140,7 +165,8 @@ type ProgressGate func(ctx context.Context, runID, spaceID, text string) (string
 type EventStream struct {
 	// Missing policy withholds all text. Policy errors stop the step.
 	Redact ProgressGate
-	Write  func(ExecutionEvent) error
+	// Write must return when ctx is canceled and join all delivery work.
+	Write func(context.Context, ExecutionEvent) error
 	// WithWriter holds the scheduler's live writer fence through delivery.
 	WithWriter func(ctx context.Context, runID string, epoch int64, deliver func() error) error
 }
@@ -164,20 +190,27 @@ func (s EventStream) emit(ctx context.Context, env DispatchEnvelope, e Execution
 			e.DeltaText = cleared
 		}
 	}
-	if s.WithWriter != nil {
-		return s.WithWriter(ctx, env.RunID, env.WriterEpoch, func() error { return s.Write(e) })
+	// Other activity (for example the model proxy) cannot extend a blocked write.
+	if env.ActivityIdleTimeout > 0 {
+		bounded, cancel := context.WithTimeoutCause(ctx, env.ActivityIdleTimeout, ErrActivityIdle)
+		defer cancel()
+		ctx = bounded
 	}
-	return s.Write(e)
+	if s.WithWriter != nil {
+		return s.WithWriter(ctx, env.RunID, env.WriterEpoch, func() error { return s.Write(ctx, e) })
+	}
+	return s.Write(ctx, e)
 }
 
-func (s EventStream) finish(ctx context.Context, env DispatchEnvelope, runErr error) error {
+func (s EventStream) finish(ctx context.Context, env DispatchEnvelope, runErr error, exited bool) error {
 	event := ExecutionEvent{Kind: Completed}
 	if runErr != nil {
 		event = ExecutionEvent{Kind: Failed, Reason: "step_failed"}
 	}
+	event.ExitConfirmed = exited
 	// The runner may have just honored cancellation. The terminal delivery
 	// still checks the live epoch before writing to the scheduler.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), env.ToolCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, env.ToolCallTimeout)
 	defer cancel()
 	return errors.Join(runErr, s.emit(ctx, env, event))
 }

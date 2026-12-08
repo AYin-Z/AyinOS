@@ -12,13 +12,29 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
 	"syscall"
 	"time"
 
 	"ayinos/axis"
 	"ayinos/vessel"
 )
+
+// A channel semaphore lets terminal event delivery abandon a queued CAS when
+// the stream deadline expires. Other control requests share the same order.
+type controlLock chan struct{}
+
+func (l controlLock) acquire(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (l controlLock) release() { <-l }
 
 type unixPeerKey struct{}
 
@@ -107,8 +123,11 @@ func (a *application) orchestration(w http.ResponseWriter, r *http.Request) {
 	// Order control requests with token issuance. Do not hold a token visit
 	// while advancing a writer epoch or draining that same token's deliveries.
 	if op == "attach" || op == "handoff" || op == "cancel" {
-		a.control.Lock()
-		defer a.control.Unlock()
+		if err := a.control.acquire(r.Context()); err != nil {
+			http.Error(w, "request canceled", http.StatusRequestTimeout)
+			return
+		}
+		defer a.control.release()
 	}
 	c, err := a.operator(r, op)
 	if err == nil && c.scope != nil {
@@ -117,44 +136,14 @@ func (a *application) orchestration(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(ctx)
 	}
 	var data any
-	send := func(v any) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(v); err != nil {
-			panic(http.ErrAbortHandler)
-		}
+	if err == nil && r.Method != http.MethodGet {
+		data, err = a.operation(r, c, op)
 	}
-	if err == nil && r.Method == http.MethodGet {
-		// Hold live authority through the read and bounded response delivery.
-		deliver := func() error {
-			result, err := a.operation(r, c, op)
-			if err != nil {
-				return err
-			}
-			if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
-				return err
-			}
-			send(result)
-			return nil
-		}
-		if c.scope == nil {
-			err = a.kernel.WithGrantEpoch(r.Context(), func(int64) error { return deliver() })
-		} else {
-			cookie, e := r.Cookie("__Host-ayinos")
-			if e != nil {
-				err = axis.ErrAccessDenied
-			} else {
-				visited := false
-				err = a.tokens.WithScope(r.Context(), cookie.Value, func(vessel.TokenScope) error { visited = true; return deliver() })
-				if !visited {
-					err = axis.ErrAccessDenied
-				}
-			}
-		}
+	if err == nil && (r.Method == http.MethodGet || op == "handoff") {
+		err = a.deliverOrchestration(w, r, c, op, data)
 		if err == nil {
 			return
 		}
-	} else if err == nil {
-		data, err = a.operation(r, c, op)
 	}
 	if err != nil {
 		code := http.StatusConflict
@@ -173,7 +162,82 @@ func (a *application) orchestration(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, code)
 		return
 	}
-	send(data)
+	sendOrchestrationJSON(w, data)
+}
+
+func sendOrchestrationJSON(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// Run the read projection (or reauthorize the previously assembled handoff)
+// and flush the last byte while both the session and IAM fences are held.
+func (a *application) deliverOrchestration(w http.ResponseWriter, r *http.Request, c caller, op string, data any) error {
+	controller := http.NewResponseController(w)
+	deliver := func(epoch int64) error {
+		if r.Method == http.MethodGet {
+			var e error
+			data, e = a.operation(r, c, op)
+			if e != nil {
+				return e
+			}
+		} else {
+			h := data.(handoffDelivery)
+			if h.grantEpoch != epoch {
+				return axis.ErrAccessDenied
+			}
+			spaces := []string{h.matter.SpaceID}
+			if h.sourceSpace != "" && h.sourceSpace != h.matter.SpaceID {
+				spaces = append(spaces, h.sourceSpace)
+			}
+			for _, space := range spaces {
+				d, e := a.kernel.EvaluateSpaceACL(r.Context(), axis.GrantKey{PrincipalID: c.subject, SpaceID: space, Role: "read_full"}, h.matter.MaxEgressRank)
+				if e != nil {
+					return e
+				}
+				if !d.Allowed || d.GrantEpoch != epoch {
+					return axis.ErrAccessDenied
+				}
+			}
+		}
+		deadline := time.Now().Add(time.Second)
+		if d, ok := r.Context().Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		if !time.Now().Before(deadline) || r.Context().Err() != nil {
+			return axis.ErrAccessDenied
+		}
+		if e := controller.SetWriteDeadline(deadline); e != nil {
+			return e
+		}
+		sendOrchestrationJSON(w, data)
+		if e := controller.Flush(); e != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil
+	}
+	if c.scope == nil {
+		return a.kernel.WithGrantEpoch(r.Context(), deliver)
+	}
+	cookie, err := r.Cookie("__Host-ayinos")
+	if err != nil {
+		return axis.ErrAccessDenied
+	}
+	visited := false
+	err = a.tokens.WithScope(r.Context(), cookie.Value, func(live vessel.TokenScope) error {
+		_, permitted := live.AllowedTools["cockpit."+op]
+		if !permitted || !live.HumanSession || live.Subject != c.subject || live.GrantEpoch != c.scope.GrantEpoch {
+			return axis.ErrAccessDenied
+		}
+		visited = true
+		return deliver(live.GrantEpoch)
+	})
+	if !visited {
+		return axis.ErrAccessDenied
+	}
+	return err
 }
 
 func (a *application) operation(r *http.Request, c caller, op string) (any, error) {
@@ -249,14 +313,24 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 			return nil, axis.ErrTransition
 		}
 		req := axis.AttachRequest{Actor: c.actor(), RunID: id, LeaseID: q.Lease, Summary: q.Summary, RefID: "override-" + rand.Text(), ExpectedWriterEpoch: q.Epoch}
-		if op == "handoff" {
-			return a.checkpoint(ctx, c, run, m, req)
+		lease, err := a.kernel.CheckpointLease(ctx, id, q.Lease)
+		if err != nil && !(errors.Is(err, sql.ErrNoRows) && q.Lease == "" && op == "attach") {
+			return nil, err
 		}
+		if op == "handoff" || lease.Kind == "subprocess" {
+			return a.checkpoint(ctx, c, run, m, req, lease, op == "handoff")
+		}
+		if pending, err := a.kernel.HasUnknownAction(ctx, id); err != nil {
+			return nil, err
+		} else if pending {
+			return nil, vessel.ErrUnknownAction
+		}
+		a.tokens.RevokeWorkers(id)
+		req.LeaseID, req.StoppedLeaseID = "", lease.ID
 		epoch, err := a.kernel.AttachHuman(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		a.tokens.RevokeWorkers(id)
 		a.previews.invalidate(id, axis.T0LocalOnly+1)
 		return map[string]any{"writer_epoch": epoch, "ref_id": req.RefID}, nil
 	default:
@@ -297,6 +371,27 @@ type runRequest struct {
 	Rank     *axis.EgressRank `json:"egress_rank"`
 	Repo     string           `json:"repo_path"`
 	Envoy    string           `json:"target_envoy"`
+}
+
+func (a *application) readRepository(ctx context.Context, c caller, repo string, rank axis.EgressRank) (axis.RepositoryBinding, error) {
+	source, ok := a.kernel.RepositorySource(repo)
+	if !ok || rank < source.MinEgressRank {
+		return axis.RepositoryBinding{}, axis.ErrAccessDenied
+	}
+	if c.scope != nil {
+		cap, ok := c.scope.AllowedSpaces[source.SourceSpaceID]
+		if !ok || axis.EgressRank(min(cap, c.scope.DestClearance)) < rank {
+			return axis.RepositoryBinding{}, axis.ErrAccessDenied
+		}
+	}
+	d, err := a.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: c.subject, SpaceID: source.SourceSpaceID, Role: "read_full"}, rank)
+	if err != nil {
+		return axis.RepositoryBinding{}, err
+	}
+	if !d.Allowed || c.scope != nil && d.GrantEpoch != c.scope.GrantEpoch {
+		return axis.RepositoryBinding{}, axis.ErrAccessDenied
+	}
+	return source, nil
 }
 
 func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, error) {
@@ -366,6 +461,9 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		if !known || !filepath.IsAbs(q.Repo) {
 			return nil, badRequest
 		}
+		if _, err := a.readRepository(ctx, c, q.Repo, rank); err != nil {
+			return nil, err
+		}
 		head, files, err := vessel.WorktreeCheckpoint(ctx, q.Repo)
 		if err != nil {
 			return nil, fmt.Errorf("%w: inventory: %v", badRequest, err)
@@ -409,7 +507,25 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 			children = append(children, child.ID)
 		}
 	}
-	return map[string]any{"run_id": q.ID, "matter_id": m.ID, "writer_epoch": 1, "children": children}, nil
+	result := map[string]any{"run_id": q.ID, "matter_id": m.ID, "writer_epoch": 1, "children": children}
+	if a.offlineHarness != "" {
+		// The run is already committed even if fixture execution fails. Return
+		// its identity so callers can inspect it without replaying creation.
+		if err := a.dispatchOffline(ctx, q.ID, m, cmds); err != nil {
+			result["dispatch_error"] = "offline S1 dispatch failed"
+		}
+	}
+	return result, nil
+}
+
+type handoffDelivery struct {
+	sourceSpace string
+	WriterEpoch int64              `json:"writer_epoch"`
+	RefID       string             `json:"ref_id"`
+	Files       []vessel.DirtyFile `json:"dirty_files"`
+	ContextPack string             `json:"context_pack"`
+	matter      axis.Matter
+	grantEpoch  int64
 }
 
 type humanCheckpoint struct {
@@ -424,22 +540,20 @@ func (h humanCheckpoint) AdvanceWriterEpoch(ctx context.Context, id string, expe
 	return h.kernel.AttachHuman(ctx, h.request)
 }
 
-func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnapshot, m axis.Matter, req axis.AttachRequest) (any, error) {
-	var l axis.Lease
-	var err error
-	l, err = a.kernel.CheckpointLease(ctx, run.ID, req.LeaseID)
-	if err != nil {
-		return nil, err
-	}
+func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnapshot, m axis.Matter, req axis.AttachRequest, l axis.Lease, sensitive bool) (any, error) {
 	repo, err := a.kernel.WorktreeForRun(ctx, run.ID)
 	if err != nil {
 		return nil, err
 	}
-	if repo == "" {
-		if filepath.Base(run.ID) != run.ID || !filepath.IsLocal(run.ID) {
-			return nil, axis.ErrTransition
+	sourceSpace := ""
+	if repo != "" {
+		source, err := a.readRepository(ctx, c, repo, m.MaxEgressRank)
+		if err != nil {
+			return nil, err
 		}
-		repo, err = filepath.Abs(filepath.Join(a.runDir, "..", "worktrees", run.ID))
+		sourceSpace = source.SourceSpaceID
+	} else {
+		repo, err = a.instanceWorktree(run.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -459,7 +573,29 @@ func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnap
 	}
 	req.StoppedLeaseID, req.LeaseID = l.ID, ""
 	old := vessel.DispatchEnvelope{RunID: run.ID, MatterID: m.ID, SpaceID: m.SpaceID, StepID: l.StepID, LeaseID: l.ID, WriterEpoch: req.ExpectedWriterEpoch, GrantEpoch: pack.GrantEpoch, WorktreePath: repo}
-	coord, err := vessel.NewRunHandoffCoordinator(old, a.tokens, a.kernel, humanCheckpoint{a.kernel, req}, func(context.Context) error { return a.sandbox.RevokeAndTerminate(l.StepID) })
+	coord, err := vessel.NewRunHandoffCoordinator(old, a.tokens, a.kernel, humanCheckpoint{a.kernel, req}, func(ctx context.Context) error {
+		if err := a.sandbox.RevokeAndTerminate(l.StepID); err != nil {
+			return err
+		}
+		if l.Kind != "subprocess" {
+			return nil
+		}
+		// Admission may have raced our first lease snapshot. The tombstone now
+		// prevents launch. Check the durable stage again before accepting absence.
+		current, err := a.kernel.CheckpointLease(ctx, run.ID, l.ID)
+		if err != nil {
+			return err
+		}
+		if current.CgroupPath == nil || *current.CgroupPath != vessel.LeaseCgroupPath(l.StepID, l.ID) {
+			return axis.ErrTransition
+		}
+		if current.PreCgroup {
+			if _, err := os.Lstat(*current.CgroupPath); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+		}
+		return a.sandbox.ReconcileStaleCgroup(ctx, *current.CgroupPath)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -484,5 +620,150 @@ func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnap
 			return nil, err
 		}
 	}
-	return map[string]any{"writer_epoch": epoch, "ref_id": req.RefID, "dirty_files": files, "context_pack": pack.Text}, nil
+	a.previews.invalidate(run.ID, axis.T0LocalOnly+1)
+	if !sensitive {
+		return map[string]any{"writer_epoch": epoch, "ref_id": req.RefID}, nil
+	}
+	return handoffDelivery{WriterEpoch: epoch, RefID: req.RefID, Files: files, ContextPack: pack.Text, matter: m, grantEpoch: pack.GrantEpoch, sourceSpace: sourceSpace}, nil
+}
+
+var worktreeComponent = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+func (a *application) instanceWorktree(id string) (string, error) {
+	name := id
+	if !worktreeComponent.MatchString(name) || strings.HasPrefix(name, "hash-") {
+		name = "hash-" + axis.ArtifactDigest(id)
+	}
+	return filepath.Abs(filepath.Join(a.runDir, "..", "worktrees", name))
+}
+
+// Consume only host-enabled offline S1 commands. S0 commands remain with the
+// model coordinator. Sandbox admission checks the run's full-read mount grant.
+func (a *application) dispatchOffline(ctx context.Context, run string, m axis.Matter, cmds []axis.CommittedCommand) error {
+	for len(cmds) > 0 {
+		for _, cmd := range cmds {
+			switch cmd.Kind {
+			case "SpawnRun":
+				var child axis.SpawnRun
+				if err := json.Unmarshal(cmd.Arguments, &child); err != nil {
+					return err
+				}
+				next, err := a.kernel.StrategyCommands(ctx, child.ID, 0)
+				if err != nil {
+					return err
+				}
+				if err := a.dispatchOffline(ctx, child.ID, m, next); err != nil {
+					return err
+				}
+			case "DispatchStep":
+				var step axis.DispatchStep
+				if err := json.Unmarshal(cmd.Arguments, &step); err != nil {
+					return err
+				}
+				if step.AdapterKind == "in_process" {
+					continue
+				}
+				tree, err := a.kernel.WorktreeForRun(ctx, run)
+				if err != nil {
+					return err
+				}
+				space, floor := m.SpaceID, axis.T0LocalOnly
+				if tree != "" {
+					b, ok := a.kernel.RepositorySource(tree)
+					if !ok {
+						return axis.ErrAccessDenied
+					}
+					space, floor = b.SourceSpaceID, b.MinEgressRank
+				} else {
+					tree, err = a.instanceWorktree(run)
+					if err != nil {
+						return err
+					}
+				}
+				if floor > step.DestClearance {
+					return axis.ErrAccessDenied
+				}
+				grant, err := a.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: "run:" + run, SpaceID: space, Role: "read_full"}, floor)
+				if err != nil {
+					return err
+				}
+				if !grant.Allowed {
+					return axis.ErrAccessDenied
+				}
+				state, err := a.kernel.GetRun(ctx, run)
+				if err != nil {
+					return err
+				}
+				rank := vessel.EgressRank(floor)
+				env := vessel.DispatchEnvelope{RunID: run, MatterID: m.ID, SpaceID: space, WriterEpoch: state.WriterEpoch, GrantEpoch: grant.GrantEpoch, WorktreePath: tree, MountMaxEgressRank: &rank}
+				if err := a.runS1Dispatch(ctx, cmd, env, vessel.SubprocessHarnessRunner{CommandOverride: []string{a.offlineHarness}}); err != nil {
+					return err
+				}
+			}
+		}
+		var err error
+		cmds, err = a.kernel.StrategyCommands(ctx, run, cmds[len(cmds)-1].Checkpoint)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// runS1Dispatch consumes an already committed command. The trusted host supplies
+// the runner and mount/route capabilities. Strategy arguments select the harness.
+func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedCommand, env vessel.DispatchEnvelope, runner vessel.SubprocessHarnessRunner) error {
+	var step axis.DispatchStep
+	if cmd.Kind != "DispatchStep" || cmd.LeaseID == "" {
+		return axis.ErrTransition
+	}
+	if err := json.Unmarshal(cmd.Arguments, &step); err != nil {
+		return err
+	}
+	env.StepID, env.LeaseID, env.ModelRoute, env.AdapterKind = step.ID, cmd.LeaseID, step.Model, step.AdapterKind
+	matter, err := a.kernel.GetMatter(ctx, env.MatterID)
+	if err != nil {
+		return err
+	}
+	pack, err := a.packs.Assemble(ctx, axis.ContextPackRequest{RunID: env.RunID, StepID: env.StepID, MaxEgressRank: step.DestClearance, SpaceACL: map[string]axis.EgressRank{matter.SpaceID: step.DestClearance}, RuneBudget: 8192})
+	if err != nil {
+		return err
+	}
+	if pack.TaintEgressRank > step.DestClearance || pack.GrantEpoch != env.GrantEpoch {
+		return axis.ErrAccessDenied
+	}
+	env.ContextPackText = pack.Text
+	runner.Sandbox = a.sandbox
+	return runner.Run(ctx, env, vessel.EventStream{Write: func(ctx context.Context, e vessel.ExecutionEvent) error {
+		switch e.Kind {
+		case vessel.Started:
+			if e.Process == nil {
+				return axis.ErrTransition
+			}
+			return a.kernel.ActivateLease(ctx, e.LeaseID, &e.Process.PID, &e.Process.StartTicks)
+		case vessel.Completed, vessel.Failed:
+			if !e.ExitConfirmed {
+				return axis.ErrTransition
+			}
+			kind := axis.StepCompleted
+			if e.Kind == vessel.Failed {
+				kind = axis.StepFailed
+			}
+			// Let an in-flight human checkpoint finish its CAS before processing
+			// an exit caused by that checkpoint.
+			if err := a.control.acquire(ctx); err != nil {
+				return err
+			}
+			defer a.control.release()
+			if err := a.kernel.SettleStrategyStep(ctx, e.RunID, e.StepID, e.LeaseID, e.WriterEpoch, kind); err != nil {
+				return err
+			}
+			err := a.sandbox.RetireEmptyCgroup(vessel.LeaseCgroupPath(e.StepID, e.LeaseID))
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	}})
 }

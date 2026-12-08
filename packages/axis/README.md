@@ -24,7 +24,9 @@ Eval、Demo 和 PrivateBench 要求启动器提供私有空目录。部署自定
 
 `EvaluateSpaceACL` 返回指定角色、空间、等级的当前授权和全局 epoch。交付方在共用围栏内复验授权与目的地清关，先调用 `RecordRunInput` 持久化实际来源，再交付字节。`WriteBlackboard` 按已登记来源、显式版本引用和 Run 污点裁决。人工降密由可信传输层验证绑定本次输出与来源版本的 L2 回执，再调用 `PublishDeclassified`。
 
-`ReserveLease` 提交 attempt 和独占 cgroup 路径，`ActivateLease` 接收宿主已验证的启动回调。`ScanStaleLeases` 只读返回待对账清单，含启动回调丢失的预留记录。宿主按 `PreviousBoot` 区分已重启的机器与同一 boot 内的遗留进程，确认退出和清理后调用 `ReleaseLease`。S1 宿主通过 `RevocationFence` 在 IAM 提交前同步完成相关 cgroup 和挂载清理。
+`ReserveLease` 提交 attempt 和独占 cgroup 路径，`ActivateLease` 接收宿主已验证的启动回调。新 S1 预留在同一事务登记 pre-cgroup 标记。挂载准入事务消费该标记，宿主才可创建 cgroup。相同 boot 下只有仍有标记、处于 reserved 且目录确实不存在的租约可直接释放；其余 S1 需要物理清空证明。
+
+`ScanStaleLeases` 只读返回待对账清单，含启动回调丢失的预留记录。宿主按 `PreviousBoot` 区分已重启的机器与同一 boot 内的遗留进程，确认退出和清理后调用 `ReleaseLease`。S1 宿主通过 `RevocationFence` 在 IAM 提交前同步完成相关 cgroup 和挂载清理。
 
 ### Sprint 2 编排与接管
 

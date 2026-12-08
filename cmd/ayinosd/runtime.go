@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -22,9 +23,10 @@ import (
 
 type application struct {
 	kernel               *axis.Kernel
+	offlineHarness       string
 	registry             registry
 	packs                axis.DefaultContextPackAssembler
-	control              sync.Mutex
+	control              controlLock
 	user                 *strata.Reader
 	traces               *lens.Store
 	tokens               *vessel.TokenRegistry
@@ -55,6 +57,41 @@ func localListener(addr string) (net.Listener, error) {
 	return net.Listen("tcp", net.JoinHostPort(host, port))
 }
 
+func loadRepositoryBindings(file string) (map[string]axis.RepositoryBinding, error) {
+	if file == "" {
+		return nil, nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var raw map[string]struct {
+		Source string           `json:"source_space_id"`
+		Floor  *axis.EgressRank `json:"min_egress_rank"`
+	}
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return nil, errors.New("invalid repository bindings")
+	}
+	bindings := make(map[string]axis.RepositoryBinding, len(raw))
+	for root, v := range raw {
+		canonical, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return nil, err
+		}
+		if canonical != root || root == "/" || !filepath.IsAbs(root) || v.Source == "" || v.Floor == nil || *v.Floor < 0 || *v.Floor > axis.T0LocalOnly {
+			return nil, errors.New("invalid repository binding")
+		}
+		bindings[root] = axis.RepositoryBinding{SourceSpaceID: v.Source, MinEgressRank: *v.Floor}
+	}
+	return bindings, nil
+}
+
 func start(c config) (_ *application, err error) {
 	// Validate the immutable profile before loading any resources. OpenKernel
 	// repeats this check while claiming its own data directory.
@@ -72,7 +109,10 @@ func start(c config) (_ *application, err error) {
 	if c.snapshotDir != "" && c.profile != axis.ProfilePrivateBench || c.cassette != "" && c.profile != axis.ProfileDemo {
 		return nil, errors.New("fixture conflicts with instance profile")
 	}
-	a := &application{registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
+	if c.offlineHarness != "" && (c.profile != axis.ProfileEval || !filepath.IsAbs(c.offlineHarness) || filepath.Clean(c.offlineHarness) != c.offlineHarness) {
+		return nil, errors.New("offline S1 fixture requires eval profile and absolute executable path")
+	}
+	a := &application{control: make(controlLock, 1), offlineHarness: c.offlineHarness, registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, a.close())
@@ -97,7 +137,11 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	fence := &sandboxFence{app: a}
-	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
+	repos, err := loadRepositoryBindings(c.repositoryFile)
+	if err != nil {
+		return nil, err
+	}
+	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +285,15 @@ func (a *application) reconcileStaleLeases(ctx context.Context) error {
 		if lease.CgroupPath == nil || filepath.Base(*lease.CgroupPath) != lease.ID || *lease.CgroupPath != vessel.LeaseCgroupPath(lease.StepID, lease.ID) {
 			failures = errors.Join(failures, fmt.Errorf("invalid cgroup for stale lease %s", lease.ID))
 			continue
+		}
+		if lease.State == "reserved" && lease.PreCgroup {
+			if _, err := os.Lstat(*lease.CgroupPath); errors.Is(err, os.ErrNotExist) {
+				failures = errors.Join(failures, a.kernel.ReleaseLease(ctx, lease.ID, "canceled"))
+				continue
+			} else if err != nil {
+				failures = errors.Join(failures, err)
+				continue
+			}
 		}
 		err := a.sandbox.ReconcileStaleCgroup(ctx, *lease.CgroupPath)
 		if err == nil {

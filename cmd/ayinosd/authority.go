@@ -65,8 +65,10 @@ func (m mountRecorder) InheritMountTaint(ctx context.Context, step vessel.S1Step
 // issueToken binds a trusted dispatch scope to the policy's destination limit
 // and the live grant epoch. Issuance has no HTTP route.
 func (a *application) issueToken(ctx context.Context, provider string, scope vessel.TokenScope) (vessel.ScopedToken, error) {
-	a.control.Lock()
-	defer a.control.Unlock()
+	if err := a.control.acquire(ctx); err != nil {
+		return vessel.ScopedToken{}, err
+	}
+	defer a.control.release()
 	clearance, err := a.sentinel.DestinationClearance(provider)
 	if err != nil {
 		return vessel.ScopedToken{}, err

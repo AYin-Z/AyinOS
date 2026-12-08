@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 18:21:12 +08:00`** 修复 `ceb437b` 的 12 项 Sprint 2 审查发现。人工接管等待 S1 退出，仓库接纳使用服务端来源授权，Ring-0 投影从首帧生效。离线 eval 运行器消费策略命令并回写步骤结果。[修复及验收](docs/project/status.md#v02-sprint-2c-assembly)
+
 - **`2026-12-08 18:02:38 +08:00`** 完成 v0.2 Sprint 2C 本地装配。Forge 保护 Envoy IAM 投影；Cockpit 与同 UID 的 CLI 经独立监听器启动编排、接管、接纳脏树、交接检查点和级联取消。新增真实双 socket 与 Bubblewrap 验收。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
 
 - **`2026-12-08 17:11:44 +08:00`** 收口 `6da029c` 的三项余项。守护进程在监听及撤权提交前确认同次开机的遗留子进程 cgroup 已清空；PTY 在每帧交付时复核写租约与授权代次；Forge 看板与人工 CLI 显式绑定候选、目标基线和最终树三个 SHA。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)

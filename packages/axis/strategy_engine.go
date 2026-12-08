@@ -348,6 +348,30 @@ func (t transition) readView(r *RunInput, p RunPlan, seq int64) (StrategyReadVie
 	return view, t.k.promote(t.ctx, t.tx, r.ID, r.TaintEgressRank)
 }
 
+// SettleStrategyStep commits the physical exit and its strategy event together.
+func (k *Kernel) SettleStrategyStep(ctx context.Context, run, step, lease string, epoch int64, kind string) error {
+	outcome := "succeeded"
+	if kind == StepFailed {
+		outcome = "failed"
+	} else if kind != StepCompleted {
+		return ErrTransition
+	}
+	return k.orchestrationTx(ctx, func(t transition) error {
+		var valid bool
+		if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases l JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id
+ WHERE l.id=? AND s.id=? AND r.id=? AND r.writer_epoch=? AND l.owner_instance_id=? AND l.state='running')`, lease, step, run, epoch, k.instanceID).Scan(&valid); err != nil {
+			return err
+		}
+		if !valid {
+			return ErrTransition
+		}
+		if err := releaseLeaseTx(ctx, t.tx, lease, outcome, k.timestamp()); err != nil {
+			return err
+		}
+		return t.event(run, StrategyEvent{Kind: kind, SourceID: step}, false)
+	})
+}
+
 // ApplyStrategyEvent consumes an authenticated coordinator event. A step
 // outcome must already have a settled lease. Source IDs are replay keys.
 func (k *Kernel) ApplyStrategyEvent(ctx context.Context, run string, e StrategyEvent) error {
@@ -640,6 +664,9 @@ func (t transition) apply(r RunInput, c Command) (string, error) {
 		}
 		if a.Principal == "" || a.Reason == "" {
 			return "", ErrTransition
+		}
+		if err := requireSettledActions(t.ctx, t.tx, r.ID); err != nil {
+			return "", err
 		}
 		return "", changed(t.tx.ExecContext(t.ctx, "UPDATE v2_runs SET state='handoff',writer_epoch=writer_epoch+1 WHERE id=? AND state='running'", r.ID))
 	default:

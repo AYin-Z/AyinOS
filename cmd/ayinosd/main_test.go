@@ -836,12 +836,27 @@ func TestRestartReconcilesBeforeRevoke(t *testing.T) {
 	requireOK(t, k.GrantSpace(ctx, axis.SpaceGrant{GrantKey: key, MaxEgressRank: 3}))
 	requireOK(t, k.CreateMatter(ctx, axis.Matter{ID: "m", SpaceID: "space", Title: "recovery", Domain: "user.task", MaxEgressRank: 3}))
 	requireOK(t, k.CreateRun(ctx, axis.RunInput{ID: "r", MatterID: "m", Strategy: "single_agent"}))
+	requireOK(t, k.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "run:r", SpaceID: "space", Role: "read_full"}, MaxEgressRank: 3}))
 	reserve := func(step string, ttl time.Duration) {
 		t.Helper()
 		requireOK(t, k.CreateStep(ctx, axis.Step{ID: step, RunID: "r", Kind: "tool", AdapterKind: "subprocess"}))
 		l, err := k.ReserveLease(ctx, step, "subprocess", ttl)
 		requireOK(t, err)
+		if step != "unstarted" {
+			_, err = k.AdmitMount(ctx, step, "r", l.ID, "space", 0, 0)
+			requireOK(t, err)
+		}
 		group.path = *l.CgroupPath
+	}
+	reserve("unstarted", time.Hour)
+	requireOK(t, a.close())
+	a, err = start(c)
+	requireOK(t, err)
+	k = a.kernel
+	staleBefore, err := k.ScanStaleLeases(ctx)
+	requireOK(t, err)
+	if len(staleBefore) != 0 || group.calls != 0 {
+		t.Fatal("pre-cgroup lease did not settle", staleBefore, group.calls)
 	}
 	reserve("prior", time.Hour)
 	requireOK(t, a.close())
@@ -863,7 +878,7 @@ func TestRestartReconcilesBeforeRevoke(t *testing.T) {
 	}
 
 	// A separate reserved attempt expires after startup, outside the active map.
-	reserve("expired", time.Nanosecond)
+	reserve("expired", 80*time.Millisecond)
 	// /proc/uptime advances in ticks. Wait for the actual stale inventory.
 	for deadline := time.Now().Add(time.Second); ; {
 		stale, err = k.ScanStaleLeases(ctx)

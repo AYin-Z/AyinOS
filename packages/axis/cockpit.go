@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 // Initialize the built-in owner space once. A restart must preserve revoked
@@ -148,6 +149,17 @@ func (k *Kernel) ListBlackboard(ctx context.Context, actor Identity, matter stri
 
 const unresolvedRunAction = `EXISTS(SELECT 1 FROM actions WHERE state IN ('unknown','dispatched') AND id IN (SELECT action FROM action_run_bindings WHERE run=?))`
 
+func requireSettledActions(ctx context.Context, tx *sql.Tx, run string) error {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT "+unresolvedRunAction, run).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return fmt.Errorf("%w: reconcile unknown or dispatched actions", ErrTransition)
+	}
+	return nil
+}
+
 func (k *Kernel) HasUnknownAction(ctx context.Context, run string) (bool, error) {
 	var unresolved bool
 	err := k.submit(ctx, func(tx *sql.Tx) error {
@@ -204,7 +216,7 @@ func (k *Kernel) CheckpointLease(ctx context.Context, run, requested string) (Le
 			}
 			requested = writer
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT l.id,l.step_id,l.kind,l.state,l.cgroup_path FROM leases l JOIN steps s ON s.id=l.step_id WHERE s.run_id=? AND l.state!='released' AND (?='' OR l.id=?) LIMIT 2`, run, requested, requested)
+		rows, err := tx.QueryContext(ctx, `SELECT l.id,l.step_id,l.kind,l.state,l.cgroup_path,EXISTS(SELECT 1 FROM pre_cgroup_leases WHERE lease=l.id) FROM leases l JOIN steps s ON s.id=l.step_id WHERE s.run_id=? AND l.state!='released' AND (?='' OR l.id=?) LIMIT 2`, run, requested, requested)
 		if err != nil {
 			return err
 		}
@@ -213,7 +225,7 @@ func (k *Kernel) CheckpointLease(ctx context.Context, run, requested string) (Le
 			if l.ID != "" {
 				return ErrTransition
 			}
-			if err := rows.Scan(&l.ID, &l.StepID, &l.Kind, &l.State, &l.CgroupPath); err != nil {
+			if err := rows.Scan(&l.ID, &l.StepID, &l.Kind, &l.State, &l.CgroupPath, &l.PreCgroup); err != nil {
 				return err
 			}
 		}

@@ -12,6 +12,7 @@ import (
 // after a subprocess starts. Only use a same-boot path after verifying ownership.
 type Lease struct {
 	ID, StepID, Kind, State, BootID, OwnerInstanceID string
+	PreCgroup                                        bool
 	CgroupPath                                       *string
 	PID, StartTicks                                  *int64
 	ExpiresMonoNS                                    int64
@@ -52,6 +53,10 @@ func (k *Kernel) reserveLeaseTx(ctx context.Context, tx *sql.Tx, step, kind stri
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = tx.ExecContext(ctx, `INSERT INTO leases(id,step_id,kind,state,boot_id,owner_instance_id,cgroup_path,expires_mono_ns,created_at,updated_at)
 		 VALUES(?,?,?,'reserved',?,?,?,?,?,?)`, l.ID, step, kind, k.bootID, k.instanceID, l.CgroupPath, l.ExpiresMonoNS, now, now)
+	if err == nil && kind == "subprocess" {
+		_, err = tx.ExecContext(ctx, "INSERT INTO pre_cgroup_leases VALUES(?)", l.ID)
+		l.PreCgroup = true
+	}
 	return l, err
 }
 
@@ -85,14 +90,18 @@ func (k *Kernel) ReleaseLease(ctx context.Context, id, outcome string) error {
 		return ErrTransition
 	}
 	return k.submit(ctx, func(tx *sql.Tx) error {
-		err := changed(tx.ExecContext(ctx, `UPDATE leases SET state='released',updated_at=? WHERE id=?
-		 AND (state='running' OR (state='reserved' AND ?!='succeeded'))`, time.Now().UTC().Format(time.RFC3339Nano), id, outcome))
-		if err != nil {
-			return err
-		}
-		return changed(tx.ExecContext(ctx, `UPDATE steps SET status=?,finished_at=? WHERE id=(SELECT step_id FROM leases WHERE id=?)
-		 AND status IN ('running','leased')`, outcome, k.timestamp(), id))
+		return releaseLeaseTx(ctx, tx, id, outcome, k.timestamp())
 	})
+}
+
+func releaseLeaseTx(ctx context.Context, tx *sql.Tx, id, outcome, timestamp string) error {
+	err := changed(tx.ExecContext(ctx, `UPDATE leases SET state='released',updated_at=? WHERE id=?
+		 AND (state='running' OR (state='reserved' AND ?!='succeeded'))`, timestamp, id, outcome))
+	if err != nil {
+		return err
+	}
+	return changed(tx.ExecContext(ctx, `UPDATE steps SET status=?,finished_at=? WHERE id=(SELECT step_id FROM leases WHERE id=?)
+		 AND status IN ('running','leased')`, outcome, timestamp, id))
 }
 
 // StaleLease retains the original evidence for reconciliation. A previous
@@ -111,7 +120,7 @@ func (k *Kernel) ScanStaleLeases(ctx context.Context) ([]StaleLease, error) {
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id,step_id,kind,state,boot_id,owner_instance_id,cgroup_path,pid,start_ticks,expires_mono_ns
+		rows, err := tx.QueryContext(ctx, `SELECT id,step_id,kind,state,boot_id,owner_instance_id,cgroup_path,pid,start_ticks,expires_mono_ns,EXISTS(SELECT 1 FROM pre_cgroup_leases WHERE lease=leases.id)
 		 FROM leases WHERE state!='released' AND (boot_id!=? OR owner_instance_id!=? OR expires_mono_ns<=?) ORDER BY id`,
 			k.bootID, k.instanceID, int64(now))
 		if err != nil {
@@ -120,7 +129,7 @@ func (k *Kernel) ScanStaleLeases(ctx context.Context) ([]StaleLease, error) {
 		defer rows.Close()
 		for rows.Next() {
 			var l Lease
-			if err := rows.Scan(&l.ID, &l.StepID, &l.Kind, &l.State, &l.BootID, &l.OwnerInstanceID, &l.CgroupPath, &l.PID, &l.StartTicks, &l.ExpiresMonoNS); err != nil {
+			if err := rows.Scan(&l.ID, &l.StepID, &l.Kind, &l.State, &l.BootID, &l.OwnerInstanceID, &l.CgroupPath, &l.PID, &l.StartTicks, &l.ExpiresMonoNS, &l.PreCgroup); err != nil {
 				return err
 			}
 			leases = append(leases, StaleLease{Lease: l, PreviousBoot: l.BootID != k.bootID})
@@ -151,6 +160,9 @@ func (k *Kernel) AssignRunWriter(ctx context.Context, run, principal, lease stri
 }
 
 func (k *Kernel) assignWriterTx(ctx context.Context, tx *sql.Tx, run, principal, lease string, expected int64) (int64, error) {
+	if err := requireSettledActions(ctx, tx, run); err != nil {
+		return 0, err
+	}
 	var epoch int64
 	now, err := k.runtime.BootElapsed()
 	if err != nil {

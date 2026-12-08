@@ -237,6 +237,10 @@ func (k *Kernel) AdmitMount(ctx context.Context, step, run, lease, space string,
 		if !valid || !d.Allowed || d.GrantEpoch != epoch {
 			return ErrAccessDenied
 		}
+		// Commit the starting boundary before returning permission to prepare a cgroup.
+		if err := changed(tx.ExecContext(ctx, "DELETE FROM pre_cgroup_leases WHERE lease=?", lease)); err != nil {
+			return err
+		}
 		if err := k.promote(ctx, tx, run, rank); err != nil {
 			return err
 		}

@@ -53,7 +53,7 @@ func TestProjectAndCloudDisclosure(t *testing.T) {
 	if _, err := feishu.Open(path, 3); !errors.Is(err, feishu.ErrScope) {
 		t.Fatalf("project store accepted personal route: %v", err)
 	}
-	raw := `{"schema":"2.0","header":{"tenant_key":"tenant","app_id":"project-app","event_id":"d1","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_id":{"open_id":"owner"}},"message":{"chat_id":"atlas-chat","message_id":"m1","message_type":"text","content":"{\"text\":\"Alex Atlas\",\"space\":\"personal\"}"}}}`
+	raw := `{"schema":"2.0","header":{"tenant_key":"tenant","app_id":"project-app","event_id":"d1","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_type":"user","sender_id":{"open_id":"owner"}},"message":{"chat_id":"atlas-chat","message_id":"m1","message_type":"text","content":"{\"text\":\"Alex Atlas\",\"space\":\"personal\"}"}}}`
 	for _, replacement := range []struct{ from, to string }{{"atlas-chat", "unbound"}, {"project-app", "personal-app"}, {"tenant", "other"}} {
 		if _, err := inbox.Receive(ctx, []byte(strings.Replace(raw, replacement.from, replacement.to, 1)), now); !errors.Is(err, feishu.ErrScope) {
 			t.Fatalf("wrong route accepted: %v", err)

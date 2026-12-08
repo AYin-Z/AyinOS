@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,13 @@ import (
 	"time"
 )
 
+type RepositoryBinding struct {
+	SourceSpaceID string     `json:"source_space_id"`
+	MinEgressRank EgressRank `json:"min_egress_rank"`
+}
+
 type KernelOptions struct {
+	Repositories    map[string]RepositoryBinding
 	Profile         InstanceProfile
 	DataDir         string
 	ProductionRoots []string
@@ -29,6 +36,7 @@ type kernelRequest struct {
 
 // Kernel serializes control decisions and owns its database until Close.
 type Kernel struct {
+	repositories       map[string]RepositoryBinding
 	db                 *sql.DB
 	profile            InstanceProfile
 	clock              DomainClock
@@ -66,7 +74,7 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Kernel{profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
+	k := &Kernel{repositories: maps.Clone(opts.Repositories), profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
 		bootID: bootID, instanceID: instance, requests: make(chan kernelRequest), done: make(chan struct{})}
 	if k.clock == nil {
 		k.clock = SystemDomainClock{}

@@ -99,7 +99,7 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 	}
 	h, m, s := e.Header, e.Event.Message, e.Event.Sender.ID.Open
 	// Legacy offline fixtures omitted sender_type. Live Feishu messages carry it.
-	if typ := e.Event.Sender.Type; typ != "" && typ != "user" {
+	if typ := e.Event.Sender.Type; typ != "user" && (typ != "" || i.group != (GroupBinding{})) {
 		return ACK{}, ErrIgnored
 	}
 	if i.group == (GroupBinding{}) {

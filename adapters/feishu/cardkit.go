@@ -110,6 +110,7 @@ type CardUpdate struct {
 type CardPublisher func(ctx context.Context, update CardUpdate) error
 
 type CardOptions struct {
+	Ring0             bool // Immutable projection chosen before the initial frame.
 	Tenant, App, Chat string
 	BlackboardURL     string // Optional cleared link. Omission uses a text placeholder.
 	ForgeOrigin       string // Trusted HTTPS origin of the independent ayin-forge service.
@@ -123,9 +124,10 @@ type CardEvent struct {
 }
 
 type CardFinal struct {
-	Body, Summary string
-	Actions       []CardAction
-	// ForgeURL selects a read-only Ring-0 card displaying Summary and the link.
+	Body    string
+	Summary string // Caller-cleared for this destination.
+	Actions []CardAction
+	// ForgeURL is accepted only on a preclassified Ring-0 session.
 	ForgeURL string
 }
 
@@ -142,6 +144,9 @@ func (i *Inbox) RunCard(ctx context.Context, options CardOptions, events <-chan 
 }
 
 func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEvent, publish CardPublisher, window, timeout time.Duration) (result error) {
+	if o.ForgeOrigin != "" && !o.Ring0 {
+		return ErrScope
+	}
 	if o.Tenant == "" || o.App == "" || o.Chat == "" || events == nil || publish == nil ||
 		(o.BlackboardURL != "" && httpsLink(o.BlackboardURL) == nil) {
 		return ErrInvalidEvent
@@ -208,6 +213,10 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 			if event.Final != nil {
 				return finish(*event.Final, false)
 			}
+			if o.Ring0 {
+				dirty = dirty || event.Delta != ""
+				continue
+			}
 			n := min(len(event.Delta), MaxCardPayload-accumulated.Len())
 			accumulated.WriteString(event.Delta[:n])
 			clipped = clipped || n < len(event.Delta)
@@ -221,12 +230,16 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 				if active.Err() != nil {
 					continue
 				}
+				text := accumulated.String()
+				if o.Ring0 {
+					text = "处理中"
+				}
 				if count == 0 {
 					if err := r.disable(ctx); err != nil {
 						return err
 					}
 					compact = true
-				} else if err := r.send(active, accumulated.String(), true, clipped, nil); err != nil {
+				} else if err := r.send(active, text, true, clipped, nil); err != nil {
 					if active.Err() != nil {
 						continue
 					}
@@ -244,6 +257,12 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 func (r *cardRenderer) finish(ctx context.Context, f CardFinal, compact, clipped bool) error {
 	if err := r.disable(ctx); err != nil {
 		return err
+	}
+	if r.options.Ring0 && len(f.Actions) != 0 || !r.options.Ring0 && f.ForgeURL != "" {
+		return ErrScope
+	}
+	if r.options.Ring0 && f.ForgeURL == "" {
+		return r.send(ctx, utf8Prefix(f.Summary, compactTextBytes), false, false, nil)
 	}
 	if f.ForgeURL != "" {
 		forge, origin := httpsLink(f.ForgeURL), httpsLink(r.options.ForgeOrigin)

@@ -2,10 +2,9 @@ package axis
 
 import (
 	"context"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -28,16 +27,15 @@ func (k *Kernel) AttachHuman(ctx context.Context, q AttachRequest) (int64, error
 	var epoch int64
 	err := k.orchestrationTx(ctx, func(t transition) error {
 		var b BlackboardEntry
-		var mixed, unknown bool
+		var mixed bool
 		err := t.tx.QueryRowContext(ctx, `SELECT m.id,m.space_id,r.taint_egress_rank,
- EXISTS(SELECT 1 FROM run_input_spaces WHERE run_id=r.id AND space_id!=m.space_id),
- `+unresolvedRunAction+`
- FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=?`, q.RunID, q.RunID).Scan(&b.MatterID, &b.SpaceID, &b.EgressRank, &mixed, &unknown)
+ EXISTS(SELECT 1 FROM run_input_spaces WHERE run_id=r.id AND space_id!=m.space_id)
+ FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=?`, q.RunID).Scan(&b.MatterID, &b.SpaceID, &b.EgressRank, &mixed)
 		if err != nil {
 			return err
 		}
-		if unknown {
-			return fmt.Errorf("%w: reconcile unknown actions before attach", ErrTransition)
+		if err := requireSettledActions(ctx, t.tx, q.RunID); err != nil {
+			return err
 		}
 		if mixed {
 			return ErrAccessDenied
@@ -53,40 +51,33 @@ func (k *Kernel) AttachHuman(ctx context.Context, q AttachRequest) (int64, error
 				return err
 			}
 		}
-		// A supervisor can be waiting on its children without holding a worker
-		// lease. Install the human lease in the same transaction as the CAS.
-		if q.LeaseID == "" {
-			err = t.tx.QueryRowContext(ctx, `SELECT w.lease_id FROM run_writers w JOIN leases l ON l.id=w.lease_id WHERE w.run_id=? AND l.state='running'`, q.RunID).Scan(&q.LeaseID)
-			if errors.Is(err, sql.ErrNoRows) {
-				step := q.RefID + "/human"
-				if _, err = t.tx.ExecContext(ctx, `INSERT INTO steps(id,run_id,kind,adapter_kind,egress_rank) VALUES(?,?,'takeover','human',?)`, step, q.RunID, b.EgressRank); err != nil {
-					return err
-				}
-				lease, err := k.reserveLeaseTx(ctx, t.tx, step, "in_process", time.Hour)
-				if err != nil {
-					return err
-				}
-				if _, err = t.tx.ExecContext(ctx, "UPDATE leases SET state='running' WHERE id=?", lease.ID); err != nil {
-					return err
-				}
-				if _, err = t.tx.ExecContext(ctx, "UPDATE steps SET status='running',started_at=? WHERE id=?", k.timestamp(), step); err != nil {
-					return err
-				}
-				q.LeaseID = lease.ID
-			} else if err != nil {
-				return err
-			}
+		// Only a physically fenced subprocess may have been released above.
+		// Reject ambiguous or newly reserved attempts in the CAS transaction.
+		var outstanding bool
+		if err = t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases l JOIN steps s ON s.id=l.step_id WHERE s.run_id=? AND l.state!='released')`, q.RunID).Scan(&outstanding); err != nil {
+			return err
 		}
+		if outstanding || q.LeaseID != "" {
+			return ErrTransition
+		}
+		step := q.RefID + "/human"
+		if _, err = t.tx.ExecContext(ctx, `INSERT INTO steps(id,run_id,kind,adapter_kind,egress_rank) VALUES(?,?,'takeover','human',?)`, step, q.RunID, b.EgressRank); err != nil {
+			return err
+		}
+		lease, err := k.reserveLeaseTx(ctx, t.tx, step, "in_process", time.Hour)
+		if err != nil {
+			return err
+		}
+		if _, err = t.tx.ExecContext(ctx, "UPDATE leases SET state='running' WHERE id=?", lease.ID); err != nil {
+			return err
+		}
+		if _, err = t.tx.ExecContext(ctx, "UPDATE steps SET status='running',started_at=? WHERE id=?", k.timestamp(), step); err != nil {
+			return err
+		}
+		q.LeaseID = lease.ID
 		// The strategy event below reinstates any durable join or gate.
 		if _, err = t.tx.ExecContext(ctx, `UPDATE v2_runs SET state='running' WHERE id=? AND state IN ('waiting_children','waiting_gate') AND EXISTS(SELECT 1 FROM strategy_runs WHERE run=?)`, q.RunID, q.RunID); err != nil {
 			return err
-		}
-		var differentLease bool
-		if err = t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_writers w JOIN leases l ON l.id=w.lease_id WHERE w.run_id=? AND l.state!='released' AND l.id!=?)`, q.RunID, q.LeaseID).Scan(&differentLease); err != nil {
-			return err
-		}
-		if differentLease {
-			return ErrTransition
 		}
 		epoch, err = k.assignWriterTx(ctx, t.tx, q.RunID, q.Actor.id, q.LeaseID, q.ExpectedWriterEpoch)
 		if err != nil {
@@ -114,12 +105,14 @@ func (k *Kernel) AttachHuman(ctx context.Context, q AttachRequest) (int64, error
 }
 
 type WorktreeBaseline struct {
-	RepoPath     string         `json:"repo_path"`
-	HeadSHA      string         `json:"head_sha"`
-	TargetEnvoy  string         `json:"target_envoy"`
-	Strategy     string         `json:"strategy"`
-	DeletedPaths []string       `json:"deleted_paths,omitempty"`
-	DirtyFiles   []FileSnapshot `json:"dirty_files"`
+	SourceSpaceID string         `json:"source_space_id,omitempty"`
+	MinEgressRank EgressRank     `json:"min_egress_rank"`
+	RepoPath      string         `json:"repo_path"`
+	HeadSHA       string         `json:"head_sha"`
+	TargetEnvoy   string         `json:"target_envoy"`
+	Strategy      string         `json:"strategy"`
+	DeletedPaths  []string       `json:"deleted_paths,omitempty"`
+	DirtyFiles    []FileSnapshot `json:"dirty_files"`
 }
 type AdoptRequest struct {
 	Actor    Identity
@@ -129,9 +122,16 @@ type AdoptRequest struct {
 	Baseline WorktreeBaseline
 }
 
+// RepositorySource resolves only exact, registered canonical roots.
+func (k *Kernel) RepositorySource(path string) (RepositoryBinding, bool) {
+	b, ok := k.repositories[path]
+	return b, ok && filepath.IsAbs(path) && filepath.Clean(path) == path && b.SourceSpaceID != "" && b.MinEgressRank.valid()
+}
+
 func (k *Kernel) AdoptWorktree(ctx context.Context, q AdoptRequest) error {
 	b := q.Baseline
-	if !q.Actor.human() {
+	source, ok := k.RepositorySource(b.RepoPath)
+	if !q.Actor.human() || !ok || q.Run.TaintEgressRank < source.MinEgressRank {
 		return ErrAccessDenied
 	}
 	if !filepath.IsAbs(b.RepoPath) || filepath.Clean(b.RepoPath) != b.RepoPath || b.TargetEnvoy == "" || b.Strategy != q.Run.Strategy ||
@@ -158,11 +158,19 @@ func (k *Kernel) AdoptWorktree(ctx context.Context, q AdoptRequest) error {
 		}
 	}
 	b.DirtyFiles = files
+	b.SourceSpaceID, b.MinEgressRank = source.SourceSpaceID, source.MinEgressRank
 	data, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
 	return k.orchestrationTx(ctx, func(t transition) error {
+		d, err := evaluateGrant(ctx, t.tx, GrantKey{q.Actor.id, source.SourceSpaceID, "read_full"}, q.Run.TaintEgressRank)
+		if err != nil {
+			return err
+		}
+		if !d.Allowed {
+			return ErrAccessDenied
+		}
 		if err := k.createMatterTx(ctx, t.tx, q.Matter); err != nil {
 			return err
 		}

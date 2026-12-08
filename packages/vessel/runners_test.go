@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -68,7 +71,7 @@ func thinFixture(t *testing.T, rank RunRankFence, tool MCPTool) (InProcessThinRu
 }
 
 func recordEvents(dst *[]ExecutionEvent) EventStream {
-	return EventStream{Write: func(e ExecutionEvent) error { *dst = append(*dst, e); return nil }}
+	return EventStream{Write: func(_ context.Context, e ExecutionEvent) error { *dst = append(*dst, e); return nil }}
 }
 
 func TestDispatchProtocol(t *testing.T) {
@@ -303,7 +306,7 @@ signal.signal(signal.SIGTERM,signal.SIG_IGN)
 print("ready",flush=True)
 time.sleep(2)
 open("orphan","w").close()`}
-			stream := EventStream{Write: func(e ExecutionEvent) error {
+			stream := EventStream{Write: func(_ context.Context, e ExecutionEvent) error {
 				if e.Kind == Progress {
 					close(ready)
 				}
@@ -610,7 +613,7 @@ signal.signal(signal.SIGTERM,on_term)
 print("ready",flush=True)
 while True: signal.pause()`}
 	ready := make(chan struct{})
-	stream := EventStream{Write: func(e ExecutionEvent) error {
+	stream := EventStream{Write: func(_ context.Context, e ExecutionEvent) error {
 		if e.Kind == Progress {
 			close(ready)
 		}
@@ -678,5 +681,123 @@ func TestHumanTakeover(t *testing.T) {
 	env, err := h.TakeOver(t.Context(), target, "summary", nil, nil)
 	if err != nil || env.ScopedToken != "" || env.WriterEpoch != epoch || env.WorktreePath != old.WorktreePath || !strings.Contains(env.ContextPackText, "dirty_files") {
 		t.Fatal("human takeover", err)
+	}
+}
+
+func TestCheckpointIndexOnlyDrift(t *testing.T) {
+	dir := repoFixture(t)
+	stage := func(text string) {
+		file := filepath.Join(dir, "tracked")
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command("git", "-C", dir, "add", "tracked").Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("same working bytes"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage("staged one")
+	r, env := thinFixture(t, nil, MCPTool{})
+	env.WorktreePath = dir
+	ledger := &checkpointLedger{epoch: env.WriterEpoch}
+	h, err := NewHandoffCoordinator(env, r.Gateway.tokens, ledger, ledger, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.Begin(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	files, err := h.Inventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage("staged two")
+	current, digest, err := checkpointInventory(t.Context(), dir)
+	if err != nil || !slices.Equal(current, files) || digest == h.digest {
+		t.Fatal("index-only drift", err, current, files)
+	}
+	if _, err = h.CommitHuman(t.Context()); err == nil || ledger.epoch != env.WriterEpoch {
+		t.Fatal("committed changed index", err)
+	}
+}
+
+func TestBlockedEventDeliveryJoinsCleanup(t *testing.T) {
+	for _, kind := range []string{"s0", "s1"} {
+		t.Run(kind, func(t *testing.T) {
+			// net.Pipe has no buffering. The peer intentionally never reads.
+			sink, peer := net.Pipe()
+			defer sink.Close()
+			defer peer.Close()
+			r, env := thinFixture(t, nil, MCPTool{})
+			r.Client = modelFunc(func(context.Context, ModelRequest, func(string) error) (ModelTurn, error) { return ModelTurn{}, nil })
+			write := NDJSONSink(sink)
+			var writing atomic.Int32
+			entered := make(chan struct{})
+			var once sync.Once
+			stream := EventStream{Write: func(ctx context.Context, e ExecutionEvent) error {
+				writing.Add(1)
+				defer writing.Add(-1)
+				once.Do(func() { close(entered) })
+				return write(ctx, e)
+			}}
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			var mounts []string
+			var handle *RunnerHandle
+			if kind == "s1" {
+				harness, worker := sandboxFixture(t)
+				mounts = append(slices.Clone(worker.ReadOnlyMounts), worker.WorktreePath)
+				worker.ScopedToken = env.ScopedToken
+				worker.ActivityIdleTimeout = 5 * time.Second
+				harness.MCP = r.Gateway
+				harness.CommandOverride = []string{"/usr/bin/sleep", "30"}
+				handle = harness.Start(t.Context(), worker, stream)
+			} else {
+				env.ActivityIdleTimeout = 50 * time.Millisecond
+				handle = r.Start(t.Context(), env, stream)
+			}
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("writer never entered")
+			}
+			if kind == "s1" {
+				handle.Cancel()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			err := handle.Wait(ctx)
+			if ctx.Err() != nil || err == nil || writing.Load() != 0 {
+				t.Fatal("blocked delivery not joined", err)
+			}
+			if kind == "s0" && !errors.Is(err, ErrActivityIdle) {
+				t.Fatal(err)
+			}
+			if err := r.Gateway.tokens.WithScope(t.Context(), env.ScopedToken, func(TokenScope) error { return nil }); err == nil {
+				t.Fatal("token still live")
+			}
+			// Deleted directories can still be pinned by leaked mount descriptors.
+			fds, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, fd := range fds {
+				target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(target, tmp+"/") || slices.Contains(mounts, target) {
+					t.Fatalf("leaked descriptor %s -> %s", fd.Name(), target)
+				}
+			}
+			for _, pattern := range []string{"ayin-step-*", "ayin-skills-*"} {
+				matches, err := filepath.Glob(filepath.Join(tmp, pattern))
+				if err != nil || len(matches) > 0 {
+					t.Fatal(matches, err)
+				}
+			}
+		})
 	}
 }

@@ -243,15 +243,21 @@ func (r SubprocessHarnessRunner) Run(parent context.Context, env DispatchEnvelop
 	}
 	ctx, w := watchActivity(parent, env.ActivityIdleTimeout)
 	defer w.close()
+	var exited bool
 	if r.MCP != nil {
-		stop := context.AfterFunc(ctx, func() { r.MCP.tokens.Revoke(env.ScopedToken) })
-		defer stop()
+		revoked := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() { defer close(revoked); r.MCP.tokens.Revoke(env.ScopedToken) })
+		defer func() {
+			if !stop() {
+				<-revoked
+			}
+		}()
 	}
 	defer func() {
 		if r.MCP != nil {
 			r.MCP.tokens.Revoke(env.ScopedToken)
 		}
-		err = events.finish(parent, env, errors.Join(context.Cause(ctx), err))
+		err = events.finish(ctx, env, errors.Join(context.Cause(ctx), err), exited)
 	}()
 	launch := harnessLaunch{grace: r.TerminationGrace}
 	if launch.grace == 0 {
@@ -357,7 +363,7 @@ func (r SubprocessHarnessRunner) Run(parent context.Context, env DispatchEnvelop
 		return err
 	}
 	if err == nil {
-		err = events.emit(ctx, env, ExecutionEvent{Kind: Started})
+		err = events.emit(ctx, env, ExecutionEvent{Kind: Started, Process: &handle.Identity})
 	}
 	if err == nil {
 		err = consumeHarness(ctx, env, events, reader, w, len(r.CommandOverride) == 0)
@@ -365,7 +371,9 @@ func (r SubprocessHarnessRunner) Run(parent context.Context, env DispatchEnvelop
 	if err != nil {
 		w.cancel(err)
 	}
-	return errors.Join(err, handle.Wait())
+	err = errors.Join(err, handle.Wait())
+	exited = handle.process.cleanupErr == nil
+	return err
 }
 
 type activityReader struct {

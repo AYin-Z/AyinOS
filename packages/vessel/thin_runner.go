@@ -75,7 +75,7 @@ func (r InProcessThinRunner) Run(parent context.Context, env DispatchEnvelope, e
 	defer w.close()
 	defer func() {
 		r.Gateway.tokens.Revoke(env.ScopedToken)
-		err = events.finish(parent, env, errors.Join(context.Cause(ctx), err))
+		err = events.finish(ctx, env, errors.Join(context.Cause(ctx), err), false)
 	}()
 	route := ModelDestination{env.ProviderID, env.ModelRoute, env.TargetURL}
 	messages := []ModelMessage{{Role: "user", Text: env.ContextPackText}}

@@ -29,9 +29,14 @@ type projection struct {
 	Rank       *int     `json:"max_egress_rank"`
 	Tools      []string `json:"allowed_mcp_tools"`
 }
+type skillSkip struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
 type envoy struct {
-	Persona persona    `json:"persona"`
-	IAM     projection `json:"iam_projection"`
+	Skipped []skillSkip `json:"skipped_skills,omitempty"`
+	Persona persona     `json:"persona"`
+	IAM     projection  `json:"iam_projection"`
 }
 type skill struct {
 	ID        string   `json:"id"`
@@ -209,6 +214,8 @@ func loadRegistry(dir string) (registry, error) {
 		if !ok || !registryID.MatchString(p.ID) || path.Base(name) != p.ID+".yaml" || p.DisplayName == "" || p.RolePrompt == "" || p.DefaultModelRoute == "" || p.ResponseStyle == "" || len(p.PreferredSkills) == 0 || cap.SurfaceCap != "T0_TRUSTED_API" || cap.Rank == nil || *cap.Rank < 0 || *cap.Rank > 2 || len(cap.Spaces) == 0 || !validNames(cap.Spaces, spaceSelector) || !validNames(cap.Tools, registryID) {
 			return r, fmt.Errorf("%s: invalid persona or missing IAM projection", name)
 		}
+		var skipped []skillSkip
+		active := make([]string, 0, len(p.PreferredSkills))
 		for _, id := range p.PreferredSkills {
 			s, ok := r.skills[id]
 			if !ok {
@@ -219,8 +226,14 @@ func loadRegistry(dir string) (registry, error) {
 					return r, fmt.Errorf("%s: skill %s exceeds IAM tools", name, id)
 				}
 			}
+			if *s.Floor > *cap.Rank {
+				skipped = append(skipped, skillSkip{id, "egress_floor_exceeds_max_egress_rank"})
+				continue
+			}
+			active = append(active, id)
 		}
-		r.Envoys = append(r.Envoys, envoy{p, cap})
+		p.PreferredSkills = active
+		r.Envoys = append(r.Envoys, envoy{Persona: p, IAM: cap, Skipped: skipped})
 	}
 	return r, nil
 }

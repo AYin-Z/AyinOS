@@ -64,7 +64,7 @@ func TestCanonicalThreadAndBotSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer i.Close()
-	for _, kind := range []string{"app", "bot"} {
+	for _, kind := range []string{"", "app", "bot"} {
 		raw := messageJSON(kind, "thread", "root", "", "chat-a", "app-a", "same-message")
 		if _, err := ParseMessageThread(raw); !errors.Is(err, ErrIgnored) {
 			t.Fatalf("%s routed: %v", kind, err)
@@ -72,6 +72,10 @@ func TestCanonicalThreadAndBotSuppression(t *testing.T) {
 		if _, err := i.Receive(ctx, raw, time.Now()); !errors.Is(err, ErrIgnored) {
 			t.Fatalf("%s ingested: %v", kind, err)
 		}
+	}
+	var rows int
+	if err := i.db.QueryRow("SELECT (SELECT count(*) FROM deliveries_seen)+(SELECT count(*) FROM messages)").Scan(&rows); err != nil || rows != 0 {
+		t.Fatal("suppressed sender reached inbox ledger", rows, err)
 	}
 	// Sharing the same message and delivery IDs proves suppression precedes
 	// both the dedup tables and the existing monthly reservation.
@@ -416,16 +420,42 @@ func TestRing0CardHasOnlySummaryAndForgeLink(t *testing.T) {
 	ctx := context.Background()
 	approve := bindTestAction(t, i, ActionApprove)
 	forge := "https://forge.example.invalid"
-	o := CardOptions{Tenant: "tenant-a", App: "app-a", Chat: "chat-a", ForgeOrigin: forge}
+	o := CardOptions{Tenant: "tenant-a", App: "app-a", Chat: "chat-a", Ring0: true, ForgeOrigin: forge}
 	final := CardFinal{Body: "private details", Summary: "controlled summary", ForgeURL: forge + "/review/candidate"}
 	events := make(chan CardEvent, 1)
-	events <- CardEvent{Final: &final}
+	// Each following delta waits for a publisher acknowledgement from a different flush window.
+	frames := make(chan CardUpdate, 8)
+	go func() {
+		for n := 0; n < 3; n++ {
+			select {
+			case <-frames:
+			case <-t.Context().Done():
+				return
+			}
+			events <- CardEvent{Delta: "raw-private-delta"}
+		}
+		select {
+		case <-frames:
+		case <-t.Context().Done():
+			return
+		}
+		events <- CardEvent{Final: &final}
+	}()
 	var result CardUpdate
-	if err := i.RunCard(ctx, o, events, func(_ context.Context, update CardUpdate) error {
+	count := 0
+	if err := i.runCard(ctx, o, events, func(_ context.Context, update CardUpdate) error {
+		count++
+		if strings.Contains(string(update.JSON)+string(update.StatusOnlyJSON), "private") {
+			return errors.New("raw card frame")
+		}
+		frames <- update
 		result = update
 		return nil
-	}); err != nil {
+	}, time.Millisecond, time.Second); err != nil {
 		t.Fatal(err)
+	}
+	if count != 6 {
+		t.Fatal("missing refresh frame", count)
 	}
 	c := decodeCard(t, result)
 	e := c.Body.Elements

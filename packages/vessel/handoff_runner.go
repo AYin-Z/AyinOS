@@ -73,6 +73,7 @@ type HandoffCoordinator struct {
 	epochs  EpochAdvancer
 	stop    func(context.Context) error
 	phase   handoffPhase
+	digest  string
 	files   []DirtyFile
 	epoch   int64
 }
@@ -156,11 +157,14 @@ func (h *HandoffCoordinator) Inventory(ctx context.Context) ([]DirtyFile, error)
 	if err := h.reconciled(ctx); err != nil {
 		return nil, err
 	}
-	files, err := DirtyWorktreeInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
 	if err != nil {
 		return nil, err
 	}
-	h.files = files
+	if h.phase == fenced && digest != h.digest {
+		return nil, errors.New("worktree changed after checkpoint")
+	}
+	h.files, h.digest = files, digest
 	if h.phase != fenced {
 		h.phase = inventoried
 	}
@@ -231,11 +235,11 @@ func (h *HandoffCoordinator) TakeOver(ctx context.Context, target DispatchEnvelo
 	if err := h.reconciled(ctx); err != nil {
 		return empty, err
 	}
-	files, err := DirtyWorktreeInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
 	if err != nil {
 		return empty, err
 	}
-	if !slices.Equal(files, h.files) {
+	if digest != h.digest || !slices.Equal(files, h.files) {
 		return empty, errors.New("worktree changed after checkpoint")
 	}
 	switch target.AdapterKind {
@@ -301,16 +305,29 @@ func openCheckpointDir(path string) (*os.File, error) {
 }
 
 func DirtyWorktreeInventory(ctx context.Context, path string) ([]DirtyFile, error) {
-	return inventoryWorktree(ctx, path, nil)
+	return inventoryWorktree(ctx, path, nil, nil)
 }
 
 // WorktreeCheckpoint reads HEAD and the manifest against the same pinned root.
 func WorktreeCheckpoint(ctx context.Context, path string) (string, []DirtyFile, error) {
 	var head string
-	files, err := inventoryWorktree(ctx, path, &head)
+	files, err := inventoryWorktree(ctx, path, &head, nil)
 	return head, files, err
 }
-func inventoryWorktree(ctx context.Context, path string, head *string) ([]DirtyFile, error) {
+func checkpointInventory(ctx context.Context, path string) ([]DirtyFile, string, error) {
+	var head, index string
+	files, err := inventoryWorktree(ctx, path, &head, &index)
+	if err != nil {
+		return nil, "", err
+	}
+	body, err := json.Marshal(struct {
+		Head, Index string
+		Files       []DirtyFile
+	}{head, index, files})
+	return files, fmt.Sprintf("%x", sha256.Sum256(body)), err
+}
+
+func inventoryWorktree(ctx context.Context, path string, head, index *string) ([]DirtyFile, error) {
 	dir, err := openCheckpointDir(path)
 	if err != nil {
 		return nil, err
@@ -337,6 +354,13 @@ func inventoryWorktree(ctx context.Context, path string, head *string) ([]DirtyF
 			return nil, err
 		}
 		*head = strings.TrimSpace(string(raw))
+	}
+	if index != nil {
+		raw, err := checkpointGit(ctx, anchored, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z")
+		if err != nil {
+			return nil, err
+		}
+		*index = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
 	data, err := checkpointStatus(ctx, root, anchored)
 	if err != nil {
@@ -504,11 +528,11 @@ func (h *HandoffCoordinator) CommitHuman(ctx context.Context) (int64, error) {
 	if h.phase != inventoried {
 		return 0, errors.New("human handoff requires an inventory")
 	}
-	files, err := DirtyWorktreeInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
 	if err != nil {
 		return 0, err
 	}
-	if !slices.Equal(files, h.files) {
+	if digest != h.digest || !slices.Equal(files, h.files) {
 		return 0, errors.New("worktree changed after checkpoint")
 	}
 	epoch, err := h.revokeEpoch(ctx)

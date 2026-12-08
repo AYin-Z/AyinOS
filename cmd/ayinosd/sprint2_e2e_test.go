@@ -8,12 +8,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +37,10 @@ func TestSprint2Assembly(t *testing.T) {
 	requireOK(t, err)
 	requireOK(t, os.Chmod(c.dir, 0700))
 	c.sandboxOptions.AllowPGIDFallbackForTest = true
+	repo := t.TempDir()
+	privateRepo := t.TempDir()
+	c.repositoryFile = filepath.Join(t.TempDir(), "repos.json")
+	requireOK(t, os.WriteFile(c.repositoryFile, []byte(fmt.Sprintf(`{%q:{"source_space_id":"owner:personal","min_egress_rank":2},%q:{"source_space_id":"restricted","min_egress_rank":3}}`, repo, privateRepo)), 0600))
 	a, err := start(c)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, a.close()) })
@@ -71,6 +78,10 @@ func TestSprint2Assembly(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	secretary := catalog.Envoys[2]
+	if slices.Contains(secretary.Persona.PreferredSkills, "lazy-memory-harvest") || !slices.Contains(secretary.Skipped, skillSkip{"lazy-memory-harvest", "egress_floor_exceeds_max_egress_rank"}) {
+		t.Fatal(secretary)
+	}
 	if !slices.Equal(names, []string{"architect", "project-manager", "secretary", "teacher"}) || len(catalog.Envoys[3].IAM.Tools) != 0 || len(catalog.Envoys[0].IAM.Tools) == 0 {
 		t.Fatal(catalog)
 	}
@@ -85,7 +96,9 @@ func TestSprint2Assembly(t *testing.T) {
 	worker, sibling := started.Children[0], started.Children[1]
 	issue := func(id string) vessel.ScopedToken {
 		t.Helper()
-		token, err := a.issueToken(ctx, "local-gpu", vessel.TokenScope{Subject: "run:" + id, RunID: id, StepID: id + "/turn/1", MatterID: started.Matter, WriterEpoch: 1, DestClearance: 3, ExpiresAt: time.Now().Add(time.Minute)})
+		lease, err := a.kernel.CheckpointLease(ctx, id, "")
+		requireOK(t, err)
+		token, err := a.issueToken(ctx, "local-gpu", vessel.TokenScope{Subject: "run:" + id, RunID: id, StepID: lease.StepID, MatterID: started.Matter, WriterEpoch: 1, DestClearance: 3, ExpiresAt: time.Now().Add(time.Minute)})
 		requireOK(t, err)
 		return token
 	}
@@ -173,7 +186,6 @@ func TestSprint2Assembly(t *testing.T) {
 	ping(other, 401)
 	request("POST", "runs/root/cancel", `{"reason":"retry cleanup"}`, 200, nil)
 
-	repo := t.TempDir()
 	git := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
@@ -185,12 +197,15 @@ func TestSprint2Assembly(t *testing.T) {
 	git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "baseline")
 	requireOK(t, os.WriteFile(filepath.Join(repo, "work.txt"), []byte("work in progress"), 0600))
 	payload := fmt.Sprintf(`{"strategy":"single_agent","target_envoy":"architect","repo_path":%q,"run_id":"adopted","plan":{"goal":"review changes"}}`, repo)
+	request("POST", "matters/adopt", strings.Replace(payload, repo, privateRepo, 1), 403, nil)
+	request("POST", "matters/adopt", strings.Replace(payload, repo, t.TempDir(), 1), 403, nil)
+	request("POST", "matters/adopt", strings.Replace(payload, `"strategy":`, `"egress_rank":1,"strategy":`, 1), 403, nil)
 	link := filepath.Join(repo, "escape")
 	requireOK(t, os.Symlink(filepath.Dir(repo), link))
 	request("POST", "matters/adopt", payload, 400, nil)
 	requireOK(t, os.Remove(link))
 	request("POST", "matters/adopt", payload, 200, nil)
-	pack, err := a.packs.Assemble(ctx, axis.ContextPackRequest{RunID: "adopted", StepID: "adopted/turn/1", SpaceACL: map[string]axis.EgressRank{"owner:personal": 3}, MaxEgressRank: 3, RuneBudget: 512})
+	pack, err := a.packs.Assemble(ctx, axis.ContextPackRequest{RunID: "adopted", StepID: "adopted-turn-1", SpaceACL: map[string]axis.EgressRank{"owner:personal": 3}, MaxEgressRank: 3, RuneBudget: 512})
 	requireOK(t, err)
 	if !strings.HasPrefix(pack.Text, "Goal\nreview changes\nScopes\nnull\nhuman_worktree_delta | ") || !strings.Contains(pack.Text, repo) {
 		t.Fatal(pack.Text)
@@ -307,4 +322,229 @@ func TestMissingEnvoyProjection(t *testing.T) {
 	if _, err := start(c); err == nil {
 		t.Fatal("accepted orphaned persona and IAM projection")
 	}
+}
+
+// The fixture models the delegated controller on hosts without a writable
+// cgroup subtree. The workload and its worktree file lock are real.
+type lockedFileCgroup struct {
+	stop     sync.Once
+	file     string
+	pid      int
+	path     string
+	confirm  chan struct{}
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (g *lockedFileCgroup) Prepare(_ string, path string) (*os.File, error) {
+	g.path = path
+	return nil, nil
+}
+func (g *lockedFileCgroup) Attach(path string, pid int) error {
+	if path != g.path {
+		return errors.New("wrong group")
+	}
+	g.pid = pid
+	return nil
+}
+func (g *lockedFileCgroup) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
+	if path != g.path {
+		return errors.New("wrong group")
+	}
+	var killErr error
+	g.stop.Do(func() { killErr = syscall.Kill(-g.pid, syscall.SIGKILL) })
+	if killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
+		return killErr
+	}
+	// Wait for the namespace worker to release its writable open file.
+	f, err := os.OpenFile(g.file, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	g.once.Do(func() { close(g.observed) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.confirm:
+		return nil
+	}
+}
+
+func TestStrategyS1CompletionAndActiveAttach(t *testing.T) {
+	if os.Getenv("AYINOS_REQUIRE_BWRAP") != "1" {
+		t.Skip("requires Bubblewrap gate")
+	}
+	for _, attach := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attach=%t", attach), func(t *testing.T) {
+			c := testConfig(t, "eval")
+			if !attach {
+				c.offlineHarness = "/usr/bin/cat"
+			}
+			tree := filepath.Join(c.dir, "worktrees", "work")
+			group := &lockedFileCgroup{file: filepath.Join(tree, "held"), confirm: make(chan struct{}), observed: make(chan struct{})}
+			if attach {
+				c.sandboxOptions.CgroupController = group
+			} else {
+				c.sandboxOptions.AllowPGIDFallbackForTest = true
+			}
+			a, err := start(c)
+			requireOK(t, err)
+			t.Cleanup(func() { requireOK(t, a.close()) })
+			ctx := t.Context()
+			requireOK(t, os.Mkdir(tree, 0700))
+			for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base"}} {
+				requireOK(t, exec.Command("git", append([]string{"-C", tree}, args...)...).Run())
+			}
+			client := socketClient(t, filepath.Join(a.runDir, "cockpit.sock"))
+			post := func(path, body string) (int, error) {
+				r, err := client.Post("http://local/api/v1/"+path, "application/json", strings.NewReader(body))
+				if err != nil {
+					return 0, err
+				}
+				defer r.Body.Close()
+				_, err = io.Copy(io.Discard, r.Body)
+				return r.StatusCode, err
+			}
+			requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: "matter", Title: "offline", Domain: "user.task", SpaceID: "owner:personal", MaxEgressRank: 3}))
+			requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "run:work", SpaceID: "owner:personal", Role: "read_full"}, MaxEgressRank: 3}))
+			status, err := post("runs", `{"run_id":"work","matter_id":"matter","strategy":"single_agent","plan":{"goal":"offline work","single":{"adapter_kind":"codex","dest_clearance":3}}}`)
+			requireOK(t, err)
+			if status != 200 {
+				t.Fatal(status)
+			}
+
+			cmds, err := a.kernel.StrategyCommands(ctx, "work", 0)
+			requireOK(t, err)
+			if len(cmds) != 1 {
+				t.Fatal(cmds)
+			}
+			var step axis.DispatchStep
+			requireOK(t, json.Unmarshal(cmds[0].Arguments, &step))
+			rank := vessel.T2Shareable
+			env := vessel.DispatchEnvelope{RunID: "work", MatterID: "matter", SpaceID: "owner:personal", WorktreePath: tree, MountMaxEgressRank: &rank, WriterEpoch: 1}
+			var runner vessel.SubprocessHarnessRunner
+			if !attach {
+
+				state, err := a.kernel.GetRun(ctx, "work")
+				requireOK(t, err)
+				if state.State != "succeeded" || state.CheckpointSeq != 2 {
+					t.Fatal(state)
+				}
+				requireOK(t, a.kernel.ApplyStrategyEvent(ctx, "work", axis.StrategyEvent{Kind: axis.StepCompleted, SourceID: step.ID}))
+
+				return
+			}
+			token, err := a.issueToken(ctx, "local-gpu", vessel.TokenScope{Subject: "run:work", RunID: "work", StepID: step.ID, MatterID: "matter", LeaseID: cmds[0].LeaseID, WriterEpoch: 1, ExpiresAt: time.Now().Add(time.Minute)})
+			requireOK(t, err)
+			runner.CommandOverride = []string{"/usr/bin/python3", "-c", `import fcntl,signal
+with open("held","w") as fd:
+ fcntl.flock(fd,fcntl.LOCK_EX)
+ fd.write("locked")
+ fd.flush()
+ signal.pause()`}
+			finished := make(chan error, 1)
+			go func() { finished <- a.runS1Dispatch(ctx, cmds[0], env, runner) }()
+			for deadline := time.Now().Add(3 * time.Second); ; {
+				b, _ := os.ReadFile(group.file)
+				lease, err := a.kernel.CheckpointLease(ctx, "work", cmds[0].LeaseID)
+				requireOK(t, err)
+				if string(b) == "locked" && lease.State == "running" {
+					break
+				}
+				select {
+				case err := <-finished:
+					t.Fatalf("early exit: %v", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("S1 never acquired writable FD")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			epoch, err := a.kernel.AssignRunWriter(ctx, "work", "worker", cmds[0].LeaseID, 1)
+			requireOK(t, err)
+			result := make(chan error, 1)
+			go func() {
+				status, err := post("runs/work/attach", fmt.Sprintf(`{"expected_writer_epoch":%d,"summary":"human takeover"}`, epoch))
+				if err == nil && status != 200 {
+					err = fmt.Errorf("attach returned %d", status)
+				}
+				result <- err
+			}()
+			select {
+			case <-group.observed:
+			case err := <-result:
+				t.Fatalf("premature response: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("stop never observed")
+			}
+			state, err := a.kernel.GetRun(ctx, "work")
+			requireOK(t, err)
+			if state.WriterEpoch != epoch {
+				t.Fatal("CAS before cgroup confirmation", state)
+			}
+			if err := a.tokens.WithScope(ctx, token.JTI, func(vessel.TokenScope) error { return nil }); err == nil {
+				t.Fatal("worker token still live")
+			}
+			close(group.confirm)
+			requireOK(t, <-result)
+			if err := syscall.Kill(group.pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatal("launcher not reaped", err)
+			}
+			if err := <-finished; err == nil {
+				t.Fatal("worker survived takeover")
+			}
+			lease, err := a.kernel.CheckpointLease(ctx, "work", "")
+			requireOK(t, err)
+			if lease.ID == cmds[0].LeaseID {
+				t.Fatal("old lease reused")
+			}
+			requireOK(t, a.kernel.CheckRunWriter(ctx, "work", lease.StepID, "owner", lease.ID, epoch+1))
+		})
+	}
+}
+
+func TestHandoffDeliveryRejectsRevokedReadAndSession(t *testing.T) {
+	a, scope := fixtureRun(t)
+	ctx := t.Context()
+	key := axis.GrantKey{PrincipalID: "reviewer", SpaceID: "fixture", Role: "read_full"}
+	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: key, MaxEgressRank: 3}))
+	scope.Subject, scope.HumanSession = "reviewer", true
+	scope.AllowedTools = map[string]struct{}{"cockpit.handoff": {}}
+	token, err := a.issueToken(ctx, "local-gpu", scope)
+	requireOK(t, err)
+	m, err := a.kernel.GetMatter(ctx, "m")
+	requireOK(t, err)
+	payload := handoffDelivery{ContextPack: "private", matter: m, grantEpoch: scope.GrantEpoch}
+	r := httptest.NewRequest("POST", "/runs/r/handoff", nil)
+	r.AddCookie(&http.Cookie{Name: "__Host-ayinos", Value: token.JTI})
+	reject := func(c caller) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		if err := a.deliverOrchestration(w, r, c, "handoff", payload); !errors.Is(err, axis.ErrAccessDenied) || w.Body.Len() != 0 {
+			t.Fatal("delivered stale handoff", err, w.Body.String())
+		}
+	}
+	a.tokens.Revoke(token.JTI)
+	reject(caller{key.PrincipalID, &scope})
+	requireOK(t, a.kernel.RevokeGrant(ctx, key))
+	reject(caller{subject: key.PrincipalID})
+	// A matching epoch alone does not grant access.
+	payload.grantEpoch++
+	reject(caller{subject: key.PrincipalID})
 }

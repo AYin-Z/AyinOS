@@ -13,6 +13,9 @@
 
 ## v0.2 Sprint 2C Assembly
 
+- **`ceb437b` 复审修正**。活动 S1 的 attach 与 handoff 共享停机和清单复核，确认退出后在事务中创建人工租约。两个 writer 切换入口均拒绝未知或已派发待回执动作。新 S1 租约从预留到挂载准入有持久化阶段，旧记录按可能已启动处理。清单核验绑定 HEAD、Git index 的 blob/模式/阶段及脏文件 SHA-256。
+- adopt 在扫描前按服务端登记的仓库根、来源空间读权与最低秩准入，在落库事务中复核。黑板和交接包持交付围栏直到刷新响应。DAG 首次派发和重试均检查当前污点。eval 可显式装配离线 S1 可执行文件，通过真实 Bubblewrap 结算策略步骤。飞书 Ring-0 逐帧应用只读投影，项目群只接受 user 发送者，Envoy 目录返回因秩超限而跳过的技能。[装配接口](../../packages/web/README.md#sprint-2c-编排与接管)
+
 - 基线 `9b5e9f5`。守护进程在打开实例存储和监听器前加载四位 Envoy 的人格、独立 IAM 投影和 Skill，核验字段、ID、依赖及工具范围。Forge 对 `registry/iam/envoys.yaml` 和装载、授权代码执行候选审批。[注册表](../../registry/envoys/README.md)
 - 浏览器经 `127.0.0.1:8780` 的同源约束、人工会话和操作权限进入编排接口。CLI/IDE 通过 `<data-dir>/run/cockpit.sock` 的 0600 权限和 Linux 对端 UID 取得本机主人身份。新实例初始化 `owner:personal` 的主人读写授权，既有空间及撤权记录保留。黑板交付同时核对空间读取权限和出境上限。[接口和 CLI 示例](../../packages/web/README.md#sprint-2c-编排与接管)
 - `single_agent`、`supervisor_dag` 提交真实 Axis 检查点与子 Run。人工接管以 writer epoch 做 CAS，未对账动作阻断切换。接纳脏树记录 HEAD、文件摘要与删除路径；本地人工检查点交接封停旧步骤、复查库存、更新写租约。级联取消一并撤销后代能力并结算受影响的 S1 租约。端到端验收覆盖本地人工交接，模型供应商与真实 Codex/DSH 冷启动不在本次验收范围。[装配验收](../../cmd/ayinosd/sprint2_e2e_test.go)

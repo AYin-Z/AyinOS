@@ -285,12 +285,21 @@ func TestAttachReconciliationAndContext(t *testing.T) {
 	}
 	must(t, k.CheckRunWriter(ctx, "s", d.ID, "agent", l, epoch))
 	must(t, ledger.Resolve(ctx, a.Key, "confirmed", "receipt"))
+	if _, err = k.AttachHuman(ctx, req); err == nil {
+		t.Fatal("reused active worker lease")
+	}
+	req.LeaseID, req.StoppedLeaseID = "", l
 	newEpoch, err := k.AttachHuman(ctx, req)
 	must(t, err)
 	if newEpoch != epoch+1 {
 		t.Fatal(newEpoch)
 	}
-	must(t, k.CheckRunWriter(ctx, "s", d.ID, "owner", l, newEpoch))
+	human, err := k.CheckpointLease(ctx, "s", "")
+	must(t, err)
+	if human.ID == l {
+		t.Fatal("old lease reused")
+	}
+	must(t, k.CheckRunWriter(ctx, "s", human.StepID, "owner", human.ID, newEpoch))
 	if k.CheckRunWriter(ctx, "s", d.ID, "agent", l, epoch) == nil {
 		t.Fatal("old writer active")
 	}
@@ -307,7 +316,7 @@ func TestAttachReconciliationAndContext(t *testing.T) {
 	}
 }
 func TestAdoptWorktree(t *testing.T) {
-	k := testKernel(t, KernelOptions{})
+	k := testKernel(t, KernelOptions{Repositories: map[string]RepositoryBinding{"/work/repo": {"source", 2}}})
 	ctx := t.Context()
 	must(t, k.CreateSpace(ctx, Space{ID: "project", Kind: "project", MaxEgressRank: 3}))
 	grant(t, k, "owner", "project", "write", 3)
@@ -316,9 +325,19 @@ func TestAdoptWorktree(t *testing.T) {
 		Run: startInput("adopt", "single_agent"), RefID: "delta", Baseline: WorktreeBaseline{RepoPath: "/work/repo", HeadSHA: strings.Repeat("a", 40), TargetEnvoy: "engineer", Strategy: "single_agent", DirtyFiles: []FileSnapshot{{"src/file.go", ArtifactDigest("file")}}}}
 	q.Run.TaintEgressRank = 2
 	q.Run.Plan.Goal = "接续修改"
+	must(t, k.CreateSpace(ctx, Space{ID: "source", Kind: "project", MaxEgressRank: 3}))
+	if err := k.AdoptWorktree(ctx, q); !errors.Is(err, ErrAccessDenied) {
+		t.Fatal("missing source ACL", err)
+	}
+	grant(t, k, "owner", "source", "read_full", 2)
+	q.Run.TaintEgressRank = 1
+	if err := k.AdoptWorktree(ctx, q); !errors.Is(err, ErrAccessDenied) {
+		t.Fatal("downgrade", err)
+	}
+	q.Run.TaintEgressRank = 2
 	must(t, k.AdoptWorktree(ctx, q))
 	a := DefaultContextPackAssembler{k}
-	r := ContextPackRequest{RunID: "adopt", StepID: "adopt/turn/1", SpaceACL: map[string]EgressRank{"project": 2}, MaxEgressRank: 2, RuneBudget: 800}
+	r := ContextPackRequest{RunID: "adopt", StepID: "adopt-turn-1", SpaceACL: map[string]EgressRank{"project": 2}, MaxEgressRank: 2, RuneBudget: 800}
 	p, err := a.Assemble(ctx, r)
 	must(t, err)
 	if !strings.Contains(p.Text, "human_worktree_delta") || !strings.Contains(p.Text, q.Run.Plan.Goal) {
@@ -328,6 +347,7 @@ func TestAdoptWorktree(t *testing.T) {
 	must(t, err)
 	var baseline WorktreeBaseline
 	must(t, json.Unmarshal([]byte(page.ManifestPage), &baseline))
+	q.Baseline.SourceSpaceID, q.Baseline.MinEgressRank = "source", 2
 	if !reflect.DeepEqual(baseline, q.Baseline) || page.Entry.ContentSHA256 != ArtifactDigest(page.ManifestPage) {
 		t.Fatal(page)
 	}
@@ -419,11 +439,11 @@ func TestConcurrentStepReplayAndBudget(t *testing.T) {
 	if r := snapshot(t, k, "s"); r.State != "waiting_gate" || r.CheckpointSeq != 2 {
 		t.Fatal(r)
 	}
-	must(t, k.ApplyStrategyEvent(ctx, "s", StrategyEvent{GateDecided, "s/turn/1/continue", json.RawMessage(`{"approved":true}`)}))
+	must(t, k.ApplyStrategyEvent(ctx, "s", StrategyEvent{GateDecided, "s-turn-1/continue", json.RawMessage(`{"approved":true}`)}))
 	e = settleStep(t, k, "s", true, StepResult{NeedsWrite: true})
 	must(t, k.ApplyStrategyEvent(ctx, "s", e))
 	d, _ := lastDispatch(t, k, "s/worker")
-	if d.ReadOnly || d.AdapterKind == "in_process" {
+	if d.ReadOnly || d.AdapterKind != "codex" {
 		t.Fatal(d)
 	}
 }
@@ -482,15 +502,51 @@ func TestCommandTransactionAndRegisteredStrategy(t *testing.T) {
 	}
 	lease := cmds[2].LeaseID
 	must(t, k.ActivateLease(ctx, lease, nil, nil))
-	must(t, k.ApplyStrategyEvent(ctx, "plug", StrategyEvent{Kind: HumanOverride, SourceID: "intent"}))
+	// A pending external effect blocks both CAS paths without consuming the event.
+	ledger := &Ledger{k.db}
+	must(t, ledger.InitBudget(ctx, 10))
+	initial, err := k.AssignRunWriter(ctx, "plug", "agent", lease, 1)
+	must(t, err)
+	action, err := ledger.Prepare(ctx, Action{Run: "plug", Key: "external", Hash: "intent", Principal: "agent", ActorType: "agent", Source: "local", Authorization: "grant", Policy: "v1", Level: "L0", Epoch: initial})
+	must(t, err)
+	must(t, ledger.Approve(ctx, action.Key, action.Policy))
+	claimed, err := ledger.ClaimDispatch(ctx, action.Key, initial, action.Authorization)
+	must(t, err)
+	if !claimed {
+		t.Fatal("not claimed")
+	}
+	event := StrategyEvent{Kind: HumanOverride, SourceID: "intent"}
+	before := snapshot(t, k, "plug")
+	for _, state := range []string{"dispatched", "unknown"} {
+		if state == "unknown" {
+			must(t, ledger.RecoverUncertain(ctx))
+		}
+		a, err := ledger.Get(ctx, action.Key)
+		must(t, err)
+		if a.State != state {
+			t.Fatal(a)
+		}
+		if err := k.ApplyStrategyEvent(ctx, "plug", event); !errors.Is(err, ErrTransition) {
+			t.Fatal(state, err)
+		}
+		if _, err := k.AssignRunWriter(ctx, "plug", "owner", lease, initial); !errors.Is(err, ErrTransition) {
+			t.Fatal(state, err)
+		}
+		if got := snapshot(t, k, "plug"); !reflect.DeepEqual(got, before) {
+			t.Fatal(state, got)
+		}
+		must(t, k.CheckRunWriter(ctx, "plug", "work", "agent", lease, initial))
+	}
+	must(t, ledger.Resolve(ctx, action.Key, "confirmed", "receipt"))
+	must(t, k.ApplyStrategyEvent(ctx, "plug", event))
 	r := snapshot(t, k, "plug")
-	if r.State != "handoff" || r.WriterEpoch != 2 {
+	if r.State != "handoff" || r.WriterEpoch != initial+1 {
 		t.Fatal(r)
 	}
-	if _, err := k.AssignRunWriter(ctx, "plug", "other", lease, 2); err == nil {
+	if _, err := k.AssignRunWriter(ctx, "plug", "other", lease, r.WriterEpoch); err == nil {
 		t.Fatal("wrong handoff target")
 	}
-	epoch, err := k.AssignRunWriter(ctx, "plug", "owner", lease, 2)
+	epoch, err := k.AssignRunWriter(ctx, "plug", "owner", lease, r.WriterEpoch)
 	must(t, err)
 	must(t, k.CheckRunWriter(ctx, "plug", "work", "owner", lease, epoch))
 }
@@ -508,7 +564,7 @@ func TestDAGQuorumAndNarrowContext(t *testing.T) {
 	in := startInput("q", "supervisor_dag")
 	in.Plan.DAG = DAGConfig{JoinMode: "quorum", Quorum: 2, Nodes: []DAGNode{{ID: "a", ContextRefs: []string{"explicit"}}, {ID: "b"}, {ID: "c"}, {ID: "d", DependsOn: []string{"a", "b"}}}}
 	must(t, k.StartOrchestratedRun(ctx, in))
-	req := ContextPackRequest{RunID: "q/node/a/1", StepID: "q/node/a/1/turn/1", SpaceACL: map[string]EgressRank{"project": 1}, RuneBudget: 512}
+	req := ContextPackRequest{RunID: "q/node/a/1", StepID: strategyStepID("q/node/a/1", 1), SpaceACL: map[string]EgressRank{"project": 1}, RuneBudget: 512}
 	a := DefaultContextPackAssembler{k}
 	pack, err := a.Assemble(ctx, req)
 	must(t, err)
@@ -571,5 +627,33 @@ func TestChildLimitsRollback(t *testing.T) {
 	child.ID = "extra"
 	if !errors.Is(k.StartOrchestratedRun(ctx, child), ErrBudget) || k.CreateRun(ctx, child.RunInput) == nil {
 		t.Fatal("overbooked child reservation")
+	}
+}
+
+func TestDAGFirstDispatchAfterTaintPromotion(t *testing.T) {
+	k := testKernel(t, KernelOptions{})
+	orchestrationMatter(t, k)
+	ctx := t.Context()
+	in := startInput("dag", "supervisor_dag")
+	low := T2Shareable
+	in.Plan.DAG.Nodes = []DAGNode{{ID: "first"}, {ID: "second", DependsOn: []string{"first"}, Worker: SingleAgentConfig{DestClearance: &low}}}
+	must(t, k.StartOrchestratedRun(ctx, in))
+	const child = "dag/node/first/1"
+	must(t, k.PromoteRunTaint(ctx, child, 2))
+	stepEvent(t, k, child, true)
+	if r := snapshot(t, k, child); r.State != "succeeded" {
+		t.Fatal(r)
+	}
+	r := snapshot(t, k, "dag")
+	if r.State != "waiting_gate" || r.TaintEgressRank != 2 {
+		t.Fatal(r)
+	}
+	var state dagState
+	must(t, json.Unmarshal(r.StateBlob, &state))
+	if state.Blocked != "second" || state.Nodes[0].Status != "done" || state.Nodes[1].Attempt != 0 {
+		t.Fatal(state)
+	}
+	if _, err := k.GetRun(ctx, "dag/node/second/1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
 }

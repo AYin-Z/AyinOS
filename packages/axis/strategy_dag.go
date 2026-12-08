@@ -199,13 +199,6 @@ func (s SupervisorDAGStrategy) schedule(d *dagState) (json.RawMessage, []Command
 			continue
 		}
 		c := n.Spec.Worker
-		if n.Attempt == 1 && c.DestClearance != nil && *c.DestClearance < d.TaintEgressRank {
-			// The previous attempt learned higher-rank data. Stop before redispatch.
-			if blocked == "" {
-				blocked = n.Spec.ID
-			}
-			continue
-		}
 		if n.Attempt == 2 && n.Status != "retry_original" {
 			route := n.Spec.Escalation
 			if route == nil || route.ModelID == "" || !route.Clearance.valid() || route.Clearance < d.TaintEgressRank {
@@ -216,6 +209,13 @@ func (s SupervisorDAGStrategy) schedule(d *dagState) (json.RawMessage, []Command
 			}
 			c.Model = route.ModelID
 			c.DestClearance = &route.Clearance
+		}
+		if c.DestClearance != nil && *c.DestClearance < d.TaintEgressRank {
+			// Check the selected route on every attempt, including newly ready nodes.
+			if blocked == "" {
+				blocked = n.Spec.ID
+			}
+			continue
 		}
 		if c.AdapterKind != "" && c.AdapterKind != "in_process" && !c.ReadOnly {
 			c.RequireGate = true

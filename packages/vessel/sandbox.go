@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,9 +102,32 @@ func NewS1SandboxWithOptions(worktrees string, taint MountTaintRecorder, opts S1
 	return &S1Sandbox{options: opts, worktrees: root, floors: make(map[string]EgressRank), taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
 }
 
+// ProcessIdentity is captured before the launcher can be reaped or its PID reused.
+
+func launcherIdentity(pid int) (ProcessIdentity, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return ProcessIdentity{}, errors.New("invalid launcher stat")
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) <= 19 {
+		return ProcessIdentity{}, errors.New("missing launcher start time")
+	}
+	ticks, err := strconv.ParseInt(fields[19], 10, 64)
+	if err != nil || ticks <= 0 {
+		return ProcessIdentity{}, errors.New("invalid launcher start time")
+	}
+	return ProcessIdentity{int64(pid), ticks}, nil
+}
+
 type S1Handle struct {
-	Taint   EgressRank
-	process *sandboxProcess
+	Identity ProcessIdentity
+	Taint    EgressRank
+	process  *sandboxProcess
 }
 
 func (h *S1Handle) Wait() error {
@@ -481,14 +505,14 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 		return nil, errors.Join(err, lifetime.Close(), p.close())
 	}
 	s.active[step.ID] = p
-	var attachErr error
-	if p.controller != nil && group == nil {
+	identity, attachErr := launcherIdentity(p.cmd.Process.Pid)
+	if attachErr == nil && p.controller != nil && group == nil {
 		attachErr = p.controller.Attach(p.cgroup, p.cmd.Process.Pid)
-		if attachErr != nil {
-			// Attachment failed. Terminate the unregistered launcher as well.
-			attachErr = errors.Join(attachErr, p.cmd.Process.Kill())
-			cancel()
-		}
+	}
+	if attachErr != nil {
+		// Host verification failed. Terminate the unregistered launcher as well.
+		attachErr = errors.Join(attachErr, p.cmd.Process.Kill())
+		cancel()
 	}
 	for i, server := range p.servers {
 		listener := p.listeners[i]
@@ -516,11 +540,11 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 	if attachErr != nil {
 		if launch != nil {
 			// The harness joins teardown before releasing its mounts and pipes.
-			return &S1Handle{Taint: taint, process: p}, attachErr
+			return &S1Handle{Identity: identity, Taint: taint, process: p}, attachErr
 		}
 		return nil, attachErr
 	}
-	return &S1Handle{Taint: taint, process: p}, nil
+	return &S1Handle{Identity: identity, Taint: taint, process: p}, nil
 }
 
 // RevokeAndTerminate permanently fences this step ID for the sandbox lifetime.
