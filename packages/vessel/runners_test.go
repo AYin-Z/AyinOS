@@ -714,7 +714,7 @@ func TestCheckpointIndexOnlyDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage("staged two")
-	current, digest, err := checkpointInventory(t.Context(), dir)
+	current, digest, err := checkpointInventory(t.Context(), dir, "")
 	if err != nil || !slices.Equal(current, files) || digest == h.digest {
 		t.Fatal("index-only drift", err, current, files)
 	}

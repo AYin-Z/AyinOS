@@ -13,6 +13,7 @@ import (
 )
 
 type RepositoryBinding struct {
+	GitDir        string     `json:"-"`
 	SourceSpaceID string     `json:"source_space_id"`
 	MinEgressRank EgressRank `json:"min_egress_rank"`
 }

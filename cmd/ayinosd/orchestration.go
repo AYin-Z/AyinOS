@@ -461,10 +461,11 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		if !known || !filepath.IsAbs(q.Repo) {
 			return nil, badRequest
 		}
-		if _, err := a.readRepository(ctx, c, q.Repo, rank); err != nil {
+		source, err := a.readRepository(ctx, c, q.Repo, rank)
+		if err != nil {
 			return nil, err
 		}
-		head, files, err := vessel.WorktreeCheckpoint(ctx, q.Repo)
+		head, files, err := vessel.RegisteredWorktreeCheckpoint(ctx, q.Repo, source.GitDir)
 		if err != nil {
 			return nil, fmt.Errorf("%w: inventory: %v", badRequest, err)
 		}
@@ -545,13 +546,13 @@ func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnap
 	if err != nil {
 		return nil, err
 	}
-	sourceSpace := ""
+	sourceSpace, gitDir := "", ""
 	if repo != "" {
 		source, err := a.readRepository(ctx, c, repo, m.MaxEgressRank)
 		if err != nil {
 			return nil, err
 		}
-		sourceSpace = source.SourceSpaceID
+		sourceSpace, gitDir = source.SourceSpaceID, source.GitDir
 	} else {
 		repo, err = a.instanceWorktree(run.ID)
 		if err != nil {
@@ -572,7 +573,7 @@ func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnap
 		return nil, axis.ErrAccessDenied
 	}
 	req.StoppedLeaseID, req.LeaseID = l.ID, ""
-	old := vessel.DispatchEnvelope{RunID: run.ID, MatterID: m.ID, SpaceID: m.SpaceID, StepID: l.StepID, LeaseID: l.ID, WriterEpoch: req.ExpectedWriterEpoch, GrantEpoch: pack.GrantEpoch, WorktreePath: repo}
+	old := vessel.DispatchEnvelope{RunID: run.ID, MatterID: m.ID, SpaceID: m.SpaceID, StepID: l.StepID, LeaseID: l.ID, WriterEpoch: req.ExpectedWriterEpoch, GrantEpoch: pack.GrantEpoch, WorktreePath: repo, GitDir: gitDir}
 	coord, err := vessel.NewRunHandoffCoordinator(old, a.tokens, a.kernel, humanCheckpoint{a.kernel, req}, func(ctx context.Context) error {
 		if err := a.sandbox.RevokeAndTerminate(l.StepID); err != nil {
 			return err
@@ -749,6 +750,9 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 			kind := axis.StepCompleted
 			if e.Kind == vessel.Failed {
 				kind = axis.StepFailed
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
 			}
 			// Let an in-flight human checkpoint finish its CAS before processing
 			// an exit caused by that checkpoint.

@@ -8,12 +8,14 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // DispatchEnvelope is issued by the trusted scheduler. Durations on the wire
 // are nanoseconds. A nil mount classification retains S1's local-only default.
 type DispatchEnvelope struct {
+	GitDir             string      `json:"-"` // Host registration for an adopted worktree.
 	StepID             string      `json:"step_id"`
 	RunID              string      `json:"run_id"`
 	MatterID           string      `json:"matter_id"`
@@ -131,7 +133,13 @@ func ParseEvent(line []byte) (ExecutionEvent, error) {
 
 // NDJSONSink serializes events already cleared for this destination.
 func NDJSONSink(w io.Writer) func(context.Context, ExecutionEvent) error {
+	// An interrupted frame may be partial. The byte stream cannot be reused
+	// for the terminal event after that write fails.
+	var broken atomic.Bool
 	return func(ctx context.Context, e ExecutionEvent) error {
+		if broken.Load() {
+			return io.ErrClosedPipe
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -153,6 +161,9 @@ func NDJSONSink(w io.Writer) func(context.Context, ExecutionEvent) error {
 		wake := make(chan error, 1)
 		stop := context.AfterFunc(ctx, func() { wake <- dw.SetWriteDeadline(time.Now()) })
 		err := json.NewEncoder(w).Encode(e)
+		if err != nil {
+			broken.Store(true)
+		}
 		if !stop() {
 			err = errors.Join(err, <-wake)
 		}
@@ -191,7 +202,7 @@ func (s EventStream) emit(ctx context.Context, env DispatchEnvelope, e Execution
 		}
 	}
 	// Other activity (for example the model proxy) cannot extend a blocked write.
-	if env.ActivityIdleTimeout > 0 {
+	if e.Kind != Failed && env.ActivityIdleTimeout > 0 {
 		bounded, cancel := context.WithTimeoutCause(ctx, env.ActivityIdleTimeout, ErrActivityIdle)
 		defer cancel()
 		ctx = bounded
@@ -203,16 +214,18 @@ func (s EventStream) emit(ctx context.Context, env DispatchEnvelope, e Execution
 }
 
 func (s EventStream) finish(ctx context.Context, env DispatchEnvelope, runErr error, exited bool) error {
-	event := ExecutionEvent{Kind: Completed}
 	if runErr != nil {
-		event = ExecutionEvent{Kind: Failed, Reason: "step_failed"}
+		// The watchdog may have canceled ctx. Keep the writer epoch check and
+		// bound terminal persistence independently of activity and tool timeouts.
+		event := ExecutionEvent{Kind: Failed, Reason: "step_failed", ExitConfirmed: exited}
+		settlement, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return errors.Join(runErr, s.emit(settlement, env, event))
 	}
-	event.ExitConfirmed = exited
-	// The runner may have just honored cancellation. The terminal delivery
-	// still checks the live epoch before writing to the scheduler.
+	event := ExecutionEvent{Kind: Completed, ExitConfirmed: exited}
 	ctx, cancel := context.WithTimeout(ctx, env.ToolCallTimeout)
 	defer cancel()
-	return errors.Join(runErr, s.emit(ctx, env, event))
+	return s.emit(ctx, env, event)
 }
 
 var ErrActivityIdle = errors.New("step activity idle timeout")

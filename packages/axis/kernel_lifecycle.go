@@ -237,8 +237,8 @@ func (k *Kernel) AdmitMount(ctx context.Context, step, run, lease, space string,
 		if !valid || !d.Allowed || d.GrantEpoch != epoch {
 			return ErrAccessDenied
 		}
-		// Commit the starting boundary before returning permission to prepare a cgroup.
-		if err := changed(tx.ExecContext(ctx, "DELETE FROM pre_cgroup_leases WHERE lease=?", lease)); err != nil {
+		// Claim admission once while retaining the pre-cgroup recovery marker.
+		if err := changed(tx.ExecContext(ctx, "INSERT INTO admitted_pre_cgroup SELECT lease FROM pre_cgroup_leases WHERE lease=? ON CONFLICT DO NOTHING", lease)); err != nil {
 			return err
 		}
 		if err := k.promote(ctx, tx, run, rank); err != nil {
@@ -250,4 +250,13 @@ func (k *Kernel) AdmitMount(ctx context.Context, step, run, lease, space string,
 		return tx.QueryRowContext(ctx, "SELECT taint_egress_rank FROM v2_runs WHERE id=?", run).Scan(&inherited)
 	})
 	return inherited, err
+}
+
+// MarkCgroupPrepared commits the launch boundary after the controller has
+// created the lease directory and before the host can spawn a process.
+func (k *Kernel) MarkCgroupPrepared(ctx context.Context, lease string) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		return changed(tx.ExecContext(ctx, `DELETE FROM pre_cgroup_leases WHERE lease=? AND lease IN
+ (SELECT a.lease FROM admitted_pre_cgroup a JOIN leases l ON l.id=a.lease WHERE l.boot_id=? AND l.owner_instance_id=? AND l.state='reserved')`, lease, k.bootID, k.instanceID))
+	})
 }

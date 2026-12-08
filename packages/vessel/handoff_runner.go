@@ -157,7 +157,7 @@ func (h *HandoffCoordinator) Inventory(ctx context.Context) ([]DirtyFile, error)
 	if err := h.reconciled(ctx); err != nil {
 		return nil, err
 	}
-	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath, h.old.GitDir)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +235,7 @@ func (h *HandoffCoordinator) TakeOver(ctx context.Context, target DispatchEnvelo
 	if err := h.reconciled(ctx); err != nil {
 		return empty, err
 	}
-	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath, h.old.GitDir)
 	if err != nil {
 		return empty, err
 	}
@@ -304,19 +304,84 @@ func openCheckpointDir(path string) (*os.File, error) {
 	return dir, nil
 }
 
+// openGitDir opens the .git entry relative to the pinned worktree. Git gets
+// the resulting directory FD and never follows the gitfile a second time.
+func openGitDir(tree *os.File, path string) (*os.File, error) {
+	fd, err := syscall.Openat(int(tree.Fd()), ".git", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	entry := os.NewFile(uintptr(fd), filepath.Join(path, ".git"))
+	info, err := entry.Stat()
+	if err == nil && info.IsDir() {
+		return entry, nil
+	}
+	defer entry.Close()
+	if err != nil {
+		return nil, err
+	}
+	const maxGitfile = 1 << 20 // Git's gitfile size limit
+	if !info.Mode().IsRegular() || info.Size() > maxGitfile {
+		return nil, errors.New("invalid Git metadata entry")
+	}
+	data, err := io.ReadAll(io.LimitReader(entry, maxGitfile+1))
+	if err != nil {
+		return nil, err
+	}
+	target, ok := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), "gitdir: ")
+	if !ok || target == "" || len(data) > maxGitfile {
+		return nil, errors.New("invalid Git metadata pointer")
+	}
+	if !filepath.IsAbs(target) {
+		target = fmt.Sprintf("/proc/self/fd/%d/%s", tree.Fd(), target)
+	}
+	canonical, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return nil, err
+	}
+	return openCheckpointDir(canonical)
+}
+
+// ResolveGitDir records the canonical metadata directory at registration.
+func ResolveGitDir(path string) (string, error) {
+	tree, err := openCheckpointDir(path)
+	if err != nil {
+		return "", err
+	}
+	defer tree.Close()
+	gitDir, err := openGitDir(tree, path)
+	if err != nil {
+		return "", err
+	}
+	defer gitDir.Close()
+	return os.Readlink(fmt.Sprintf("/proc/self/fd/%d", gitDir.Fd()))
+}
+
 func DirtyWorktreeInventory(ctx context.Context, path string) ([]DirtyFile, error) {
-	return inventoryWorktree(ctx, path, nil, nil)
+	return inventoryWorktree(ctx, path, "", nil, nil)
 }
 
 // WorktreeCheckpoint reads HEAD and the manifest against the same pinned root.
 func WorktreeCheckpoint(ctx context.Context, path string) (string, []DirtyFile, error) {
+	return worktreeCheckpoint(ctx, path, "")
+}
+
+// RegisteredWorktreeCheckpoint requires the metadata pin from trusted registration.
+func RegisteredWorktreeCheckpoint(ctx context.Context, path, gitDir string) (string, []DirtyFile, error) {
+	if gitDir == "" {
+		return "", nil, errors.New("missing Git metadata binding")
+	}
+	return worktreeCheckpoint(ctx, path, gitDir)
+}
+
+func worktreeCheckpoint(ctx context.Context, path, gitDir string) (string, []DirtyFile, error) {
 	var head string
-	files, err := inventoryWorktree(ctx, path, &head, nil)
+	files, err := inventoryWorktree(ctx, path, gitDir, &head, nil)
 	return head, files, err
 }
-func checkpointInventory(ctx context.Context, path string) ([]DirtyFile, string, error) {
+func checkpointInventory(ctx context.Context, path, gitDir string) ([]DirtyFile, string, error) {
 	var head, index string
-	files, err := inventoryWorktree(ctx, path, &head, &index)
+	files, err := inventoryWorktree(ctx, path, gitDir, &head, &index)
 	if err != nil {
 		return nil, "", err
 	}
@@ -327,7 +392,7 @@ func checkpointInventory(ctx context.Context, path string) ([]DirtyFile, string,
 	return files, fmt.Sprintf("%x", sha256.Sum256(body)), err
 }
 
-func inventoryWorktree(ctx context.Context, path string, head, index *string) ([]DirtyFile, error) {
+func inventoryWorktree(ctx context.Context, path, expectedGitDir string, head, index *string) ([]DirtyFile, error) {
 	dir, err := openCheckpointDir(path)
 	if err != nil {
 		return nil, err
@@ -339,30 +404,35 @@ func inventoryWorktree(ctx context.Context, path string, head, index *string) ([
 		return nil, err
 	}
 	defer root.Close()
-	// Require the repository root; subdirectory-relative filtering could
-	// silently omit the rest of the worktree. Linked worktrees use a .git file.
-	info, err := root.Lstat(".git")
+	gitDir, err := openGitDir(dir, path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() && !info.Mode().IsRegular() {
-		return nil, errors.New("invalid Git metadata")
+	defer gitDir.Close()
+	if expectedGitDir != "" {
+		canonical, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", gitDir.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		if canonical != expectedGitDir {
+			return nil, errors.New("Git metadata directory differs from registration")
+		}
 	}
 	if head != nil {
-		raw, err := checkpointGit(ctx, anchored, "rev-parse", "--verify", "HEAD^{commit}")
+		raw, err := checkpointGit(ctx, anchored, gitDir, "rev-parse", "--verify", "HEAD^{commit}")
 		if err != nil {
 			return nil, err
 		}
 		*head = strings.TrimSpace(string(raw))
 	}
 	if index != nil {
-		raw, err := checkpointGit(ctx, anchored, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z")
+		raw, err := checkpointGit(ctx, anchored, gitDir, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z")
 		if err != nil {
 			return nil, err
 		}
 		*index = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
-	data, err := checkpointStatus(ctx, root, anchored)
+	data, err := checkpointStatus(ctx, root, anchored, gitDir)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +462,7 @@ func inventoryWorktree(ctx context.Context, path string, head, index *string) ([
 		files = append(files, file)
 	}
 	if head != nil {
-		current, err := checkpointGit(ctx, anchored, "rev-parse", "--verify", "HEAD^{commit}")
+		current, err := checkpointGit(ctx, anchored, gitDir, "rev-parse", "--verify", "HEAD^{commit}")
 		if err != nil {
 			return nil, err
 		}
@@ -404,17 +474,23 @@ func inventoryWorktree(ctx context.Context, path string, head, index *string) ([
 	return files, nil
 }
 
-func checkpointGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
+func checkpointGit(ctx context.Context, dir string, gitDir *os.File, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "/usr/bin/git", args...)
 	cmd.Dir = dir
-	cmd.Env = []string{"PATH=/usr/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_DIR=.git", "GIT_WORK_TREE=."}
+	cmd.Env = []string{"PATH=/usr/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_WORK_TREE=."}
+	if gitDir != nil {
+		cmd.ExtraFiles = []*os.File{gitDir}
+		cmd.Env = append(cmd.Env, "GIT_DIR=/proc/self/fd/3")
+	} else {
+		cmd.Env = append(cmd.Env, "GIT_DIR=.git")
+	}
 	return cmd.Output()
 }
 
 // Git status skips clean and ignored links. Check the whole exposed tree
 // through the pinned root before consulting Git. Never execute worktree-local
 // clean/process filters or hooks in the host inspector.
-func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]byte, error) {
+func checkpointStatus(ctx context.Context, root *os.Root, anchored string, gitDir *os.File) ([]byte, error) {
 	args := []string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false"}
 	err := fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -433,7 +509,11 @@ func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]by
 		}
 		// Status can recurse into submodules, which may declare their own
 		// filters. Command-line overrides are inherited by nested Git processes.
-		keys, err := checkpointGit(ctx, filepath.Join(anchored, filepath.Dir(path)), "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|process|required)$`)
+		metadata := gitDir
+		if path != ".git" {
+			metadata = nil
+		}
+		keys, err := checkpointGit(ctx, filepath.Join(anchored, filepath.Dir(path)), metadata, "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|process|required)$`)
 		var exit *exec.ExitError
 		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
 			return err
@@ -456,7 +536,7 @@ func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]by
 		return nil, err
 	}
 	args = append(args, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
-	data, err := checkpointGit(ctx, anchored, args...)
+	data, err := checkpointGit(ctx, anchored, gitDir, args...)
 	if err != nil {
 		return nil, fmt.Errorf("git worktree inventory: %w", err)
 	}
@@ -528,7 +608,7 @@ func (h *HandoffCoordinator) CommitHuman(ctx context.Context) (int64, error) {
 	if h.phase != inventoried {
 		return 0, errors.New("human handoff requires an inventory")
 	}
-	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath)
+	files, digest, err := checkpointInventory(ctx, h.old.WorktreePath, h.old.GitDir)
 	if err != nil {
 		return 0, err
 	}

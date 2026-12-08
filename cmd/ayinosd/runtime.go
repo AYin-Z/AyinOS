@@ -87,7 +87,11 @@ func loadRepositoryBindings(file string) (map[string]axis.RepositoryBinding, err
 		if canonical != root || root == "/" || !filepath.IsAbs(root) || v.Source == "" || v.Floor == nil || *v.Floor < 0 || *v.Floor > axis.T0LocalOnly {
 			return nil, errors.New("invalid repository binding")
 		}
-		bindings[root] = axis.RepositoryBinding{SourceSpaceID: v.Source, MinEgressRank: *v.Floor}
+		gitDir, err := vessel.ResolveGitDir(canonical)
+		if err != nil {
+			return nil, fmt.Errorf("register repository %s: %w", canonical, err)
+		}
+		bindings[canonical] = axis.RepositoryBinding{GitDir: gitDir, SourceSpaceID: v.Source, MinEgressRank: *v.Floor}
 	}
 	return bindings, nil
 }
@@ -201,6 +205,7 @@ func start(c config) (_ *application, err error) {
 		}
 	}
 	c.sandboxOptions.RetainCgroupUntilRelease = true
+	c.sandboxOptions.CgroupPrepared = a.kernel.MarkCgroupPrepared
 	a.sandbox, err = vessel.NewS1SandboxWithOptions(root, mountRecorder{a.kernel}, c.sandboxOptions)
 	if err != nil {
 		return nil, err

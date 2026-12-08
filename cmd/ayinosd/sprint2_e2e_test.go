@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,20 @@ func TestSprint2Assembly(t *testing.T) {
 	c.sandboxOptions.AllowPGIDFallbackForTest = true
 	repo := t.TempDir()
 	privateRepo := t.TempDir()
+	// Register a genuine linked worktree, whose metadata lives outside its root.
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git: %s %v", b, err)
+		}
+	}
+	git(privateRepo, "init", "-q")
+	git(privateRepo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "baseline")
+	mainRepo := t.TempDir()
+	git(mainRepo, "init", "-q")
+	git(mainRepo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "linked baseline")
+	git(mainRepo, "worktree", "add", "--detach", repo, "HEAD")
 	c.repositoryFile = filepath.Join(t.TempDir(), "repos.json")
 	requireOK(t, os.WriteFile(c.repositoryFile, []byte(fmt.Sprintf(`{%q:{"source_space_id":"owner:personal","min_egress_rank":2},%q:{"source_space_id":"restricted","min_egress_rank":3}}`, repo, privateRepo)), 0600))
 	a, err := start(c)
@@ -186,20 +201,30 @@ func TestSprint2Assembly(t *testing.T) {
 	ping(other, 401)
 	request("POST", "runs/root/cancel", `{"reason":"retry cleanup"}`, 200, nil)
 
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		if b, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git: %s %v", b, err)
-		}
-	}
-	git("init", "-q")
-	git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "baseline")
 	requireOK(t, os.WriteFile(filepath.Join(repo, "work.txt"), []byte("work in progress"), 0600))
 	payload := fmt.Sprintf(`{"strategy":"single_agent","target_envoy":"architect","repo_path":%q,"run_id":"adopted","plan":{"goal":"review changes"}}`, repo)
 	request("POST", "matters/adopt", strings.Replace(payload, repo, privateRepo, 1), 403, nil)
 	request("POST", "matters/adopt", strings.Replace(payload, repo, t.TempDir(), 1), 403, nil)
 	request("POST", "matters/adopt", strings.Replace(payload, `"strategy":`, `"egress_rank":1,"strategy":`, 1), 403, nil)
+	gitfile := filepath.Join(repo, ".git")
+	original, err := os.ReadFile(gitfile)
+	requireOK(t, err)
+	// Watch the external files themselves to prove rejection preceded any Git read.
+	watch, err := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
+	requireOK(t, err)
+	defer syscall.Close(watch)
+	for _, name := range []string{"HEAD", "index"} {
+		_, err := syscall.InotifyAddWatch(watch, filepath.Join(privateRepo, ".git", name), syscall.IN_OPEN)
+		requireOK(t, err)
+	}
+	redirect := []byte("gitdir: " + filepath.Join(privateRepo, ".git") + "\n")
+	requireOK(t, os.WriteFile(gitfile, redirect, 0600))
+	request("POST", "matters/adopt", payload, 400, nil)
+	var events [4096]byte
+	if n, err := syscall.Read(watch, events[:]); !errors.Is(err, syscall.EAGAIN) {
+		t.Fatalf("external Git metadata opened during rejected adopt: bytes=%d err=%v", n, err)
+	}
+	requireOK(t, os.WriteFile(gitfile, original, 0600))
 	link := filepath.Join(repo, "escape")
 	requireOK(t, os.Symlink(filepath.Dir(repo), link))
 	request("POST", "matters/adopt", payload, 400, nil)
@@ -516,6 +541,48 @@ with open("held","w") as fd:
 			}
 			requireOK(t, a.kernel.CheckRunWriter(ctx, "work", lease.StepID, "owner", lease.ID, epoch+1))
 		})
+	}
+}
+
+func TestStrategyS1IdleTimeoutSettlesFailure(t *testing.T) {
+	if os.Getenv("AYINOS_REQUIRE_BWRAP") != "1" {
+		t.Skip("requires Bubblewrap gate")
+	}
+	c := testConfig(t, "eval")
+	c.sandboxOptions.AllowPGIDFallbackForTest = true
+	a, err := start(c)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, a.close()) })
+	ctx := t.Context()
+	m := axis.Matter{ID: "m", Title: "idle", Domain: "user.task", SpaceID: "owner:personal", MaxEgressRank: 3}
+	var plan axis.RunPlan
+	requireOK(t, json.Unmarshal([]byte(`{"goal":"idle","single":{"adapter_kind":"codex","dest_clearance":3}}`), &plan))
+	requireOK(t, a.kernel.StartMatterRun(ctx, m, axis.StartRunInput{RunInput: axis.RunInput{ID: "idle", MatterID: m.ID, Strategy: "single_agent"}, Plan: plan}))
+	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "run:idle", SpaceID: m.SpaceID, Role: "read_full"}, MaxEgressRank: 3}))
+	cmds, err := a.kernel.StrategyCommands(ctx, "idle", 0)
+	requireOK(t, err)
+	if len(cmds) != 1 {
+		t.Fatal(cmds)
+	}
+	tree, err := a.instanceWorktree("idle")
+	requireOK(t, err)
+	requireOK(t, os.Mkdir(tree, 0700))
+	env := vessel.DispatchEnvelope{RunID: "idle", MatterID: m.ID, SpaceID: m.SpaceID, WorktreePath: tree, WriterEpoch: 1, ActivityIdleTimeout: 500 * time.Millisecond}
+	runner := vessel.SubprocessHarnessRunner{CommandOverride: []string{"/usr/bin/sleep", "30"}, TerminationGrace: 50 * time.Millisecond}
+	err = a.runS1Dispatch(ctx, cmds[0], env, runner)
+	if !errors.Is(err, vessel.ErrActivityIdle) {
+		t.Fatalf("expected runner idle timeout: %v", err)
+	}
+	// Read the committed event, step and lease from a separate connection.
+	db, err := sql.Open("sqlite", filepath.Join(c.dir, "axis.db"))
+	requireOK(t, err)
+	defer db.Close()
+	var run, step, lease string
+	requireOK(t, db.QueryRowContext(ctx, `SELECT r.state,s.status,l.state FROM strategy_events e
+ JOIN v2_runs r ON r.id=e.run JOIN steps s ON s.run_id=r.id AND s.id=e.source
+ JOIN leases l ON l.step_id=s.id WHERE r.id=? AND e.kind=? AND l.id=? AND s.started_at IS NOT NULL`, env.RunID, axis.StepFailed, cmds[0].LeaseID).Scan(&run, &step, &lease))
+	if run != "failed" || step != "failed" || lease != "released" {
+		t.Fatalf("run=%s step=%s lease=%s", run, step, lease)
 	}
 }
 

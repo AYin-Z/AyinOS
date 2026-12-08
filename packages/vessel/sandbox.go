@@ -60,6 +60,8 @@ type S1Step struct {
 }
 
 type S1SandboxOptions struct {
+	// CgroupPrepared records successful physical preparation before launch.
+	CgroupPrepared   func(ctx context.Context, leaseID string) error
 	CgroupController CgroupController
 	// A ledger-backed host retires the empty directory after durable lease release.
 	RetainCgroupUntilRelease bool
@@ -380,6 +382,28 @@ func sandboxArgs(step S1Step, socketDir string, mounts ...string) []string {
 	return append(args, step.Argv...)
 }
 
+// Serialize directory creation with the revocation tombstone. Release the lock
+// before recording preparation in Axis, whose promotion fence can call back here.
+func (s *S1Sandbox) prepareCgroup(step S1Step, p *sandboxProcess) (*os.File, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked[step.ID] {
+		return nil, errors.New("step unavailable")
+	}
+	group, err := s.options.CgroupController.Prepare(step.LeaseID, p.cgroup)
+	if err != nil {
+		unavailable := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
+		if s.options.AllowPGIDFallbackForTest && unavailable {
+			return nil, nil
+		}
+		return nil, err
+	}
+	p.controller = s.options.CgroupController
+	_, native := p.controller.(linuxCgroupController)
+	p.retireOnExit = native && !s.options.RetainCgroupUntilRelease
+	return group, nil
+}
+
 func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	return s.start(ctx, step, nil)
 }
@@ -419,6 +443,25 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 	if !taint.valid() || taint < mountRank {
 		return nil, errors.New("mount taint was not committed")
 	}
+	dir, err := os.MkdirTemp("", "ayin-step-")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, socketStepKey{}, step.ID))
+	p := &sandboxProcess{dir: dir, run: step.RunID, cancel: cancel, done: make(chan struct{})}
+	p.cgroup = LeaseCgroupPath(step.ID, step.LeaseID)
+	group, err := s.prepareCgroup(step, p)
+	if err != nil {
+		return nil, errors.Join(err, p.close())
+	}
+	if group != nil {
+		defer group.Close()
+	}
+	if p.controller != nil && s.options.CgroupPrepared != nil {
+		if err := s.options.CgroupPrepared(ctx, step.LeaseID); err != nil {
+			return nil, errors.Join(err, p.close())
+		}
+	}
 	// Never call into Axis while holding the process registry lock. A revoke
 	// during taint recording leaves a tombstone observed here before launch.
 	// Recheck the reservation after the Axis transaction and before launch.
@@ -427,23 +470,17 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if step.GrantEpoch < s.minEpoch || s.revoked[step.ID] || s.active[step.ID] != nil {
-		return nil, errors.New("step unavailable")
+		return nil, errors.Join(errors.New("step unavailable"), p.close())
 	}
 	taint = max(taint, s.floors[step.RunID])
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errors.Join(err, p.close())
 	}
 	tree, err := os.OpenFile(filepath.Join(s.worktrees, step.Worktree), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, p.close())
 	}
 	defer tree.Close()
-	dir, err := os.MkdirTemp("", "ayin-step-")
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, socketStepKey{}, step.ID))
-	p := &sandboxProcess{dir: dir, run: step.RunID, cancel: cancel, done: make(chan struct{})}
 	err = p.openSockets(ctx, step, taint)
 	if err != nil {
 		return nil, errors.Join(err, p.close())
@@ -469,20 +506,7 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 		p.cmd.ExtraFiles = append(p.cmd.ExtraFiles, launch.files...)
 	}
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	p.cgroup = LeaseCgroupPath(step.ID, step.LeaseID)
-	group, err := s.options.CgroupController.Prepare(step.LeaseID, p.cgroup)
-	if err != nil {
-		unavailable := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
-		if !s.options.AllowPGIDFallbackForTest || !unavailable {
-			return nil, errors.Join(err, lifetime.Close(), p.close())
-		}
-	} else {
-		p.controller = s.options.CgroupController
-		_, native := p.controller.(linuxCgroupController)
-		p.retireOnExit = native && !s.options.RetainCgroupUntilRelease
-	}
 	if group != nil {
-		defer group.Close()
 		p.cmd.SysProcAttr.UseCgroupFD = true
 		p.cmd.SysProcAttr.CgroupFD = int(group.Fd())
 	}

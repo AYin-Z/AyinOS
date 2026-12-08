@@ -14,7 +14,7 @@
 | `POST /runs/{id}/handoff` | 与 attach 使用相同输入。以已登记的工作树或实例的 `worktrees/<run_id>` 核验人工交接，返回新 epoch、脏文件清单与上下文包。多个候选租约须明确指定。 |
 | `POST /runs/{id}/cancel` | 提交 `reason`。返回已取消的 Run ID；重复请求可继续结算上次中断的租约清理。 |
 
-守护进程以 `--adopt-repositories <JSON 文件>` 加载受信登记表，缺省为空。键为工作树的规范绝对路径，值例如 `{"source_space_id":"owner:personal","min_egress_rank":3}`。读权不足、未登记或请求降低最低秩均返回 403。交接复核 HEAD、Git index 模式与 blob、脏文件字节，在读授权和会话围栏内刷新响应。活动 S1 的 attach 成功表示物理退出已确认，新人工租约已安装。
+守护进程以 `--adopt-repositories <JSON 文件>` 加载受信登记表，缺省为空。键为工作树的规范绝对路径，值例如 `{"source_space_id":"owner:personal","min_egress_rank":3}`。启动登记时工作树必须已有 `.git` 目录或有效的 gitfile。adopt 和后续交接都将其目标与登记时的规范 Git 元数据目录比对，再经该目录的文件描述符读取。读权不足、未登记或请求降低最低秩均返回 403。交接复核 HEAD、Git index 模式与 blob、脏文件字节，在读授权和会话围栏内刷新响应。活动 S1 的 attach 成功表示物理退出已确认，新人工租约已安装。
 
 eval 实例可用 `--offline-s1-harness /usr/bin/cat` 让已提交的 S1 命令调用隔离环境内的指定离线程序。需预备实例的每个 Run 工作树并授予 Run 主体对应的 `read_full` 权限，未分类挂载使用秩 3。Run ID 无法直接作为 S1 路径时使用 `hash-<SHA-256>`。已提交创建后若离线派发失败，响应保留 Run ID 并返回 `dispatch_error` 供对账。正常退出的租约结算与策略完成事件在同一事务提交。
 

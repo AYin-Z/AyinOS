@@ -186,6 +186,8 @@ const orchestrationSchema = actionRunSchema + `
 -- Only new reservations get a pre-launch marker. Legacy leases have unknown
 -- launch state and always need physical exit evidence.
 CREATE TABLE IF NOT EXISTS pre_cgroup_leases(lease TEXT PRIMARY KEY REFERENCES leases(id)) STRICT;
+-- Admission is single-use. Keep its parent marker until the directory exists.
+CREATE TABLE IF NOT EXISTS admitted_pre_cgroup(lease TEXT PRIMARY KEY REFERENCES pre_cgroup_leases(lease) ON DELETE CASCADE) STRICT;
 CREATE TRIGGER IF NOT EXISTS clear_pre_cgroup AFTER UPDATE OF state ON leases WHEN new.state!='reserved'
  BEGIN DELETE FROM pre_cgroup_leases WHERE lease=new.id; END;
 

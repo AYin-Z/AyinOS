@@ -846,9 +846,16 @@ func TestRestartReconcilesBeforeRevoke(t *testing.T) {
 			_, err = k.AdmitMount(ctx, step, "r", l.ID, "space", 0, 0)
 			requireOK(t, err)
 		}
+		if step == "prior" || step == "expired" {
+			requireOK(t, k.MarkCgroupPrepared(ctx, l.ID))
+		}
 		group.path = *l.CgroupPath
 	}
 	reserve("unstarted", time.Hour)
+	reserve("admitted", time.Hour)
+	if _, err := os.Lstat(group.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected absent cgroup after admission, got %v", err)
+	}
 	requireOK(t, a.close())
 	a, err = start(c)
 	requireOK(t, err)

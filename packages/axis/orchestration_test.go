@@ -316,7 +316,7 @@ func TestAttachReconciliationAndContext(t *testing.T) {
 	}
 }
 func TestAdoptWorktree(t *testing.T) {
-	k := testKernel(t, KernelOptions{Repositories: map[string]RepositoryBinding{"/work/repo": {"source", 2}}})
+	k := testKernel(t, KernelOptions{Repositories: map[string]RepositoryBinding{"/work/repo": {SourceSpaceID: "source", MinEgressRank: 2}}})
 	ctx := t.Context()
 	must(t, k.CreateSpace(ctx, Space{ID: "project", Kind: "project", MaxEgressRank: 3}))
 	grant(t, k, "owner", "project", "write", 3)
