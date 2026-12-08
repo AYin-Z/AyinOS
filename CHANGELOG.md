@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 18:41:39 +08:00`** adopt 登记表新增必填的 `git_dir`，重启时核对 Git 元数据目录。策略步骤在租约激活前失败时也可原子释放预留租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
+
 - **`2026-12-08 18:37:57 +08:00`** 修正 `30c853d` 复审余项。adopt 绑定 Git 元数据目录，S1 在建组前崩溃后可恢复，idle 超时后原子提交失败事件并释放租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
 
 - **`2026-12-08 18:21:12 +08:00`** 修复 `ceb437b` 的 12 项 Sprint 2 审查发现。人工接管等待 S1 退出，仓库接纳使用服务端来源授权，Ring-0 投影从首帧生效。离线 eval 运行器消费策略命令并回写步骤结果。[修复及验收](docs/project/status.md#v02-sprint-2c-assembly)

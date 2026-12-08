@@ -359,7 +359,7 @@ func (k *Kernel) SettleStrategyStep(ctx context.Context, run, step, lease string
 	return k.orchestrationTx(ctx, func(t transition) error {
 		var valid bool
 		if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases l JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id
- WHERE l.id=? AND s.id=? AND r.id=? AND r.writer_epoch=? AND l.owner_instance_id=? AND l.state='running')`, lease, step, run, epoch, k.instanceID).Scan(&valid); err != nil {
+ WHERE l.id=? AND s.id=? AND r.id=? AND r.writer_epoch=? AND l.owner_instance_id=? AND l.state IN ('reserved','running'))`, lease, step, run, epoch, k.instanceID).Scan(&valid); err != nil {
 			return err
 		}
 		if !valid {

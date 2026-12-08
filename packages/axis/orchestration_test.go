@@ -70,6 +70,27 @@ func stepEvent(t *testing.T, k *Kernel, run string, success bool) {
 	must(t, k.ApplyStrategyEvent(t.Context(), run, e))
 }
 
+func TestSettleStrategyStepBeforeActivation(t *testing.T) {
+	k := testKernel(t, KernelOptions{})
+	orchestrationMatter(t, k)
+	ctx := t.Context()
+	in := startInput("pre-activation", "single_agent")
+	must(t, k.StartOrchestratedRun(ctx, in))
+	step, lease := lastDispatch(t, k, in.ID)
+	epoch := snapshot(t, k, in.ID).WriterEpoch
+	if err := k.SettleStrategyStep(ctx, in.ID, step.ID, lease, epoch, StepCompleted); !errors.Is(err, ErrTransition) {
+		t.Fatalf("completion before activation: %v", err)
+	}
+	must(t, k.SettleStrategyStep(ctx, in.ID, step.ID, lease, epoch, StepFailed))
+	var status, state string
+	must(t, k.db.QueryRowContext(ctx, `SELECT s.status,l.state FROM steps s JOIN leases l ON l.step_id=s.id
+ JOIN strategy_events e ON e.run=s.run_id AND e.source=s.id WHERE s.id=? AND l.id=? AND e.kind=? AND s.started_at IS NULL`,
+		step.ID, lease, StepFailed).Scan(&status, &state))
+	if run := snapshot(t, k, in.ID); status != "failed" || state != "released" || run.State != "failed" {
+		t.Fatalf("pre-activation failure: step=%s lease=%s run=%s", status, state, run.State)
+	}
+}
+
 func TestOrchestrationCycleRollsBack(t *testing.T) {
 	s := SupervisorDAGStrategy{Config: DAGConfig{Nodes: []DAGNode{{ID: "b", DependsOn: []string{"a"}}, {ID: "a", DependsOn: []string{"b"}}}}}
 	if _, _, err := s.Init(StrategyReadView{}, RunInput{}); !errors.Is(err, ErrTransition) {

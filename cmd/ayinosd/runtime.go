@@ -67,6 +67,7 @@ func loadRepositoryBindings(file string) (map[string]axis.RepositoryBinding, err
 	}
 	defer f.Close()
 	var raw map[string]struct {
+		GitDir string           `json:"git_dir"`
 		Source string           `json:"source_space_id"`
 		Floor  *axis.EgressRank `json:"min_egress_rank"`
 	}
@@ -87,11 +88,17 @@ func loadRepositoryBindings(file string) (map[string]axis.RepositoryBinding, err
 		if canonical != root || root == "/" || !filepath.IsAbs(root) || v.Source == "" || v.Floor == nil || *v.Floor < 0 || *v.Floor > axis.T0LocalOnly {
 			return nil, errors.New("invalid repository binding")
 		}
+		if !filepath.IsAbs(v.GitDir) || filepath.Clean(v.GitDir) != v.GitDir {
+			return nil, fmt.Errorf("register repository %s: git_dir must be a canonical absolute path", root)
+		}
 		gitDir, err := vessel.ResolveGitDir(canonical)
 		if err != nil {
 			return nil, fmt.Errorf("register repository %s: %w", canonical, err)
 		}
-		bindings[canonical] = axis.RepositoryBinding{GitDir: gitDir, SourceSpaceID: v.Source, MinEgressRank: *v.Floor}
+		if gitDir != v.GitDir {
+			return nil, fmt.Errorf("register repository %s: Git metadata directory differs from registered git_dir", root)
+		}
+		bindings[canonical] = axis.RepositoryBinding{GitDir: v.GitDir, SourceSpaceID: v.Source, MinEgressRank: *v.Floor}
 	}
 	return bindings, nil
 }

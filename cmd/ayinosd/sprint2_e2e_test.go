@@ -55,7 +55,9 @@ func TestSprint2Assembly(t *testing.T) {
 	git(mainRepo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "linked baseline")
 	git(mainRepo, "worktree", "add", "--detach", repo, "HEAD")
 	c.repositoryFile = filepath.Join(t.TempDir(), "repos.json")
-	requireOK(t, os.WriteFile(c.repositoryFile, []byte(fmt.Sprintf(`{%q:{"source_space_id":"owner:personal","min_egress_rank":2},%q:{"source_space_id":"restricted","min_egress_rank":3}}`, repo, privateRepo)), 0600))
+	linkedGitDir, err := vessel.ResolveGitDir(repo)
+	requireOK(t, err)
+	requireOK(t, os.WriteFile(c.repositoryFile, []byte(fmt.Sprintf(`{%q:{"git_dir":%q,"source_space_id":"owner:personal","min_egress_rank":2},%q:{"git_dir":%q,"source_space_id":"restricted","min_egress_rank":3}}`, repo, linkedGitDir, privateRepo, filepath.Join(privateRepo, ".git"))), 0600))
 	a, err := start(c)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, a.close()) })
@@ -259,6 +261,48 @@ func TestSprint2Assembly(t *testing.T) {
 				t.Fatalf("%s %s", path, resp.Status)
 			}
 		}
+	}
+}
+
+func TestRepositoryBindingRequiresCanonicalGitDir(t *testing.T) {
+	repo := t.TempDir()
+	gitDir := filepath.Join(repo, ".git")
+	requireOK(t, os.Mkdir(gitDir, 0700))
+	alias := filepath.Join(repo, "alias")
+	requireOK(t, os.Symlink(gitDir, alias))
+	for name, field := range map[string]string{
+		"missing": "", "empty": `"git_dir":"",`, "relative": `"git_dir":".git",`,
+		"unclean": fmt.Sprintf(`"git_dir":%q,`, repo+"/./.git"),
+		"symlink": fmt.Sprintf(`"git_dir":%q,`, alias),
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "repos.json")
+			requireOK(t, os.WriteFile(file, []byte(fmt.Sprintf(`{%q:{%s"source_space_id":"owner:personal","min_egress_rank":2}}`, repo, field)), 0600))
+			if _, err := loadRepositoryBindings(file); err == nil {
+				t.Fatal("accepted invalid git_dir")
+			}
+		})
+	}
+}
+
+func TestRestartRejectsRedirectedGitfile(t *testing.T) {
+	c := testConfig(t, "prod")
+	repo, gitDir, other := t.TempDir(), t.TempDir(), t.TempDir()
+	requireOK(t, exec.Command("git", "init", "-q", "--separate-git-dir", gitDir, repo).Run())
+	requireOK(t, exec.Command("git", "init", "-q", "--bare", other).Run())
+	c.repositoryFile = filepath.Join(t.TempDir(), "repos.json")
+	requireOK(t, os.WriteFile(c.repositoryFile, []byte(fmt.Sprintf(`{%q:{"git_dir":%q,"source_space_id":"owner:personal","min_egress_rank":2}}`, repo, gitDir)), 0600))
+	a, err := start(c)
+	requireOK(t, err)
+	requireOK(t, a.close())
+	requireOK(t, os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+other+"\n"), 0600))
+	a, err = start(c)
+	if err == nil {
+		requireOK(t, a.close())
+		t.Fatal("restarted with redirected Git metadata")
+	}
+	if !strings.Contains(err.Error(), "differs from registered git_dir") {
+		t.Fatalf("unexpected restart error: %v", err)
 	}
 }
 
