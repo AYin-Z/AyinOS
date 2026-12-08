@@ -1,6 +1,6 @@
 # ADR 0001: 项目立项范围、唯一开发入口与跨仓边界
 
-- **状态**：Accepted
+- **状态**：Accepted（§2.2 仓库聚合与独立产品抽取边界由 [ADR-0009](0009-modular-monorepo-and-product-extraction.md) 修正细化，Ring-0 零向上依赖与存量仓原位原则维持不变）
 - **决策日期**：2026-12-07
 - **适用基线**：AyinOS Phase 0
 

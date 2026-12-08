@@ -1,6 +1,6 @@
 # ADR 0005: 记忆底座混合绞杀演进与 `ayin-lens` 轻量溯源方案
 
-- **状态**：`Accepted`（已吸收 GPTAstra 首轮红队复审与超大规模长期存储研讨全部修补，冻结进入 Phase 1）
+- **状态**：`Accepted`（已吸收 GPTAstra 首轮红队复审与超大规模长期存储研讨全部修补；§2.1 `Tier-0` 出境分级与空间权限条款由 [ADR-0008](0008-tier0-egress-split-and-space-acl.md) 修正细化为二维正交 `EgressClass ⊥ SpaceACL`）
 - **决策日期**：2026-12-07
 - **关联决策与依据**：收口 `OD-02`；依据 [Audit-2](../audits/audit-2-memory-multimodal-and-observability.md)、[2026 前沿记忆与轻量可观测性调研](../architecture/memory-and-observability-frontier-2026.md)、[GPTAstra 首轮复审](../audits/astra-design-review-v0.1.md) 与 [GPTAstra 超大规模记忆研讨](../audits/astra-hyperscale-memory-review-v0.1.md)
 

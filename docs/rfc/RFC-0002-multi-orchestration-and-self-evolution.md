@@ -1,9 +1,9 @@
 # RFC-0002：多编排并存内核、黑板数据面与闭环自进化架构
 
-- **状态**：`Revised Draft (v3)`（已吸收二轮校准：补全 `lens` 快/慢双环反馈、Contextual Bandit 流动民主路由与 `human_override` 返工信号、5 步受控 RSI 闭环与 `lessons-learned` 经验库，并对齐 RFC-0001 v2 活性超时与统一命名词表）
+- **状态**：`Converged (v4)`（Phase 1.5 冻结基线：已吸收全部 P0/P1 红队修补——黑板 `space_id` + 单调 `egress_class` 与可空 `producer_run_id`、`registry/providers/egress-policy.yaml` 锁定 Ring-0、可插拔 Go 核心接口下沉 `packages/axis`、`lens.db` 解耦原始返工信号与 DuckDB 外部导出、独立 `ayin-forge` Ring-0 直连验签及 v0.2 严格 2 策略 DoD）
 - **日期**：2026-12-08
 - **关联共识**：`Q5`（6 原语 + 5 策略并存嵌套 + `ayin-forge` 物理独立）、`Q6`（精炼摘要 + 不可变句柄黑板）、`Q10`（Ring-2/1 高自治灰度 + SLO 自主核验 + 人类可审计日志）、`Q11`（L0–L2/Ring-0 权限心流）、`Q13`（v0.2 极瘦切片）
-- **前置依赖**：[RFC-0001：宏观控制面、调度层与执行唤起协议](RFC-0001-control-plane-scheduler-and-dispatch.md)
+- **前置依赖**：[RFC-0001：宏观控制面、调度层与执行唤起协议](RFC-0001-control-plane-scheduler-and-dispatch.md) · [ADR-0008](../adr/0008-tier0-egress-split-and-space-acl.md) · [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md)
 
 ---
 
@@ -36,16 +36,16 @@ type OrchestrationStrategy interface {
 }
 ```
 
-> **为什么必须是纯状态转移函数？** 因为 `ayin-axis` 在单次 SQLite 事务中原子写入 `(runs.state_blob = nextState, runs.checkpoint_seq += 1)` 并持久化落盘全部 `cmds`（转入 `steps` / `runs` / `scheduler_events`）。进程在任意微秒掉电重启，都不会出现“状态推进了但指令没发”或“指令发了两遍”的撕裂。
+> **为什么必须是纯状态转移函数？** 因为 `ayin-axis` 在单次 SQLite 事务中原子写入 `(runs.state_blob = nextState, runs.checkpoint_seq += 1)` 并持久化落盘全部 `cmds`（转入 `steps` / `runs` / `scheduler_events`）。进程在任意微秒掉电重启，都不会出现“状态推进了但指令没发”或“指令发了两遍”的撕裂。按 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md)，`OrchestrationStrategy` 及下方 `ContextPackAssembler` / `HandoffPackBuilder` / `RouterPolicy` / `SLOEvaluator` 全部作为核心接口定义在 Tier-1 零内部依赖叶子 `packages/axis` 中，并通过 `StrategyReadView` 注入 `DomainClock`（禁止裸调 `time.Now()`）。
 
 ### 2.2 内核暴露的 6 个极简原语（`Command`）
 
 | # | 原语（`Command`） | 参数与语义 | 内核强制守卫（不可绕过） |
 |---|---|---|---|
-| **1** | **`SpawnRun`** | 指定 `strategy`、`goal`、`scopes`、`budget_subcap`、`governance_mode`、`context_refs` 派生子 `Run` | 单调防降级校验：`child.Policy >= parent.PolicyFloor`、`child.Scopes ⊆ allowed`、从父 `Matter` 余额冻结子预算、最大嵌套深度 `≤ 4` |
-| **2** | **`DispatchStep`** | 构造 `DispatchEnvelope` 派发给 `in_process` / `codex` / `dsh` / `claude` / `a2a` / `deterministic_gate` | 检查资源租约（`worktree` / `gpu` / `quota`）、签发短期 `ScopedToken`、写入 `leases` |
-| **3** | **`JoinRuns`** | 声明等待一组子 `Run`（`mode: all | any | quorum(k)` + `timeout_sec`） | 将当前 `Run` 置 `waiting_children` 休眠（0 CPU），任一条件满足或超时即发 `join.resolved` 事件唤醒 |
-| **4** | **`WriteBlackboard`** | 向所属 `Matter` 黑板写入结构化摘要（`≤ 800` 字符）+ 不可变内容句柄与 `TrustZone` | 强制执行字数硬上限与敏感词脱敏扫描；写后不可覆写，仅可追加新版本并标记 `supersedes_ref` |
+| **1** | **`SpawnRun`** | 指定 `strategy`、`goal`、`scopes`、`space_grants`、`budget_subcap`、`governance_mode`、`context_refs` 派生子 `Run` | 单调防降级校验：`child.Policy >= parent.PolicyFloor`、`child.AllowedTools ⊆ Matter.PolicyFloor.AllowedMCPTools`、`child.SpaceGrants ⊆ parent.SpaceGrants`、`child.MaxEgressCap <= parent.MaxEgressCap`、冻结双轨子预算、最大嵌套深度 `≤ 4` |
+| **2** | **`DispatchStep`** | 构造 `DispatchEnvelope` 派发给 `in_process` / `codex` / `dsh` / `claude` / `a2a` / `deterministic_gate` / `hermes-acp` | 检查资源租约（`worktree` / `gpu` / `quota`）、校验 `DestClearance >= run.taint_egress_class`、服务端签发绑定 `DestClearance + SpaceCeilings` 的短期 `ScopedToken`、写入 `leases` |
+| **3** | **`JoinRuns`** | 声明等待一组子 `Run`（`mode: all \| any \| quorum(k)` + `timeout_sec`） | 将当前 `Run` 置 `waiting_children` 休眠（0 CPU），任一条件满足或超时即发 `join.resolved` 事件唤醒 |
+| **4** | **`WriteBlackboard`** | 向所属 `Matter` 黑板写入结构化摘要（`≤ 800` 字符）+ 不可变内容句柄、`space_id` 与单调 `egress_class` | 强制执行字数硬上限、脱敏扫描与单调污点继承（$\text{egress} = \max(\text{inputs})$）；写后不可覆写，仅可追加新版本并标记 `supersedes_ref` |
 | **5** | **`RouteMessage`** | 向关联 `Thread`（人类可见卡片）、指定 `Envoy` 身份或同 `Matter` 兄弟 `Run` 发送强类型消息 | 经过飞书月配额账本与节流合并器；外部群严禁泄露 `owner` 域句柄 |
 | **6** | **`RequestGate` / `RequestHandoff`** | ① 唤起确定性验证器或人类 L2/Ring-0 一键审批；② 触发检查点级 `axis.Handoff` 切换执行器 | 门禁未决前挂起 `Run`（`waiting_gate`）；热切时先吊销旧 `ScopedToken` 并递增 `writer_epoch` |
 
@@ -89,11 +89,11 @@ Matter("重构 vessel 适配层") [budget: 50k, trust_zone: owner]
               ▼                                       │
   ┌──────────────────────────────────────────────────────────┐
   │ ★ 黑板索引表 axis.db: blackboard_entries (按 Matter 分区) │
-  │   RefID | kind(含 human_override) | 摘要 | URI + SHA-256  │
+  │   RefID | space_id | egress_class | kind | 摘要 | URI/SHA │
   └────────────────────────────┬─────────────────────────────┘
                                │ 指向真实数据实体（不进控制消息总线）
                                ▼
-  [数据本体：strata.db / CAS 原件仓 / Git Worktree Diff / 日志文件]
+  [数据本体：strata-user.db / strata-system.db / CAS 原件仓 / Git Worktree Diff]
 ```
 
 ### 4.1 `blackboard_entries` 数据结构
@@ -102,26 +102,28 @@ Matter("重构 vessel 适配层") [budget: 50k, trust_zone: owner]
 CREATE TABLE blackboard_entries (
     ref_id          TEXT PRIMARY KEY,              -- e.g. 'BB-<UUIDv7>'
     matter_id       TEXT NOT NULL REFERENCES matters(id),
-    producer_run_id TEXT NOT NULL REFERENCES runs(id),
+    producer_run_id TEXT REFERENCES runs(id),      -- 可空：支持活跃 Run 之外的 Matter 级 human_override / human_worktree_delta 写入
     producer_step   TEXT NOT NULL DEFAULT '',
+    space_id        TEXT NOT NULL REFERENCES spaces(space_id), -- ADR-0008 SpaceACL 归属
+    egress_class    TEXT NOT NULL CHECK(egress_class IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')), -- 单调传染出境敏感度，严禁 T0 经黑板泄漏给 T1 海外模型
     kind            TEXT NOT NULL,                 -- 'human_override' | 'human_worktree_delta' | 'summary' | 'artifact' | 'diff' | 'gate_receipt' | 'audit_finding' | 'evolution_log'
     summary         TEXT NOT NULL,                 -- 硬约束 <= 800 字符（UTF-8 rune），写入前过脱敏扫描
     content_uri     TEXT NOT NULL DEFAULT '',      -- 'strata://...' | 'cas://sha256/...' | 'git://<repo>@<sha>' | 'file://...'
     content_sha256  TEXT NOT NULL DEFAULT '',
-    trust_zone      TEXT NOT NULL,
     supersedes_ref  TEXT NOT NULL DEFAULT '',      -- 版本演进链，不覆写旧条目
     created_at      TEXT NOT NULL
 );
 CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 ```
 
-### 4.2 0-LLM 确定性 Context Pack 组装算法
+### 4.2 可插拔 `ContextPackAssembler` / `HandoffPackBuilder`（默认 0-LLM 4 档组装）
 
-调度层构造 `DispatchEnvelope.ContextPack` 时，严格按 **4 档优先级与 Token 硬上限**确定性拼装（零 LLM 摘要调用）：
+调度层构造 `DispatchEnvelope.ContextPack` 与跨执行器/人机交接包时，统一通过 `packages/axis` 定义的可插拔接口 **`ContextPackAssembler`** 与 **`HandoffPackBuilder`** 执行（生产默认采用零成本 0-LLM 4 档确定性实现；研究/实验臂可无缝切换为 **Causal Minimal-Sufficient Handoff Slicing** 等前沿算法，零分叉内核循环）：
+- **强制安全预过滤（所有实现不可绕过）**：仅允许装配满足 `entry.space_id ∈ Token.SpaceCeilings` 且 `entry.egress_class <= min(Token.DestClearance, Token.SpaceCeilings[space_id])` 的条目；命中更高敏感度条目时仅注入脱敏占位计数并记录 `redacted_t0_count`，彻底堵死 `T0 → T1` 跨步泄漏；
 1. **Tier 1（最高权威，不可截断）**：① 本次 `Step` 的精确目标、作用域白名单 `scopes`、硬验收标准与不可违背红线；② **本 `Matter` 最新的 `human_override` 与 `human_worktree_delta` 条目**（确保编排主脑与所有常驻 Envoy 100% 感知你在下层的直接操作，绝不意图割裂或覆写人工改动）；
 2. **Tier 2（必含，高优先）**：直接上游依赖 `Step/Run` 产出的 `summary`（每条 `≤ 800` 字）及最新失败门禁的精简报错尾部；
-3. **Tier 3（句柄索引）**：本 `Matter` 下其余可用黑板条目的紧凑索引表（仅含 `ref_id | kind | 1 行标题 | content_sha256`）；
-4. **Tier 4（按需拉原文）**：下游子 Agent 如需查阅某份完整报告、大文件或日志，通过统一本机 MCP Gateway 调用只读工具 `blackboard.read(ref_id, offset, limit)`；Gateway 强制核验 `Token.MatterID == entry.matter_id` 与 `Token.TrustZone` 边界。
+3. **Tier 3（句柄索引）**：本 `Matter` 下其余合规黑板条目的紧凑索引表（仅含 `ref_id | kind | 1 行标题 | content_sha256`）；
+4. **Tier 4（按需拉原文）**：下游子 Agent 如需查阅某份完整报告、大文件或日志，通过统一本机 MCP Gateway 调用只读工具 `blackboard.read(ref_id, offset, limit)`；Gateway 强制核验服务端绑定的 `ScopedToken`（`MatterID` + `SpaceACL` + `DestClearance`）。
 
 ---
 
@@ -135,7 +137,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 |---|---|---|---|---|---|
 | **Ring-2 声明式快环** | `registry/skills/*.md`、Envoy 模板、**流动民主模型路由权重**（各领域胜率加权） | `ayinosd` 版本化目录 / Git 隔离分支 | 确定性基线回归（格式/脱敏/冒烟用例）+ 正交轻审 | **自动灰度生效** + 必交人类可审计日志 | 版本指针原子回切（秒级） |
 | **Ring-1 受控代码外环** | Harness/频道/采集 Adapter、编排 Strategy 参数与模板、记忆检索/索引策略、开源生态 L1 包装 | **投递给物理独立的带外 `ayin-forge`** 在独立 Worktree 施工 | 最高法院确定性全量回归（含 50 题记忆黄金核）+ 目标正交独立审计（异构模型） | **自动灰度发布** + 观察窗 SLO 自主核验 + 必交人类可审计日志 | 带外 `Ops Surface` 保留上一已验二进制/配置快照，护栏击穿秒级自动回滚 |
-| **Ring-0 不可变核** | `AyinLink`、`ayin-axis` 核心状态机与权限矩阵、最高法院验证器与评测核、`ayin-forge` 自身 | 带外 `ayin-forge` 独立 Worktree 仅产出候选 SHA | 全量确定性门禁 + 正交独立审计 + 完整 `candidate_sha` 绑定 | **严禁自动生效**；你在**侧边栏 MCP App / 飞书卡片一键批准**（Q11）后才可发布 | 双快照 + 独立应急通路人工/定时回滚 |
+| **Ring-0 不可变核** | `AyinLink`（`ring0/ayin-link`）、**`registry/providers/egress-policy.yaml`**（[ADR-0008](../adr/0008-tier0-egress-split-and-space-acl.md) 硬锁）、`ayin-axis` 核心状态机与权限矩阵、最高法院验证器与评测核、`ayin-forge` 自身 | 带外 `ayin-forge` 独立 Worktree 仅产出候选 SHA | 全量确定性门禁 + 正交独立审计 + 完整 `candidate_sha` 绑定 | **严禁自动生效**；必须由人类经 `Forge Board` / 飞书卡片**直连 `ayin-forge` 独立验签批准**（Q11，绝不轻信 `ayinosd` 代理转发） | 双快照 + 独立应急通路人工/定时回滚 |
 
 ### 5.2 `lens` 双向反馈闭环（打破“只记账不反哺”的开环）
 
@@ -151,11 +153,14 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 ```
 
 - **快环（秒级实时保护）**：`lens` 聚合单模型连续失败、上游限流、沙箱 OOM 与脱敏拦截；当 5 分钟窗口内某模型/路由错误率超阈值时，直接向 `axis` 下发**临时熔断降权信号**（TTL 自动恢复探测），防止整个 DAG 集体撞墙；
-- **慢环（小时/日/周级进化闭环）**：将客观门禁指标与人类接管/覆盖记录聚合成结构化样本，驱动下方 Contextual Bandit 路由重算、5 步 RSI 进化与 `gpt-6.2-astra` 周期性复盘。
+- **慢环（小时/日/周级进化闭环）**：将客观门禁指标与人类接管/覆盖记录以**未坍缩的原始信号元组**持久化落盘 `lens.db`（`proxy_signals_json`、`rework_delay_sec`、`rework_kind`、`context_bucket`、`experiment_id`、`treatment_arm`、`seed`、`epoch_idx`），驱动下方可插拔 `RouterPolicy`、5 步 RSI 进化与 `gpt-6.2-astra` 周期性复盘。
+- **零内核二进制膨胀的离线分析导出**：**严禁**向 Go `ayinosd` 二进制引入 Parquet 写入依赖（保护 `< 80–150 MiB` RSS）；离线统计与顶会论文制图由外部按需 DuckDB 直接挂载 SQLite WAL 导出（`ATTACH 'lens.db' (TYPE SQLITE)` → `COPY TO parquet`）。基准评测在独立 `ayinosd --data-dir` 实例内运行，绝不改写生产 Bandit 权重或 `evolution_lessons`。
 
-### 5.3 流动民主模型路由：Contextual Bandit 完整机制（Ring-2 自动调权）
+### 5.3 可插拔流动民主模型路由：`RouterPolicy` 接口与 Contextual Bandit（Ring-2 自动调权）
 
-针对不同上下文桶 **`context_bucket = (task_class, repo_lang, complexity_tier)`**（例如 `(go_coding, go, medium)`、`(architecture_audit, docs, high)`、`(log_triage, ops, low)`），`lens` 维护各候选模型/Adapter 的后验表现，替代拍脑袋静态写死模型：
+路由算法抽象为 `packages/axis` 的 **`RouterPolicy`** 接口（生产默认采用下方 Contextual Bandit；前沿研究臂可插拔替换为 **Two-Timescale Delayed-Override Debiased Safe Bandit**，直接消费 `lens.db` 的解耦代理信号与延迟返工信号）：
+
+针对不同上下文桶 **`context_bucket = (task_class, repo_lang, complexity_tier)`**（例如 `(go_coding, go, medium)`、`(architecture_audit, docs, high)`、`(log_triage, ops, low)`），`lens` 维护各候选模型/Adapter 的后验表现，替代拍脑袋静态写死模型（所有候选过滤必须先过 `DestClearance >= run.taint_egress_class` 污点门禁）：
 
 1. **客观奖励函数（杜绝主观自评）**：每个已完结 `Step/Run` 按纯确定性指标计算标量得分 $R \in [0, 1]$：
    - **正项**：确定性门禁一次通过率（权重 `0.55`）+ 延迟与 Token 成本相对基线效率（权重 `0.25`）；
@@ -171,7 +176,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 闭环自进化不是“放任模型随便改自己代码”，而是严格走 **5 步确定性状态机**（以 `domain = 'system.evolution'` 的标准 `Matter` 落盘）：
 
 1. **Step 1 · 证据归因（Evidence Mining）**：`lens` 定时扫描最近 7 天 Trace，按错误签名、重试热点、超时分布与 `human_override` 返工率聚类出 Top-N 高痛点候选题（必须附具体 `trace_id` 证据链）；
-2. **Step 2 · 经验查重（Lessons-Learned Gate）**：先检索持久化经验表 **`lens.db: evolution_lessons`**（记录历史上所有被回滚/驳回的假设、根因与冷却期），**同一已证伪假设在冷却期内（默认 14 天）严禁重复提案**，彻底堵死“改了回滚→明天又提同样改法”的死循环；
+2. **Step 2 · 经验查重与单真源生命周期（Lessons-Learned Gate）**：先检索持久化经验表 **`lens.db: evolution_lessons`**（记录历史上所有被回滚/驳回的假设、根因与冷却期），**同一已证伪假设在冷却期内（默认 14 天，按 `DomainClock` 计时）严禁重复提案**，彻底堵死“改了回滚→明天又提同样改法”的死循环。为消除双真源漂移，`registry/skills/*.md` 的 YAML Frontmatter 保持极简（仅 `lifecycle: draft | active | deprecated`），灰度、隔离与冷却状态的**唯一权威真源**严格留在 `EvolutionContract` 与 `lens.db: evolution_lessons`；
 3. **Step 3 · 冻结考卷（Freeze `EvolutionContract`）**：由主核/评测核在施工前冻结不可变 `EvolutionContract`（写入 `matters.evolution_json`，含基线指标、目标 SLO、零容忍护栏与回滚目标版本）；施工方对此只读；
 4. **Step 4 · 分环施工与正交审计（Scoped Build & Orthogonal Audit）**：
    - **Ring-2**（Skill / Envoy 模板 / Bandit 路由参数）：在 `ayinosd` 版本化分支产出变更，过确定性冒烟 + 异构轻审；
@@ -211,7 +216,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 }
 ```
 
-**无 LLM 确定性裁决器（`SLOEvaluator`）三态终判逻辑**：
+**无 LLM 确定性裁决器接口（`SLOEvaluator`，消费 `DomainClock`）三态终判逻辑**：
 1. **观察窗内实时熔断（每 5 分钟 / 每次故障事件巡检）**：只要任一条 `guardrail_slos` 被击穿（例如出现任何 1 次安全/脱敏失败，或崩溃率超 5%），**无需等待观察窗结束，立即触发自动回滚保险丝**，裁决为 `ROLLED_BACK`；
 2. **观察窗结束终审**：
    - `sample_size >= min_sample_size` 且 `target_slo` 达标 且全部 `guardrail_slos` 通过 → 裁决 **`PROMOTED`**（全量切 100% 流量并固化为新基线）；
@@ -231,7 +236,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 
 ### 6.1 单向投递与带外救援
 - **物理边界**：`ayin-forge` 维持独立进程与独立 `forge.db`（未来 `/srv/data/ayinos-oob/forge.db`），绝不与 `ayinosd` 共用进程内存与 `axis.db`；
-- **单向投递协议**：`ayinosd` 启动 Ring-1 / Ring-0 代码自进化 `Matter` 时，仅通过受限单向接口向 `ayin-forge` 提交标准目标包（`goal_id`, `evolution_contract`, `scopes`, `gate_id`, `rollback_target_rev`）；`ayin-forge` 施工验收后回传 `candidate_sha`、`gate_receipt` 与审计日志句柄；
+- **单向投递与独立 Ring-0 信任边界**：`ayinosd` 启动 Ring-1 / Ring-0 代码自进化 `Matter` 时，仅通过受限单向接口向 `ayin-forge` 提交标准目标包（`goal_id`, `evolution_contract`, `scopes`, `gate_id`, `rollback_target_rev`）；`ayin-forge` 施工验收后回传 `candidate_sha`、`gate_receipt` 与审计日志句柄。**关键安全铁律**：对于所有 **Ring-0** 变更，`ayin-forge` 必须**独立直接校验**人类批准凭据（来自 `Forge Board` IDE MCP App 或带外飞书渠道的 `APP_ONLY_META` + 40 位 `candidate_sha`），**绝不轻信经 `ayinosd` Cockpit API 转发的批准信号**，防止被攻破的主核自我批准 Ring-0 变更；
 - **带外 L1 救援**：主核 `ayinosd` 崩溃或健康探针连续失败时，独立 L1 Watchdog 秒级回滚主核至上一个已验版本，并将崩溃 `trace_id` 直接投递给独立存活的 `ayin-forge` 发起诊断修复。
 
 ### 6.2 周期性系统级事故复盘（Systemic Postmortem by Astra · 批注新增）
@@ -246,18 +251,18 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 
 ---
 
-## 7. v0.2 必建范围 vs v0.3+ 预留位
+## 7. 四阶段里程碑落位（对齐全仓冻结路线）
 
-| 能力项 | v0.2（单机极瘦开机可用） | v0.3+（按实证扩容） |
-|---|---|---|
-| 6 原语内核 + `Strategy.OnEvent` 接口 | **必建** | 持续保持内核不可变 |
-| 内置编排策略 | **先建 2 个**：`single_agent` + `supervisor_dag` | 补齐 `envoy_group`（飞书智囊团）、`event_actor`、`reflection_debate` |
-| `blackboard_entries` + 0-LLM Context Pack + `blackboard.read` MCP | **必建** | 多模态媒体句柄与冷归档透明读取 |
-| 闭环自进化（`EvolutionContract` + `SLOEvaluator` + 人类可审计日志） | **必建 Ring-2 闭环**（至少跑通 1 条真实 Skill / 路由权重自进化与 SLO 核验演练） | 接通 Ring-1 自动灰度投递 `ayin-forge` + 前沿研究雷达 + 50 题记忆黄金核 |
+| 能力项 | `v0.2`（Core MVP 硬 DoD） | `v0.2.x`（4C 与 Eval 就绪） | `v0.25 / S1`（Strata 切流） | `v0.3+`（规模扩容） |
+|---|---|---|---|---|
+| 6 原语内核 + `Strategy` / `ContextPackAssembler` / `HandoffPackBuilder` / `RouterPolicy` / `SLOEvaluator` 接口 | **必建** | 接入研究臂实验 | 巩固 | 持续保持内核不可变 |
+| 内置编排策略 | **严格 2 个**：`single_agent` + `supervisor_dag` | 按需补齐 `reflection_debate` 演示 | 稳态运行 | 补齐 `envoy_group`（飞书智囊团）、`event_actor` |
+| `blackboard_entries`（含 `space_id` / `egress_class` / 可空 `producer_run_id`）+ 0-LLM Context Pack + `blackboard.read` MCP | **必建** | 可插拔 Causal Slicing 评测 | 巩固 | 多模态媒体句柄与冷归档透明读取 |
+| 闭环自进化（`EvolutionContract` + `SLOEvaluator` + `lens.db` 解耦原始信号 + 进化日报） | **必建 Ring-2 闭环**（至少跑通 1 条真实 Skill / 路由权重自进化与 SLO 演练） | 接入 `AyinEval` 虚拟时钟跨纪元复现 | 50 题记忆黄金核 | 接通 Ring-1 自动灰度投递 `ayin-forge` + 前沿研究雷达 |
 
 ---
 
-## 8. 首轮批注收敛状态
+## 8. Phase 1.5 收敛状态
 
-- **已确认锁定**：① 黑板位于控制面与数据面之间（索引表 `≤800` 字摘要 + 数据本体按需拉取），`human_override` / `human_worktree_delta` 置 Tier-1 最高权威；② 嵌套与轮次顶（`4` 层 / 辩论 `3` 轮 / 智囊团 `6` 轮）；③ `lens` 快/慢双环反向反馈闭环 + Contextual Bandit（85/15、±15% 限幅、`human_override` 返工惩罚）+ 5 步 RSI 状态机与 `evolution_lessons` 查重防循环；④ 仅失败回滚与 Ring-0 审批实时推送，成功项汇总为每日进化日报，详细日志落 `/srv/data/ayinos/evolution-logs/`；⑤ Astra 周期性系统级事故复盘抽象高阶根因。
-- **下一步**：待全部 6 篇 RFC（`RFC-0001 ~ RFC-0006`）批注收敛后，统一交 `gpt-6.2-astra` 做纯架构红队复审再正式标为 `Approved`。
+- **已确认锁定**：① 黑板补齐 `space_id` + 单调 `egress_class` 且 `producer_run_id` 可空（原生支持 Matter 级 `human_override`）；② `registry/providers/egress-policy.yaml` 纳入 Ring-0 不可变资产，且 `ayin-forge` 独立直连核验 Ring-0 人类批准；③ `ContextPackAssembler`/`HandoffPackBuilder`/`RouterPolicy`/`SLOEvaluator` 下沉为 `packages/axis` 零依赖接口；④ `lens.db` 持久化未坍缩代理信号与延迟返工元组，离线 Parquet 由外部 DuckDB 导出（零 Go 二进制膨胀），Skill YAML 保持极简单真源；⑤ v0.2 硬 DoD 严格锁定 2 策略（`single_agent` + `supervisor_dag`）。
+- **下一步**：全部 6 篇 RFC 与 `ADR-0008 / 0009` 终审通过后直接进入 `v0.2` Sprint 1 施工。
