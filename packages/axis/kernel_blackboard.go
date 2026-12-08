@@ -10,6 +10,7 @@ import (
 // SourceRefs names the immutable versions used to produce an entry, in addition
 // to the producer's durably recorded inputs. Empty producer IDs map to SQL NULL.
 type BlackboardEntry struct {
+	EvolutionVerdict                                  SLOVerdict `json:",omitempty"`
 	RefID, MatterID, ProducerRunID, Kind, SpaceID     string
 	EgressRank                                        EgressRank
 	Summary, ContentURI, ContentSHA256, SupersedesRef string
@@ -47,6 +48,8 @@ func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identi
 		return ErrTransition
 	}
 	switch b.Kind {
+	case "evolution_log":
+		return ErrAccessDenied // Reserved for the kernel verdict writer.
 	case "declassification":
 		if receipt == "" {
 			return ErrAccessDenied

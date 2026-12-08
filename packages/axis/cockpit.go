@@ -74,16 +74,17 @@ func (k *Kernel) StartMatterRun(ctx context.Context, m Matter, in StartRunInput)
 
 // BlackboardRecord is the read projection. Source manifests are resolved separately.
 type BlackboardRecord struct {
-	RefID         string     `json:"ref_id"`
-	MatterID      string     `json:"matter_id"`
-	ProducerRunID string     `json:"producer_run_id,omitempty"`
-	Kind          string     `json:"kind"`
-	SpaceID       string     `json:"space_id"`
-	EgressRank    EgressRank `json:"egress_rank"`
-	Summary       string     `json:"summary"`
-	ContentURI    string     `json:"content_uri,omitempty"`
-	ContentSHA256 string     `json:"content_sha256,omitempty"`
-	SupersedesRef string     `json:"supersedes_ref,omitempty"`
+	EvolutionVerdict SLOVerdict `json:"evolution_verdict,omitempty"`
+	RefID            string     `json:"ref_id"`
+	MatterID         string     `json:"matter_id"`
+	ProducerRunID    string     `json:"producer_run_id,omitempty"`
+	Kind             string     `json:"kind"`
+	SpaceID          string     `json:"space_id"`
+	EgressRank       EgressRank `json:"egress_rank"`
+	Summary          string     `json:"summary"`
+	ContentURI       string     `json:"content_uri,omitempty"`
+	ContentSHA256    string     `json:"content_sha256,omitempty"`
+	SupersedesRef    string     `json:"supersedes_ref,omitempty"`
 }
 
 // Blackboard summaries require read_summary or read_full at the entry rank.
@@ -123,14 +124,14 @@ func (k *Kernel) ListBlackboard(ctx context.Context, actor Identity, matter stri
 		if max(full, summary) < 0 {
 			return ErrAccessDenied
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT b.ref_id,b.kind,b.summary,b.egress_rank,coalesce(b.producer_run_id,''),b.content_uri,b.content_sha256,coalesce(b.supersedes_ref,'') FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id WHERE matter_id=? AND space_id=? AND egress_rank<=? ORDER BY s.seq`, matter, space, max(full, summary))
+		rows, err := tx.QueryContext(ctx, `SELECT b.ref_id,b.kind,b.summary,b.egress_rank,coalesce(b.producer_run_id,''),b.content_uri,b.content_sha256,coalesce(b.supersedes_ref,''),coalesce(b.evolution_verdict,'') FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id WHERE matter_id=? AND space_id=? AND egress_rank<=? ORDER BY s.seq`, matter, space, max(full, summary))
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			b := BlackboardRecord{SpaceID: space, MatterID: matter}
-			if err := rows.Scan(&b.RefID, &b.Kind, &b.Summary, &b.EgressRank, &b.ProducerRunID, &b.ContentURI, &b.ContentSHA256, &b.SupersedesRef); err != nil {
+			if err := rows.Scan(&b.RefID, &b.Kind, &b.Summary, &b.EgressRank, &b.ProducerRunID, &b.ContentURI, &b.ContentSHA256, &b.SupersedesRef, &b.EvolutionVerdict); err != nil {
 				return err
 			}
 			if b.EgressRank > full {

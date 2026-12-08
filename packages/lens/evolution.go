@@ -22,7 +22,18 @@ const evolutionSchema = `
 	CREATE TABLE IF NOT EXISTS evolution_lessons(
 		lesson_id TEXT PRIMARY KEY NOT NULL, hypothesis_hash TEXT NOT NULL UNIQUE, ring INTEGER NOT NULL,
 		verdict TEXT NOT NULL CHECK(verdict IN ('PROMOTED','ROLLED_BACK','INCONCLUSIVE','REJECTED')),
-		summary TEXT NOT NULL, cooldown_until TEXT, created_at TEXT NOT NULL);`
+		summary TEXT NOT NULL, cooldown_until TEXT, created_at TEXT NOT NULL);
+	CREATE INDEX IF NOT EXISTS signals_route_time ON step_signals(model_route, recorded_at) WHERE step_signal_id IS NULL;
+	CREATE INDEX IF NOT EXISTS signals_rework_source ON step_signals(step_signal_id, recorded_at) WHERE step_signal_id IS NOT NULL;
+	CREATE TABLE IF NOT EXISTS evolution_audits(
+		evolution_id TEXT PRIMARY KEY NOT NULL, matter_id TEXT NOT NULL, space_id TEXT NOT NULL,
+		ring TEXT NOT NULL CHECK(ring IN ('ring2_declarative','ring1_adapter','ring0_kernel')),
+		verdict TEXT NOT NULL CHECK(verdict IN ('PROMOTED','ROLLED_BACK','INCONCLUSIVE','PENDING_APPROVAL')), hypothesis TEXT NOT NULL, hypothesis_hash TEXT NOT NULL,
+		diff_summary TEXT NOT NULL, rollback_target_rev TEXT NOT NULL, gate_summary TEXT NOT NULL,
+		baseline_json TEXT NOT NULL, observed_json TEXT NOT NULL, target_json TEXT NOT NULL, audit_path TEXT NOT NULL,
+		forge_url TEXT NOT NULL, created_at TEXT NOT NULL, evidence_json TEXT NOT NULL, verdict_reason TEXT NOT NULL,
+		rollback_command TEXT NOT NULL, cleared_summary TEXT NOT NULL);
+	CREATE INDEX IF NOT EXISTS audits_space_time ON evolution_audits(space_id,created_at,evolution_id);`
 
 // Fixed-width UTC timestamps keep SQLite range scans correct at subsecond precision.
 const evolutionTimestamp = "2006-01-02T15:04:05.000000000Z"

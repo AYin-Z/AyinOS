@@ -20,18 +20,17 @@ func migrateAxis(db *sql.DB) error {
 	if version > 3 {
 		return fmt.Errorf("unsupported axis schema version %d", version)
 	}
-	if version == 3 {
-		if _, err = tx.Exec(orchestrationSchema); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}
 	if version < 2 {
 		if _, err = tx.Exec(ledgerSchema + controlSchema + kernelSchema + legacyProjection); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(`CREATE TABLE run_writers(run_id TEXT PRIMARY KEY REFERENCES v2_runs(id), principal TEXT NOT NULL CHECK(principal!=''), lease_id TEXT NOT NULL REFERENCES leases(id)) STRICT`); err != nil {
+	if version < 3 {
+		if _, err = tx.Exec(`CREATE TABLE run_writers(run_id TEXT PRIMARY KEY REFERENCES v2_runs(id), principal TEXT NOT NULL CHECK(principal!=''), lease_id TEXT NOT NULL REFERENCES leases(id)) STRICT`); err != nil {
+			return err
+		}
+	}
+	if err = migrateEvolution(tx); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(orchestrationSchema); err != nil {
@@ -86,6 +85,7 @@ CREATE TABLE matters (
  token_limit INTEGER NOT NULL DEFAULT 0 CHECK(typeof(token_limit)='integer' AND token_limit>=0),
  token_spent INTEGER NOT NULL DEFAULT 0 CHECK(typeof(token_spent)='integer' AND token_spent>=0),
  max_egress_rank INTEGER NOT NULL CHECK(typeof(max_egress_rank)='integer' AND max_egress_rank IN (0,1,2,3)),
+ evolution_json TEXT CHECK(evolution_json IS NULL OR json_valid(evolution_json)),
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE v2_runs (
@@ -94,6 +94,8 @@ CREATE TABLE v2_runs (
  state TEXT NOT NULL DEFAULT 'running' CHECK(state IN ('queued','running','waiting_children','waiting_gate','handoff','succeeded','failed','canceled')),
  taint_egress_rank INTEGER NOT NULL DEFAULT 0 CHECK(typeof(taint_egress_rank)='integer' AND taint_egress_rank IN (0,1,2,3)),
  writer_epoch INTEGER NOT NULL DEFAULT 1 CHECK(typeof(writer_epoch)='integer' AND writer_epoch>=1),
+ route_floor INTEGER NOT NULL DEFAULT 0 CHECK(typeof(route_floor)='integer' AND route_floor BETWEEN 0 AND 3),
+ context_bucket TEXT NOT NULL DEFAULT '',
  experiment_id TEXT, treatment_arm TEXT, seed INTEGER CHECK(seed IS NULL OR typeof(seed)='integer'), epoch_idx INTEGER CHECK(epoch_idx IS NULL OR typeof(epoch_idx)='integer'),
  state_blob TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(state_blob)),
  checkpoint_seq INTEGER NOT NULL DEFAULT 0 CHECK(typeof(checkpoint_seq)='integer' AND checkpoint_seq>=0),
@@ -127,6 +129,14 @@ CREATE TABLE leases (
  AND (state!='running' OR pid IS NOT NULL)))
 ) STRICT;
 CREATE UNIQUE INDEX active_step_lease ON leases(step_id) WHERE state!='released';
+` + blackboardSchema + `
+CREATE TABLE declassification_sources (
+ ref_id TEXT NOT NULL REFERENCES blackboard_entries(ref_id), source_ref TEXT NOT NULL REFERENCES blackboard_entries(ref_id),
+ human_subject TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(ref_id,source_ref)
+) STRICT;
+`
+
+const blackboardSchema = `
 CREATE TABLE blackboard_entries (
  ref_id TEXT PRIMARY KEY CHECK(ref_id!=''), matter_id TEXT NOT NULL REFERENCES matters(id), producer_run_id TEXT,
  kind TEXT NOT NULL CHECK(kind!=''), space_id TEXT NOT NULL REFERENCES spaces(id),
@@ -134,14 +144,11 @@ CREATE TABLE blackboard_entries (
  summary TEXT NOT NULL CHECK(instr(summary,char(0))=0 AND length(summary)<=800),
  content_uri TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '',
  supersedes_ref TEXT REFERENCES blackboard_entries(ref_id), created_at TEXT NOT NULL,
- CHECK(producer_run_id IS NOT NULL OR kind IN ('human_override','human_worktree_delta','declassification')),
+ evolution_verdict TEXT CHECK(evolution_verdict IN ('PROMOTED','ROLLED_BACK','INCONCLUSIVE')),
+ CHECK(producer_run_id IS NOT NULL OR kind IN ('human_override','human_worktree_delta','declassification','evolution_log')),
  FOREIGN KEY(producer_run_id,matter_id) REFERENCES v2_runs(id,matter_id)
 ) WITHOUT ROWID;
 CREATE INDEX blackboard_matter ON blackboard_entries(matter_id,created_at);
-CREATE TABLE declassification_sources (
- ref_id TEXT NOT NULL REFERENCES blackboard_entries(ref_id), source_ref TEXT NOT NULL REFERENCES blackboard_entries(ref_id),
- human_subject TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(ref_id,source_ref)
-) STRICT;
 `
 
 // Legacy execution and settlement remain owned by the v0.1 ledger. Project its
