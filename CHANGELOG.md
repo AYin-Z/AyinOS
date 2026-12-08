@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 2026-12-08
+
+- **`2026-12-08 09:27:04 +08:00`**：正式进入 `Phase 1.5 · 详细架构设计冻结`——完成覆盖调度层、多编排并存、五层解耦、双轨热切、MCP×A2A、闭环自进化与 `AyinLink` Ring-0 边界的 13 项根决策对齐（`Q1–Q13`），起草并登记首批两篇详细架构 RFC 草案：[RFC-0001](docs/rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)（宏观控制面 `ayinosd`、五层对象 DDL、入口分发器、4 类租约与 `DispatchEnvelope/Lease` 协议）与 [RFC-0002](docs/rfc/RFC-0002-multi-orchestration-and-self-evolution.md)（6 原语执行内核、5 种编排并存嵌套、黑板数据面、Ring-0/1/2 闭环自进化 SLO 自主裁决与人类可审计日志、带外 `ayin-forge` 投递契约），同步更新 [docs/rfc/README.md](docs/rfc/README.md) 与 [docs/project/status.md](docs/project/status.md)。
+
 ### 2026-12-07
 
 - **`2026-12-07 22:18:49 +08:00`**：按用户纠偏全面升级“给人看”的文档线为高密度 **Owner & Architect Decision View**——① 修订 [AGENTS.md](AGENTS.md) §1.4 与 [README.md](README.md)，废除“刻意屏蔽端口/服务名/代码细节”的旧规，明确面向系统主人的决策视图须保留实做成熟度、具体服务/端口/路径、定量资源基线与方案硬代价；② 重写 [docs/guide/README.md](docs/guide/README.md)（原初 V3 设计 vs v0.1 实做成熟度矩阵 + 三处设计漂移复盘 + ADR 落码核对）；③ 新增 [docs/guide/v0.2-realignment-decisions.md](docs/guide/v0.2-realignment-decisions.md)（D1–D6 可批注回正决策单）；④ 彻底重构 [docs/guide/wave0-confirmations.md](docs/guide/wave0-confirmations.md)（补全全部实名服务/端口/RSS/盘占用/Restic 硬前置与 `U01–U10` 未知项）与 [docs/guide/feishu-setup-guide.md](docs/guide/feishu-setup-guide.md)（补全离线边界、平台 6 条硬约束、两阶段权限与凭据隔离落位）。
