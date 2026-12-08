@@ -102,7 +102,11 @@ def check_ring0_guards() -> None:
     protected = ast.literal_eval(assignments[0])
     if not isinstance(protected, (tuple, list)) or any(not isinstance(path, str) for path in protected):
         raise ValueError("Forge PROTECTED_PATHS must be a literal sequence of paths")
-    missing = {EGRESS_POLICY, "packages/axis", "ring0/ayin-link"}.difference(protected)
+    required = {
+        EGRESS_POLICY, "packages/axis", "ring0/ayin-link",
+        "packages/vessel/egress_policy.go", "packages/vessel/sentinel.go",
+    }
+    missing = required.difference(protected)
     if missing:
         raise ValueError(f"Forge PROTECTED_PATHS is missing {', '.join(sorted(missing))}")
 

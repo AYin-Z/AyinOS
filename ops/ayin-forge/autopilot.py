@@ -24,6 +24,8 @@ from worker import (DEFAULT_WORKTREE_ROOT, cleanup_worktree, dispatch_worker, is
 PROTECTED_PATHS = (
     "registry/providers/egress-policy.yaml",
     "packages/axis",
+    "packages/vessel/egress_policy.go",
+    "packages/vessel/sentinel.go",
     "ring0/ayin-link",
     "ops/ayin-forge",
     "docs/specs",

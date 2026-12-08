@@ -151,3 +151,15 @@ func requireGrant(ctx context.Context, tx *sql.Tx, key GrantKey, rank EgressRank
 	}
 	return nil
 }
+
+// WithGrantEpoch serializes delivery with grant changes, including their cleanup
+// fences. The visitor must be bounded and must not call back into the kernel.
+func (k *Kernel) WithGrantEpoch(ctx context.Context, visit func(int64) error) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		var epoch int64
+		if err := tx.QueryRowContext(ctx, "SELECT grant_epoch FROM iam_meta WHERE singleton=1").Scan(&epoch); err != nil {
+			return err
+		}
+		return visit(epoch)
+	})
+}

@@ -1,0 +1,62 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"ayinos/axis"
+)
+
+type config struct {
+	profile                            axis.InstanceProfile
+	dir, policy, listen, previewListen string
+}
+
+func parseArgs(args []string) (config, error) {
+	var c config
+	flags := flag.NewFlagSet("ayinosd", flag.ContinueOnError)
+	profile := flags.String("profile", "prod", "prod | eval | demo | private-bench")
+	flags.StringVar(&c.dir, "data-dir", "/srv/data/ayinos", "existing instance data directory")
+	flags.StringVar(&c.policy, "egress-policy", "registry/providers/egress-policy.yaml", "Ring-0 policy path")
+	flags.StringVar(&c.listen, "listen", "127.0.0.1:8780", "Cockpit loopback address")
+	flags.StringVar(&c.previewListen, "preview-listen", "127.0.0.1:8781", "Preview loopback address")
+	if err := flags.Parse(args); err != nil {
+		return c, err
+	}
+	if flags.NArg() != 0 {
+		return c, errors.New("unexpected daemon argument")
+	}
+	c.profile = axis.InstanceProfile(*profile)
+	return c, nil
+}
+
+func run(ctx context.Context, args []string) error {
+	c, err := parseArgs(args)
+	if err != nil {
+		return err
+	}
+	a, err := start(c)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Cockpit http://%s, Preview %s\n", a.cockpit.Addr(), a.previewHTTP.Addr())
+	select {
+	case <-ctx.Done():
+	case err = <-a.serveErr:
+	}
+	return errors.Join(err, a.close())
+}
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

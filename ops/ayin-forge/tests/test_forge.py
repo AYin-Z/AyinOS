@@ -196,6 +196,7 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.git(self.repo, "config", "user.name", "Test")
         self.git(self.repo, "config", "user.email", "test@local")
         self.write(self.repo, "business/conflict.txt", "initial\n")
+        self.write(self.repo, "packages/vessel/sentinel.go", "// Initial guard\npackage vessel\n")
         self.commit(self.repo, "initial")
         gates = {
             "pass": ((sys.executable, "-c", "pass"),),
@@ -308,6 +309,8 @@ class ForgeIntegrationTests(unittest.TestCase):
         head = self.git(self.repo, "rev-parse", "HEAD")
         for intent_id, path, content in (
             ("egress", "registry/providers/egress-policy.yaml", 'schema_version: "1.0"\n'),
+            ("sentinel", "packages/vessel/sentinel.go", "package vessel\n"),
+            ("loader", "packages/vessel/egress_policy.go", "package vessel\n"),
             ("axis", "packages/axis/guard.go", "package axis\n"),
         ):
             with self.subTest(path=path):

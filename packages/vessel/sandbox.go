@@ -57,6 +57,7 @@ type S1Sandbox struct {
 	worktrees string
 	taint     MountTaintRecorder
 	mu        sync.Mutex
+	admitting map[string]bool
 	active    map[string]*sandboxProcess
 	revoked   map[string]bool
 }
@@ -74,7 +75,7 @@ func NewS1Sandbox(worktrees string, taint MountTaintRecorder) (*S1Sandbox, error
 	if root == "/" {
 		return nil, errors.New("invalid worktree root")
 	}
-	return &S1Sandbox{worktrees: root, taint: taint, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
+	return &S1Sandbox{worktrees: root, taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
 }
 
 type S1Handle struct {
@@ -172,6 +173,20 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		return nil, err
 	}
 	defer tree.Close()
+	// Register before entering Axis. An epoch change can now fence an attempt
+	// even while it waits for its mount promotion to commit.
+	s.mu.Lock()
+	if s.revoked[step.ID] || s.admitting[step.ID] || s.active[step.ID] != nil {
+		s.mu.Unlock()
+		return nil, errors.New("step unavailable")
+	}
+	s.admitting[step.ID] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.admitting, step.ID)
+		s.mu.Unlock()
+	}()
 	taint, err := s.taint.InheritMountTaint(ctx, step.ID, mountRank)
 	if err != nil {
 		return nil, err
@@ -260,4 +275,23 @@ func (s *S1Sandbox) RevokeAndTerminate(stepID string) error {
 		return p.cleanupErr
 	}
 	return nil
+}
+
+// RevokeAdmitted terminates attempts under the old global grant epoch. A
+// snapshot includes both running processes and launches inside mount admission.
+func (s *S1Sandbox) RevokeAdmitted() error {
+	s.mu.Lock()
+	ids := make(map[string]bool, len(s.admitting)+len(s.active))
+	for id := range s.admitting {
+		ids[id] = true
+	}
+	for id := range s.active {
+		ids[id] = true
+	}
+	s.mu.Unlock()
+	var err error
+	for id := range ids {
+		err = errors.Join(err, s.RevokeAndTerminate(id))
+	}
+	return err
 }

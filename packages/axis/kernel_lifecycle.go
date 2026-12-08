@@ -165,3 +165,19 @@ func (k *Kernel) CreateStep(ctx context.Context, s Step) error {
 		return err
 	})
 }
+
+// InheritStepMount promotes the entire run before its step can see the mount.
+func (k *Kernel) InheritStepMount(ctx context.Context, step string, rank EgressRank) (EgressRank, error) {
+	var inherited EgressRank
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		var run string
+		if err := tx.QueryRowContext(ctx, "SELECT run_id FROM steps WHERE id=? AND status IN ('pending','leased','running')", step).Scan(&run); err != nil {
+			return err
+		}
+		if err := k.promote(ctx, tx, run, rank); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, "SELECT taint_egress_rank FROM v2_runs WHERE id=?", run).Scan(&inherited)
+	})
+	return inherited, err
+}

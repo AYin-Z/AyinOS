@@ -118,9 +118,10 @@ func (r *TokenRegistry) RevokeByRun(runID string) {
 	}
 }
 
-// withScope never holds the registry lock during I/O. Tool execution takes
+// WithScope checks the live epoch and scope for a bounded, non-reentrant visitor.
+// It never holds the registry lock during I/O. Tool execution takes
 // place between two visits, outside both the epoch and token delivery fences.
-func (r *TokenRegistry) withScope(ctx context.Context, jti string, visit func(TokenScope) error) error {
+func (r *TokenRegistry) WithScope(ctx context.Context, jti string, visit func(TokenScope) error) error {
 	e := r.entry(jti)
 	if e == nil {
 		return errUnauthorized

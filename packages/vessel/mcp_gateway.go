@@ -145,7 +145,7 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var scope TokenScope
-	if err := g.tokens.withScope(r.Context(), jti, func(s TokenScope) error { scope = s; return nil }); err != nil {
+	if err := g.tokens.WithScope(r.Context(), jti, func(s TokenScope) error { scope = s; return nil }); err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -173,7 +173,7 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply.ID = req.ID
 		// Reading the body can block. Recheck immediately before invoking tools.
-		if err := g.tokens.withScope(r.Context(), jti, func(TokenScope) error { return nil }); err != nil {
+		if err := g.tokens.WithScope(r.Context(), jti, func(TokenScope) error { return nil }); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -189,7 +189,7 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// One buffered block. No result, raw tool error or partial JSON is sent
 	// while the adapter runs. Keep a stalled client from pinning the IAM fence.
 	started := false
-	err = g.tokens.withScope(r.Context(), jti, func(TokenScope) error {
+	err = g.tokens.WithScope(r.Context(), jti, func(TokenScope) error {
 		rc := http.NewResponseController(w)
 		deadline := time.Now().Add(100 * time.Millisecond)
 		if scope.ExpiresAt.Before(deadline) {

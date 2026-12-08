@@ -2,7 +2,7 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 15:52:46 +08:00
+- **最后更新**：2026-12-08 16:24:06 +08:00
 - **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
@@ -10,6 +10,13 @@
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 1C Assembly
+
+- 基线 `51394a8`，本地隔离装配。启动时 Axis 先验证 profile 与数据目录，再打开内核、`strata-user.db`、`strata-system.db` 和 `lens.db`。CLI 提供 `version`、`profile-check`、`health`。[装配入口](../../cmd/ayinosd/main.go)
+- `<data-dir>/run/mcp.sock` 提供 `strata.search`。Sentinel 限定目的地，Axis 在结果发送前复核全局 grant epoch，Strata 在限量前排除撤销与被纠正的记录。交付命中前提交 Run 输入来源和最高秩。全局 epoch 变化时同步终止已进入挂载预留或运行中的 S1 尝试。[端到端验证](../../cmd/ayinosd/main_test.go)
+- 回环 `8780` 提供对象绑定的 30 秒单次 WS 握手，`8781` 按 Run 域名、会话与 Run 污点转发到独立 Unix socket。私有响应采用纯文本和限定源的 CSP。SPA、事件流生产者、交互式 PTY、SSO 会话签发及预览 Worker 调度仍待接入。[接口与构建开关](../../packages/web/README.md)
+- Forge 对出境策略、Go 策略加载器及 Sentinel 启用候选人工审批。纯 Go 双二进制、九模块 vet 与 race、三个叶模块独立 race、CLI 健康与两种信号退出均已验证。Forge 的外部现役数据库副本用例按夹具条件跳过。
 
 ## v0.2 Sprint 1A Foundation
 

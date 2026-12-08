@@ -1,0 +1,177 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"ayinos/axis"
+	"ayinos/lens"
+	"ayinos/strata"
+	"ayinos/vessel"
+	"ayinos/web"
+)
+
+type application struct {
+	kernel               *axis.Kernel
+	user                 *strata.Store
+	tokens               *vessel.TokenRegistry
+	sentinel             *vessel.Sentinel
+	sandbox              *vessel.S1Sandbox
+	runDir               string
+	cockpit, previewHTTP net.Listener
+	servers              []*http.Server
+	listeners            []net.Listener
+	closeStores          []func() error
+	serveErr             chan error
+	serving              sync.WaitGroup
+}
+
+func localListener(addr string) (net.Listener, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if host == "" || host == "localhost" {
+		host = "127.0.0.1"
+	}
+	if !net.ParseIP(host).IsLoopback() {
+		return nil, errors.New("expected loopback listen address")
+	}
+	return net.Listen("tcp", net.JoinHostPort(host, port))
+}
+
+func start(c config) (_ *application, err error) {
+	// Validate the immutable profile before loading any resources. OpenKernel
+	// repeats this check while claiming its own data directory.
+	if err = c.profile.ValidateDataDir(c.dir); err != nil {
+		return nil, err
+	}
+	policy, err := vessel.LoadEgressPolicy(c.policy)
+	if err != nil {
+		return nil, err
+	}
+	a := &application{runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 3)}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, a.close())
+		}
+	}()
+	a.sentinel, err = vessel.NewSentinel(policy, string(c.profile), nil)
+	if err != nil {
+		return nil, err
+	}
+	fence := &sandboxFence{}
+	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Profile: c.profile, DataDir: c.dir, RevocationFence: fence})
+	if err != nil {
+		return nil, err
+	}
+	a.closeStores = append(a.closeStores, a.kernel.Close)
+	var system *strata.Store
+	a.user, system, err = strata.OpenDual(c.dir)
+	if err != nil {
+		return nil, err
+	}
+	a.closeStores = append(a.closeStores, a.user.Close, system.Close)
+	traces, err := lens.Open(filepath.Join(c.dir, "lens.db"))
+	if err != nil {
+		return nil, err
+	}
+	a.closeStores = append(a.closeStores, traces.Close)
+	root, err := filepath.Abs(filepath.Join(c.dir, "worktrees"))
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{root, a.runDir, filepath.Join(a.runDir, "previews")} {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return nil, fmt.Errorf("expected private directory: %s", dir)
+		}
+	}
+	a.sandbox, err = vessel.NewS1Sandbox(root, mountRecorder{a.kernel})
+	if err != nil {
+		return nil, err
+	}
+	fence.sandbox = a.sandbox
+	a.tokens = vessel.NewTokenRegistry(a.kernel)
+	mcp, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{
+		"strata.search": {Description: "Search active user records in an authorized space", InputSchema: []byte(`{"type":"object","properties":{"space_id":{"type":"string"},"query":{"type":"string"}},"required":["space_id"],"additionalProperties":false}`), Call: a.search},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	a.cockpit, err = localListener(c.listen)
+	if err != nil {
+		return nil, err
+	}
+	a.listeners = append(a.listeners, a.cockpit)
+	a.previewHTTP, err = localListener(c.previewListen)
+	if err != nil {
+		return nil, err
+	}
+	a.listeners = append(a.listeners, a.previewHTTP)
+	socket := filepath.Join(a.runDir, "mcp.sock")
+	uds, err := net.Listen("unix", socket)
+	if err != nil {
+		return nil, err
+	}
+	a.listeners = append(a.listeners, uds)
+	if err = os.Chmod(socket, 0600); err != nil {
+		return nil, err
+	}
+
+	origin := "http://" + a.cockpit.Addr().String()
+	handlers := []http.Handler{
+		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Authorize: a.authorize, VisibleMatters: a.visibleMatters}),
+		web.NewPreview(web.PreviewConfig{Domain: "localhost", CockpitOrigin: origin, Resolve: a.preview}),
+		mcp,
+	}
+	for i, h := range handlers {
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
+		a.servers = append(a.servers, srv)
+		listener := a.listeners[i]
+		a.serving.Go(func() {
+			if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				a.serveErr <- err
+			}
+		})
+	}
+	return a, nil
+}
+
+func (a *application) close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	for _, srv := range a.servers {
+		if e := srv.Shutdown(ctx); e != nil {
+			err = errors.Join(err, e, srv.Close())
+		}
+	}
+	for _, l := range a.listeners {
+		if e := l.Close(); e != nil && !errors.Is(e, net.ErrClosed) {
+			err = errors.Join(err, e)
+		}
+	}
+	a.serving.Wait()
+	if a.sandbox != nil {
+		err = errors.Join(err, a.sandbox.RevokeAdmitted())
+	}
+	for i := len(a.closeStores) - 1; i >= 0; i-- {
+		err = errors.Join(err, a.closeStores[i]())
+	}
+	return err
+}

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SEARCH_ROOTS = ("packages", "adapters", "tests")
+SEARCH_ROOTS = ("packages", "adapters", "tests", "cmd")
 SKIP_PARTS = {".git", ".local-state", "node_modules", "dist", "__pycache__"}
 
 
@@ -57,7 +57,7 @@ def main() -> int:
         print(f"FAIL: unknown Go module path(s): {', '.join(missing)}", file=sys.stderr)
         return 1
     if not modules:
-        print("FAIL: no Go modules found under packages/, adapters/, or tests/", file=sys.stderr)
+        print("FAIL: no Go modules found under packages/, adapters/, tests/, or cmd/", file=sys.stderr)
         return 1
 
     failures: list[str] = []

@@ -600,7 +600,7 @@ func TestRevokeDuringMountReservation(t *testing.T) {
 	if r := <-entered; r != T0LocalOnly {
 		t.Fatal("unknown mount was not classified local-only")
 	}
-	err = s.RevokeAndTerminate("pending")
+	err = s.RevokeAdmitted()
 	close(release)
 	if err != nil || <-result == nil {
 		t.Fatal("revoked reservation launched")
