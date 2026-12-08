@@ -12,3 +12,8 @@
 ## M4-1 离线执行边界
 
 协调方从可信会话构造 `axis.Identity`，传给 `ApplyPolicy` 和 `Accept`。服务身份即使与任务所有者同名也无法通过。旧 `Approve` 仅用于已校验的 L0/L1。协调方将网页内容衍生动作标为 `web-content`，账本将其升为 L2，按动作绑定意图、策略与确认人。缺少可信网页来源标签的调用方需在接入前补齐来源传播。来自 `external-group` 的动作在主账本拒绝，离线外派入口只开放绑定项目的检索与回包。
+
+
+## v0.2 L2 门登记与决策回执
+
+本地生产方调用 `POST /api/v1/runs/{id}/approval-intents` 时，通过 `step_id` 和 `expected_writer_epoch` 指向准备摘要时的等待门。缺字段返回 400，当前门或代次不匹配返回 409。Axis 在同一事务内匹配门、推进策略并将决定、摘要、主体及应用时间保存在 `l2_approvals`。展示或应用该决定必须复核 Run 的所有输入空间。仅当所有输入与 Matter 同空间时，才向事项黑板追加 `gate_receipt`。

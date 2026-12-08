@@ -1,9 +1,7 @@
 # 飞书测试租户与 v0.2 工程接入前置单
 
 > **基线来源**：[飞书开放平台能力调研（2025–2026）](../architecture/feishu-platform-capabilities-2026.md) 与当前仓库 [adapters/feishu/inbox.go](../../adapters/feishu/inbox.go)。
-> **先说真话（当前代码边界）**：
-> - **已实做（v0.1）**：[inbox.go](../../adapters/feishu/inbox.go)（`222` 行）实现了离线 `im.message.receive_v1` JSON 解析、`(tenant, delivery_id/message_id)` 双层幂等去重、SQLite 持久月配额预留，以及外部群 `(App, Tenant, Chat, Space)` 作用域硬校验。
-> - **尚未实现（v0.2 必建）**：**无 WebSocket 长连接客户端、无 CardKit 2.0 流式卡片创建/更新器、无 `card.action.trigger` 回调处理、无 `thread_id ↔ axis session_id` 路由、无多 Envoy 出站 token 调度**。因此你在飞书后台建好应用后，需等 v0.2 接收器上线才能完成真机收发联调。
+> **当前验收范围**：消息双层去重、WebSocket 长连接、CardKit 流式更新及其重启恢复、话题路由、L2 按钮与回执均已在隔离实例通过回环测试。凭据使用独立测试应用，实租户联调仍待验收。含未知结果的更新需要消息读取权限来核对原卡，核对成功后才继续投递。多 Envoy 出站 token 调度仍待建设。[Sprint 3 验收记录](../project/status.md#v02-sprint-3-hardening-pass-2)
 
 ---
 

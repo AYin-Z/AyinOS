@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 20:32:34 +08:00`** Sprint 3 第二轮加固关闭九项 P1，补齐跨连接灰度裁决、步骤与审批绑定、跨空间回执、飞书拒绝及卡片重启恢复、Forge 传输保护和 Demo 清关回归。[验收与交接](docs/project/status.md#v02-sprint-3-hardening-pass-2)
+
 - **`2026-12-08 20:06:04 +08:00`** 修复 Sprint 3 首轮审计的 8 项 P1 及 P2-5/6/7，覆盖 Ring-2 灰度遥测与回滚、派发清关与持久熔断、飞书任务重放与 CardKit、Axis 审批事务和 Forge 保护路径。[验证与交接](docs/project/status.md#v02-sprint-3-hardening)
 
 - **`2026-12-08 19:39:10 +08:00`** 装配 Cockpit 同源读接口、实时 WS/SSE、持久 L2 审批、飞书卡片与 Ring-2 策略路由、冷却及回滚。新增隔离端到端验收与三个 Forge 保护路径。[交接记录](docs/project/status.md#v02-sprint-3c-integration)

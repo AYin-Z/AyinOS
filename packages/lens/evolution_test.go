@@ -1,9 +1,12 @@
 package lens
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -175,4 +178,44 @@ func TestFeedbackBeforeProxySurvivesRestart(t *testing.T) {
 	if len(signals) != 2 || signals[1].StepSignalID != "proxy" || signals[1].SignalID != "feedback" || signals[1].ReworkDelaySec == nil || *signals[1].ReworkDelaySec != 0 {
 		t.Fatal(signals)
 	}
+}
+
+func TestSignalSnapshotSerializesIndependentStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lens.db")
+	reader, err := Open(path)
+	requireEvolution(t, err)
+	defer reader.Close()
+	writer, err := Open(path)
+	requireEvolution(t, err)
+	defer writer.Close()
+	ctx := t.Context()
+	fail := StepSignal{SignalID: "failure", RunID: "r", StepID: "s", ContextBucket: "canary", ModelRoute: "route", ProxySignalsJSON: json.RawMessage(`{"crash_or_timeout":true}`), RecordedAt: auditDay}
+	_, err = writer.db.Exec("PRAGMA busy_timeout=20")
+	requireEvolution(t, err)
+	windowCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	requireEvolution(t, reader.WithSignalSnapshot(windowCtx, func(snapshot SignalSnapshot) error {
+		rows, err := snapshot.CanarySignals(windowCtx, "canary", auditDay)
+		requireEvolution(t, err)
+		if len(rows) != 0 {
+			t.Fatal(rows)
+		}
+		cancel() // The cockpit commit may already be in the driver.
+		// The independent writer must hit SQLite's own busy handler after the
+		// final read and before the callback returns from its terminal decision.
+		err = writer.RecordStepSignal(ctx, fail)
+		var busy *sqlite.Error
+		if !errors.As(err, &busy) || busy.Code() != sqlite3.SQLITE_BUSY {
+			t.Fatalf("expected SQLITE_BUSY, got %v", err)
+		}
+		return nil
+	}))
+	requireEvolution(t, writer.RecordStepSignal(ctx, fail))
+	requireEvolution(t, reader.WithSignalSnapshot(ctx, func(snapshot SignalSnapshot) error {
+		rows, err := snapshot.CanarySignals(ctx, "canary", auditDay)
+		if err == nil && (len(rows) != 1 || rows[0].SignalID != "failure") {
+			t.Fatal(rows)
+		}
+		return err
+	}))
 }

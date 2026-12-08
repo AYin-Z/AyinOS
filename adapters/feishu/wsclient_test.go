@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"ayinos/axis"
 	"bufio"
 	"bytes"
 	"context"
@@ -1106,5 +1107,46 @@ func TestWSHalfOpenPartialFrameReconnects(t *testing.T) {
 	next.send(t, 0x88, next.read(t, 8))
 	if err := take(t, stopped); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestDeniedOutboxJobsReleaseQueueCapacity(t *testing.T) {
+	i, _ := testInbox(t, 2)
+	b, err := NewBridge(testConfig(), i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	count := 0
+	b.MessageHandler = func(ctx context.Context, m InboundMessage) error {
+		if m.MessageID != "allowed" {
+			return fmt.Errorf("daemon denied message: %w", axis.ErrAccessDenied)
+		}
+		count++
+		return nil
+	}
+	for n := range 37 {
+		id := fmt.Sprintf("denied-%d", n)
+		if n == 36 {
+			id = "allowed"
+		}
+		if _, err := b.ingest(ctx, "event", messageJSON("user", "", "", "", "chat-a", "app-a", id)); err != nil {
+			t.Fatal(n, err)
+		}
+		if err := b.drain(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	action := bindTestAction(t, i, ActionApprove)
+	b.ApprovalHandler = func(context.Context, ApprovalAction) error { count++; return nil }
+	if _, err := b.ingest(ctx, "card", callbackJSON(t, callbackType, "after-denials", "human", action.value)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.drain(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	var failed, done, pending int
+	if err := i.db.QueryRow("SELECT sum(status='failed'),sum(status='done'),sum(status='pending') FROM bridge_jobs").Scan(&failed, &done, &pending); err != nil || failed != 36 || done != 2 || pending != 0 || count != 2 {
+		t.Fatal(failed, done, pending, count, err)
 	}
 }

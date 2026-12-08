@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"ayinos/axis"
 )
 
 const bridgeJobsSchema = `
@@ -15,6 +17,13 @@ CREATE TABLE IF NOT EXISTS bridge_jobs(
  status TEXT NOT NULL CHECK(status IN ('pending','done','failed')),
  created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, reactions_claimed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS bridge_pending ON bridge_jobs(tenant,app,chat) WHERE status='pending';`
+
+// ErrPermanent marks handler failures whose durable job cannot succeed on replay.
+var ErrPermanent = errors.New("permanent Feishu job failure")
+
+func IsPermanent(err error) bool {
+	return errors.Is(err, ErrPermanent) || errors.Is(err, axis.ErrAccessDenied) || errors.Is(err, ErrScope) || errors.Is(err, ErrInvalidEvent)
+}
 
 const bridgeQueueSize = 32
 
@@ -73,7 +82,7 @@ FROM bridge_jobs WHERE status='pending' AND rowid>? AND tenant=? AND app=? AND c
 		}
 		err = b.execute(ctx, kind, message, eventID, payload)
 		status := "done"
-		if errors.Is(err, ErrScope) || errors.Is(err, ErrInvalidEvent) {
+		if IsPermanent(err) {
 			status = "failed"
 		} else if err != nil {
 			continue

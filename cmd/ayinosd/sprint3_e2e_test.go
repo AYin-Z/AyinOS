@@ -126,7 +126,13 @@ func startGateFixture(t *testing.T, a *application, id string) {
 func localIntent(t *testing.T, a *application, run, id string) string {
 	t.Helper()
 	digest := axis.ArtifactDigest("bounded-action-" + id)
-	raw, err := json.Marshal(approvalItem{ID: id, Level: "L2", Title: "Publish fixture", Digest: digest, Host: "fixture.invalid", Path: "/fixture", Rollback: "restore fixture"})
+	commands, err := a.kernel.StrategyCommands(t.Context(), run, 0)
+	requireOK(t, err)
+	var gate axis.RequestGate
+	requireOK(t, json.Unmarshal(commands[len(commands)-1].Arguments, &gate))
+	state, err := a.kernel.GetRun(t.Context(), run)
+	requireOK(t, err)
+	raw, err := json.Marshal(approvalItem{StepID: gate.StepID, ExpectedWriterEpoch: state.WriterEpoch, ID: id, Level: "L2", Title: "Publish fixture", Digest: digest, Host: "fixture.invalid", Path: "/fixture", Rollback: "restore fixture"})
 	requireOK(t, err)
 	req, err := http.NewRequestWithContext(t.Context(), "POST", "http://unix/api/v1/runs/"+run+"/approval-intents", bytes.NewReader(raw))
 	requireOK(t, err)
@@ -367,6 +373,28 @@ func TestSprint3StaleGateDecision(t *testing.T) {
 		t.Fatal(run)
 	}
 }
+func settleCohort(t *testing.T, a *application, row axis.CanaryCohort) {
+	t.Helper()
+	cmds, err := a.kernel.StrategyCommands(t.Context(), row.RunID, 0)
+	requireOK(t, err)
+	for _, cmd := range cmds {
+		if cmd.Kind != "DispatchStep" {
+			continue
+		}
+		var step axis.DispatchStep
+		requireOK(t, json.Unmarshal(cmd.Arguments, &step))
+		if step.ID != row.StepID {
+			continue
+		}
+		state, err := a.kernel.GetRun(t.Context(), row.RunID)
+		requireOK(t, err)
+		requireOK(t, a.kernel.ActivateLease(t.Context(), cmd.LeaseID, nil, nil))
+		requireOK(t, a.kernel.SettleStrategyStep(t.Context(), row.RunID, row.StepID, cmd.LeaseID, state.WriterEpoch, axis.StepCompleted))
+		return
+	}
+	t.Fatal("missing assigned step", row)
+}
+
 func TestSprint3Pilot(t *testing.T) {
 	c := testConfig(t, "prod")
 	clock := axis.NewVirtualClock(time.Now().Add(-4 * time.Hour).UTC())
@@ -434,6 +462,9 @@ func TestSprint3Pilot(t *testing.T) {
 	bogus := treatment
 	bogus.RunID = "unknown"
 	record(bogus, "forged", "{}")
+	settleCohort(t, a, treatment)
+	rows, err = a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
+	requireOK(t, err)
 	record(treatment, "origin", good)
 	open("failed", contract)
 	requireOK(t, a.close())
@@ -467,6 +498,7 @@ func TestSprint3Pilot(t *testing.T) {
 	if !errors.Is(err, ErrCoolingDown) {
 		t.Fatal(err)
 	}
+	clock.Advance(6 * time.Minute) // The control route's redaction veto also tripped its independent breaker.
 	contract.Hypothesis = "choose better route"
 	contract.EvolutionID = "EVO-promote"
 	contract.FrozenAt = time.Time{}
@@ -482,6 +514,9 @@ func TestSprint3Pilot(t *testing.T) {
 	requireOK(t, err)
 	if len(passed) != 2 {
 		t.Fatal(passed)
+	}
+	for _, row := range passed {
+		settleCohort(t, a, row)
 	}
 	record(passed[0], "passed-one", good)
 	open("promoted", contract)
@@ -574,6 +609,7 @@ func TestSprint3Pilot(t *testing.T) {
 	passed, err = a.kernel.CanaryCohorts(ctx, next.EvolutionID)
 	requireOK(t, err)
 	for _, row := range passed {
+		settleCohort(t, a, row)
 		record(row, row.RunID, good)
 	}
 	clock.Advance(time.Hour)
@@ -605,9 +641,47 @@ func TestSprint3Pilot(t *testing.T) {
 	if len(lessons) != 2 || lessons[0].CooldownUntil.Sub(lessons[0].CreatedAt) != 14*24*time.Hour {
 		t.Fatal(lessons)
 	}
+	// Both in-window signals would pass the frozen target. One lease is
+	// reserved and the other running when the controller closes the window.
+	t.Run("unsettled-steps-cannot-promote", func(t *testing.T) {
+		contract.EvolutionID = "EVO-unsettled"
+		contract.Hypothesis = "promote only executed work"
+		matter("unsettled")
+		open("unsettled", contract)
+		dispatch("reserved-evidence")
+		dispatch("running-evidence")
+		cmds, err := a.kernel.StrategyCommands(ctx, "running-evidence", 0)
+		requireOK(t, err)
+		requireOK(t, a.kernel.ActivateLease(ctx, cmds[0].LeaseID, nil, nil))
+		rows, err := a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
+		requireOK(t, err)
+		if len(rows) != 2 {
+			t.Fatal(rows)
+		}
+		for _, row := range rows {
+			record(row, row.RunID, good)
+		}
+		clock.Advance(time.Hour)
+		verdict, err := propose("unsettled", contract)
+		requireOK(t, err)
+		if verdict != axis.SLOInconclusive {
+			t.Fatal(verdict)
+		}
+		var count int
+		requireOK(t, a.cockpitDB.QueryRow("SELECT count(*) FROM canary_observations WHERE evolution_id=?", contract.EvolutionID).Scan(&count))
+		if count != 0 {
+			t.Fatal("unsettled observations counted", count)
+		}
+	})
+
 }
 
 func TestSprint3Feishu(t *testing.T) {
+	t.Run("live", func(t *testing.T) { sprint3Feishu(t, false, false) })
+	t.Run("restart-after-attachment", func(t *testing.T) { sprint3Feishu(t, true, false) })
+	t.Run("restart-after-lost-im-receipt", func(t *testing.T) { sprint3Feishu(t, true, true) })
+}
+func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 	for _, profile := range []string{"demo", "private-bench"} {
 		if _, err := parseArgs([]string{"--profile", profile, "--feishu-env", "fixture"}); err == nil {
 			t.Fatal(profile)
@@ -620,6 +694,8 @@ func TestSprint3Feishu(t *testing.T) {
 	peers := make(chan peer, 1)
 	cards := make(chan string, 16)
 	var attachments atomic.Int32
+	var finalContent atomic.Value
+	var readbacks atomic.Int32
 	startedReply := make(chan struct{})
 	replyBarrier, releaseReply := context.WithCancel(t.Context())
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -644,6 +720,36 @@ func TestSprint3Feishu(t *testing.T) {
 			peers <- peer{conn, rw.Reader}
 		case strings.Contains(r.URL.Path, "tenant_access_token"):
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture","expire":7200}`)
+		case r.Method == "GET" && r.URL.Path == "/open-apis/im/v1/messages/reply":
+			if r.URL.Query().Get("card_msg_content_type") != "user_card_content" {
+				t.Error("missing original card query")
+			}
+			content, ok := finalContent.Load().(string)
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			readbacks.Add(1)
+			data, err := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{"message_id": "reply", "chat_id": "chat", "body": map[string]string{"content": content}}}}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := w.Write(data); err != nil {
+				t.Error(err)
+			}
+		case r.Method == "GET" && r.URL.Path == "/open-apis/im/v1/messages/in":
+			fmt.Fprint(w, `{"code":0,"data":{"items":[{"message_id":"in","chat_id":"chat","thread_id":"thread"}]}}`)
+		case r.Method == "GET" && r.URL.Path == "/open-apis/im/v1/messages" && r.URL.Query().Get("container_id") == "thread":
+			fmt.Fprint(w, `{"code":0,"data":{"items":[{"message_id":"reply","chat_id":"chat","msg_type":"card","sender":{"id":"app"}}]}}`)
+		case r.Method == "POST" && r.URL.Path == "/open-apis/cardkit/v1/cards/id_convert":
+			var q struct {
+				ID string `json:"message_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.ID != "reply" {
+				t.Error("unexpected receipt lookup", q, err)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"card_id":"entity"}}`)
 		case strings.Contains(r.URL.Path, "/cards"):
 			want := http.MethodPut
 			switch r.URL.Path {
@@ -665,6 +771,22 @@ func TestSprint3Feishu(t *testing.T) {
 				t.Error(err)
 				return
 			}
+			if lostReceipt && r.Method == "PUT" {
+				var update struct{ Card struct{ Data string } }
+				if err := json.Unmarshal(data, &update); err != nil {
+					t.Error(err)
+					return
+				}
+				if strings.Contains(update.Card.Data, "approval-card") {
+					if finalContent.Load() != nil {
+						t.Error("repeated an accepted final PUT")
+					}
+					finalContent.Store(update.Card.Data)
+					cards <- r.Method + " " + string(data)
+					w.WriteHeader(503)
+					return
+				}
+			}
 			cards <- r.Method + " " + string(data)
 			fmt.Fprint(w, `{"code":0,"data":{"card_id":"entity"}}`)
 		case strings.HasSuffix(r.URL.Path, "/reply"):
@@ -676,17 +798,29 @@ func TestSprint3Feishu(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
+			if lostReceipt {
+				w.WriteHeader(503)
+				return
+			} // IM accepted the attachment, but its response was lost.
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"reply"}}`)
 		default:
 			fmt.Fprint(w, `{"code":0,"data":{"reaction_id":"reaction"}}`)
 		}
 	}))
 	defer mock.Close()
-	cfg := testConfig(t, "eval")
+	profile := "eval"
+	if restart {
+		profile = "prod"
+	}
+	cfg := testConfig(t, profile)
 	cfg.feishuConfig = &feishu.Config{AppID: "app", AppSecret: "fixture", TenantKey: "tenant", ChatID: "chat", OwnerOpenID: "human", BaseURL: mock.URL, AllowLoopbackInsecure: true}
 	a, err := start(cfg)
 	requireOK(t, err)
-	defer func() { requireOK(t, a.close()) }()
+	defer func() {
+		if a != nil {
+			requireOK(t, a.close())
+		}
+	}()
 	var p peer
 	select {
 	case p = <-peers:
@@ -761,30 +895,62 @@ func TestSprint3Feishu(t *testing.T) {
 	if record.MatterID != surfaceID("matter", "tenant", "app", "chat", "owner:personal", "thread") {
 		t.Fatal(record)
 	}
-	needsText(t, take(), "Run dispatched")
-	waitDone := func() {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for jobStatus() != "done" {
-			if time.Now().After(deadline) {
-				t.Fatal("missing durable card handoff")
+	if !lostReceipt {
+		needsText(t, take(), "Run dispatched")
+		waitDone := func() {
+			t.Helper()
+			deadline := time.Now().Add(3 * time.Second)
+			for jobStatus() != "done" {
+				if time.Now().After(deadline) {
+					t.Fatal("missing durable card handoff")
+				}
+				time.Sleep(time.Millisecond)
 			}
-			time.Sleep(time.Millisecond)
+		}
+		waitDone()
+		// Simulate a lost local completion after Axis, Lens and IM have bound
+		// their receipts. The same delivery should reconcile without issuing
+		// another dispatch or attachment.
+		_, err = inbox.Exec("UPDATE bridge_jobs SET status='pending' WHERE kind='message' AND message='in'")
+		requireOK(t, err)
+		send("event", incoming)
+		waitDone()
+		if attachments.Load() != 1 {
+			t.Fatal("replayed confirmed IM attachment", attachments.Load())
 		}
 	}
-	waitDone()
-	// Simulate a lost local completion after Axis, Lens and IM have bound
-	// their receipts. The same delivery should reconcile without issuing
-	// another dispatch or attachment.
-	_, err = inbox.Exec("UPDATE bridge_jobs SET status='pending' WHERE kind='message' AND message='in'")
-	requireOK(t, err)
-	send("event", incoming)
-	waitDone()
-	if attachments.Load() != 1 {
-		t.Fatal("replayed confirmed IM attachment", attachments.Load())
-	}
 	waitAtContinueGate(t, a, run)
+	if restart {
+		requireOK(t, a.close())
+		requireOK(t, p.Close())
+		select {
+		case early := <-cards:
+			t.Fatalf("old daemon sent final update %s", early)
+		default:
+		}
+		offline := cfg
+		offline.feishuConfig = nil
+		a, err = start(offline)
+		requireOK(t, err)
+	}
 	digest := localIntent(t, a, run, "approval-card")
+	if restart {
+		var state, card string
+		requireOK(t, a.cockpitDB.QueryRow("SELECT state,card_id FROM card_runs WHERE run=?", run).Scan(&state, &card))
+		if state != "streaming" || card != "entity" {
+			t.Fatal(state, card)
+		}
+		requireOK(t, a.close())
+		a, err = start(cfg)
+		requireOK(t, err)
+		select {
+		case p = <-peers:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing restarted bridge")
+		}
+		defer p.Close()
+	}
+
 	needsText(t, take(), "PATCH ", `streaming_mode\":false`)
 	var update struct{ Card struct{ Data string } }
 	finalPut := take()
@@ -810,6 +976,23 @@ func TestSprint3Feishu(t *testing.T) {
 	}
 	if !strings.Contains(string(action), digest) {
 		t.Fatal("missing bound L2 button", string(action))
+	}
+	if lostReceipt {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			var state string
+			requireOK(t, a.cockpitDB.QueryRow("SELECT state FROM card_runs WHERE message='reply'").Scan(&state))
+			if state == "finalized" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("accepted PUT was not reconciled")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if readbacks.Load() != 1 {
+			t.Fatal("wrong number of IM readbacks", readbacks.Load())
+		}
 	}
 	send("card", envelope("card.action.trigger", "click", fmt.Sprintf(`{"operator":{"tenant_key":"tenant","open_id":"human"},"context":{"open_message_id":"reply","open_chat_id":"chat"},"action":{"tag":"button","value":%s}}`, action)))
 	var step string
@@ -837,8 +1020,87 @@ func TestSprint3Feishu(t *testing.T) {
 	requireOK(t, err)
 	for _, entry := range entries {
 		if entry.Kind == "gate_receipt" && entry.ProducerRunID == run && entry.Summary == "approve "+digest {
+			var state, digest string
+			var sequence int
+			requireOK(t, a.cockpitDB.QueryRow("SELECT state,sequence,final_digest FROM card_runs WHERE message='reply'").Scan(&state, &sequence, &digest))
+			expectedSequence := 3
+			if lostReceipt {
+				expectedSequence = 2
+			}
+			if state != "finalized" || sequence != expectedSequence || digest != axis.ArtifactDigest(strings.TrimPrefix(finalPut, "PUT ")) || attachments.Load() != 1 {
+				t.Fatal(state, sequence, digest, attachments.Load())
+			}
 			return
 		}
 	}
 	t.Fatal("Feishu decision lacks Axis gate receipt")
+}
+
+func TestSprint3NewDemoMatterExecutesCassette(t *testing.T) {
+	cfg := testConfig(t, "demo")
+	cfg.cassette = filepath.Join(t.TempDir(), "fixture.json")
+	requireOK(t, os.WriteFile(cfg.cassette, []byte(`{"prompt":"recorded response"}`), 0600))
+	a, err := start(cfg)
+	requireOK(t, err)
+	defer func() { requireOK(t, a.close()) }()
+	ctx := t.Context()
+	client := socketClient(t, filepath.Join(a.runDir, "cockpit.sock"))
+	defer client.CloseIdleConnections()
+	post := func(body string, want int) {
+		t.Helper()
+		resp, err := client.Post("http://unix/api/v1/runs", "application/json", strings.NewReader(body))
+		requireOK(t, err)
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: got %s", body, resp.Status)
+		}
+	}
+	for _, id := range []string{"default-demo", "explicit-demo"} {
+		rank := ""
+		if id == "explicit-demo" {
+			rank = `"egress_rank":0,`
+		}
+		post(fmt.Sprintf(`{%s"run_id":%q,"strategy":"single_agent","plan":{"goal":"prompt"}}`, rank, id), 200)
+		state, err := a.kernel.GetRun(ctx, id)
+		requireOK(t, err)
+		m, err := a.kernel.GetMatter(ctx, state.MatterID)
+		requireOK(t, err)
+		if m.MaxEgressRank != axis.T2Shareable {
+			t.Fatal(m)
+		}
+		cmds, err := a.kernel.StrategyCommands(ctx, id, 0)
+		requireOK(t, err)
+		var step axis.DispatchStep
+		requireOK(t, json.Unmarshal(cmds[0].Arguments, &step))
+		if step.Model != "cassette" {
+			t.Fatal(step)
+		}
+		requireOK(t, a.kernel.ActivateLease(ctx, cmds[0].LeaseID, nil, nil))
+		resp, err := a.sentinel.Client(id, step.Model, vessel.EgressRank(step.DestClearance)).Post("http://cassette/replay", "text/plain", strings.NewReader(step.Goal))
+		requireOK(t, err)
+		raw, err := io.ReadAll(resp.Body)
+		requireOK(t, err)
+		requireOK(t, resp.Body.Close())
+		if string(raw) != "recorded response" {
+			t.Fatal(string(raw))
+		}
+		requireOK(t, a.kernel.SettleStrategyStep(ctx, id, step.ID, cmds[0].LeaseID, state.WriterEpoch, axis.StepCompleted))
+		state, err = a.kernel.GetRun(ctx, id)
+		requireOK(t, err)
+		if state.State != "succeeded" {
+			t.Fatal(state)
+		}
+	}
+	post(`{"run_id":"private-demo","egress_rank":3,"strategy":"single_agent","plan":{"goal":"local only","single":{"model":"cassette"}}}`, 409)
+	if _, err := a.kernel.GetRun(ctx, "private-demo"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: "sensitive", Title: "sensitive", Domain: "user.task", SpaceID: "owner:personal", MaxEgressRank: axis.T0LocalOnly}))
+	requireOK(t, a.kernel.WriteBlackboard(ctx, axis.AuthenticatedIdentity("owner", "human"), axis.BlackboardEntry{MatterID: "sensitive", RefID: "private-input", SpaceID: "owner:personal", Kind: axis.HumanOverride, Summary: "fixture", EgressRank: axis.T0LocalOnly}))
+	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "run:private-ref", SpaceID: "owner:personal", Role: "read_summary"}, MaxEgressRank: axis.T0LocalOnly}))
+	post(`{"run_id":"private-ref","matter_id":"sensitive","egress_rank":0,"strategy":"single_agent","plan":{"context_refs":["private-input"],"single":{"model":"cassette"}}}`, 409)
+	if _, err := a.kernel.GetRun(ctx, "private-ref"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("uncleared dispatch committed", err)
+	}
+
 }

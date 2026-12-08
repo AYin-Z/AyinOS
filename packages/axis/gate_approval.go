@@ -11,19 +11,41 @@ import (
 // GateApproval binds one human-reviewed digest to the Axis checkpoint which
 // requested it. StepID is the dispatch step (or blocked DAG node) at that gate.
 type GateApproval struct {
-	ID       string    `json:"approval_id"`
-	Run      string    `json:"-"`
-	Digest   string    `json:"action_digest"`
-	Level    string    `json:"level"`
-	Title    string    `json:"title"`
-	Host     string    `json:"target_host"`
-	Path     string    `json:"target_path"`
-	Rollback string    `json:"rollback_plan"`
-	Expires  time.Time `json:"expires_at"`
+	StepID              string    `json:"step_id,omitempty"`
+	ExpectedWriterEpoch int64     `json:"expected_writer_epoch,omitempty"`
+	ID                  string    `json:"approval_id"`
+	Run                 string    `json:"-"`
+	Digest              string    `json:"action_digest"`
+	Level               string    `json:"level"`
+	Title               string    `json:"title"`
+	Host                string    `json:"target_host"`
+	Path                string    `json:"target_path"`
+	Rollback            string    `json:"rollback_plan"`
+	Expires             time.Time `json:"expires_at"`
+}
+
+// Older ledgers required a matter-space projection for every decision. Retain
+// their existing foreign keys and clear historical mixed-source summaries.
+func migrateGateApprovals(tx *sql.Tx) error {
+	var legacy bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='l2_approvals' AND instr(sql,?)>0)", "(decision='')=(receipt IS NULL)").Scan(&legacy); err != nil {
+		return err
+	}
+	if !legacy {
+		_, err := tx.Exec(gateApprovalSchema)
+		return err
+	}
+	_, err := tx.Exec(`ALTER TABLE l2_approvals RENAME TO legacy_l2_approvals;` + gateApprovalSchema + `
+ INSERT INTO l2_approvals SELECT * FROM legacy_l2_approvals;
+ DROP TABLE legacy_l2_approvals;
+UPDATE blackboard_entries SET summary='' WHERE kind='gate_receipt' AND summary!=''
+ AND EXISTS(SELECT 1 FROM run_input_spaces i WHERE i.run_id=blackboard_entries.producer_run_id AND i.space_id!=blackboard_entries.space_id);
+`)
+	return err
 }
 
 func (k *Kernel) RegisterGateApproval(ctx context.Context, a GateApproval) error {
-	if a.Level != "L2" || !validDigest(a.Digest) || a.ID == "" || a.Host == "" || a.Path == "" || a.Rollback == "" {
+	if a.StepID == "" || a.ExpectedWriterEpoch < 1 || a.Level != "L2" || !validDigest(a.Digest) || a.ID == "" || a.Host == "" || a.Path == "" || a.Rollback == "" {
 		return ErrTransition
 	}
 	return k.submit(ctx, func(tx *sql.Tx) error {
@@ -34,16 +56,16 @@ func (k *Kernel) RegisterGateApproval(ctx context.Context, a GateApproval) error
 		// contains the same single-agent step ID or blocked DAG node.
 		return changed(tx.ExecContext(ctx, `INSERT INTO l2_approvals(id,run,matter,gate,step,revision,writer_epoch,digest,title,host,path,rollback,expires_ms)
  SELECT ?,g.run,g.matter,g.gate,g.step,g.revision,g.writer_epoch,?,?,?,?,?,? FROM current_approval_gates g
- WHERE g.run=? AND length(g.step)>0 AND NOT EXISTS (SELECT 1 FROM l2_approvals a WHERE a.run=g.run AND a.gate=g.gate
+ WHERE g.run=? AND g.step=? AND g.writer_epoch=? AND NOT EXISTS (SELECT 1 FROM l2_approvals a WHERE a.run=g.run AND a.gate=g.gate
  AND a.revision=g.revision AND a.writer_epoch=g.writer_epoch AND a.decision='' AND a.expires_ms>?)`,
-			a.ID, a.Digest, a.Title, a.Host, a.Path, a.Rollback, a.Expires.UnixMilli(), a.Run, k.clock.Now().UnixMilli()))
+			a.ID, a.Digest, a.Title, a.Host, a.Path, a.Rollback, a.Expires.UnixMilli(), a.Run, a.StepID, a.ExpectedWriterEpoch, k.clock.Now().UnixMilli()))
 	})
 }
 
 func (k *Kernel) PendingGateApprovals(ctx context.Context, run string) ([]GateApproval, error) {
 	var out []GateApproval
 	err := k.submit(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT a.id,a.run,a.digest,a.title,a.host,a.path,a.rollback,a.expires_ms
+		rows, err := tx.QueryContext(ctx, `SELECT a.id,a.run,a.step,a.writer_epoch,a.digest,a.title,a.host,a.path,a.rollback,a.expires_ms
  FROM l2_approvals a JOIN current_approval_gates g USING (run,matter,gate,step,revision,writer_epoch)
  WHERE a.decision='' AND a.expires_ms>? AND (?='' OR a.run=?) ORDER BY a.expires_ms,a.id`, k.clock.Now().UnixMilli(), run, run)
 		if err != nil {
@@ -53,7 +75,7 @@ func (k *Kernel) PendingGateApprovals(ctx context.Context, run string) ([]GateAp
 		for rows.Next() {
 			a := GateApproval{Level: "L2"}
 			var ms int64
-			if err := rows.Scan(&a.ID, &a.Run, &a.Digest, &a.Title, &a.Host, &a.Path, &a.Rollback, &ms); err != nil {
+			if err := rows.Scan(&a.ID, &a.Run, &a.StepID, &a.ExpectedWriterEpoch, &a.Digest, &a.Title, &a.Host, &a.Path, &a.Rollback, &ms); err != nil {
 				return err
 			}
 			a.Expires = time.UnixMilli(ms).UTC()
@@ -136,12 +158,16 @@ func (t transition) applyGateApproval(run string, d GateApprovalDecision) error 
 		return err
 	}
 	ref := "gate-receipt-" + ArtifactDigest(d.ID)
-	// A kernel receipt contains only the human decision and digest. Its rank
-	// preserves the approval's matter clearance and final checkpoint taint.
-	_, err = t.tx.ExecContext(ctx, `INSERT INTO blackboard_entries(ref_id,matter_id,producer_run_id,kind,space_id,egress_rank,summary,created_at)
- SELECT ?,r.matter_id,r.id,'gate_receipt',m.space_id,max(m.max_egress_rank,r.taint_egress_rank),?,? FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=?`, ref, d.Decision+" "+d.Digest, k.timestamp(), run)
+	// A mixed-source decision has only its authoritative L2 receipt.
+	result, err := t.tx.ExecContext(ctx, `INSERT INTO blackboard_entries(ref_id,matter_id,producer_run_id,kind,space_id,egress_rank,summary,created_at)
+ SELECT ?,r.matter_id,r.id,'gate_receipt',m.space_id,max(m.max_egress_rank,r.taint_egress_rank),?,? FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=? AND NOT EXISTS(SELECT 1 FROM run_input_spaces i WHERE i.run_id=r.id AND i.space_id!=m.space_id)`, ref, d.Decision+" "+d.Digest, k.timestamp(), run)
 	if err != nil {
 		return err
 	}
-	return changed(t.tx.ExecContext(ctx, `UPDATE l2_approvals SET decision=?,actor=?,delivery_id=?,receipt=?,applied_at_ms=? WHERE id=? AND decision=''`, d.Decision, d.Actor.id, d.DeliveryID, ref, k.clock.Now().UnixMilli(), d.ID))
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	projection := sql.NullString{String: ref, Valid: rows == 1}
+	return changed(t.tx.ExecContext(ctx, `UPDATE l2_approvals SET decision=?,actor=?,delivery_id=?,receipt=?,applied_at_ms=? WHERE id=? AND decision=''`, d.Decision, d.Actor.id, d.DeliveryID, projection, k.clock.Now().UnixMilli(), d.ID))
 }

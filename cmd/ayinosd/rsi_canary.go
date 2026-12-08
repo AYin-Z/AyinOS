@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/lens"
 )
 
 type activePilot struct {
@@ -110,9 +111,6 @@ func (r *rsiController) canaryPolicy(ctx context.Context, space, run string, qua
 
 // Never retain a cockpit or Lens transaction while calling the Axis writer.
 func (r *rsiController) EvaluateCanaries(ctx context.Context) error {
-	return r.app.traces.WithSignalSnapshot(func() error { return r.evaluateSignals(ctx) })
-}
-func (r *rsiController) evaluateSignals(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.reconcile(ctx); err != nil {
@@ -154,20 +152,12 @@ type cohortStep struct{ run, step string }
 // Fold immutable Lens receipts through the dispatch identity. Repeated samples
 // cannot improve an earlier result and a delayed rework receipt only sets a bit.
 
-func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract, now time.Time) ([]axis.SLOSample, int, string, error) {
-	cohorts, err := r.app.kernel.CanaryCohorts(ctx, c.EvolutionID)
-	if err != nil {
-		return nil, 0, "", err
-	}
+func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract, now time.Time, cohorts []axis.CanaryCohort, signals []lens.StepSignal) ([]axis.SLOSample, int, string, error) {
 	bound := map[cohortStep]axis.CanaryCohort{}
 	for _, row := range cohorts {
 		if row.SpaceID == c.SpaceID && row.TreatmentArm == "canary" {
 			bound[cohortStep{row.RunID, row.StepID}] = row
 		}
-	}
-	signals, err := r.app.traces.QueryCanarySignals(ctx, c.SpaceID, c.FrozenAt)
-	if err != nil {
-		return nil, 0, "", err
 	}
 	end := c.FrozenAt.Add(time.Duration(c.ObservationWindowHours) * time.Hour)
 	if now.Before(end) {
@@ -182,6 +172,12 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 	if err != nil {
 		return nil, 0, "", err
 	}
+	// Pre-hardening databases can contain provisional passing observations.
+	for key := range observed {
+		if !bound[key].Settled {
+			delete(observed, key)
+		}
+	}
 	var breach string
 	if err = tx.QueryRowContext(ctx, "SELECT coalesce(max(breach),'') FROM canary_receipts WHERE evolution_id=?", c.EvolutionID).Scan(&breach); err != nil {
 		return nil, 0, "", err
@@ -192,6 +188,27 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 		row, ok := bound[key]
 		if !ok || sig.ModelRoute != row.ModelRoute || sig.RecordedAt.Before(row.AssignedAt) || sig.RecordedAt.After(end) {
 			continue
+		}
+		if !row.Settled {
+			// Active physical failures can veto early. Passing observations are
+			// reconsidered from immutable telemetry after Axis settles the step.
+			sample, decodeErr := axis.DecodeCanaryProxy(sig.ProxySignalsJSON)
+			if sig.StepSignalID != "" || (!sig.SecurityVeto && (decodeErr != nil || !sample.CrashOrTimeout && !sample.SecurityOrRedactionFailure)) {
+				continue
+			}
+			sample.SecurityOrRedactionFailure = sample.SecurityOrRedactionFailure || sig.SecurityVeto
+			crossed, err := axis.CheckCanaryGuardrails(c, append(slices.Collect(maps.Values(observed)), sample))
+			if err != nil {
+				return nil, 0, "", err
+			}
+			if !crossed {
+				continue
+			}
+			breach = "an active step breached a frozen guardrail"
+			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO canary_receipts VALUES(?,?,?)", c.EvolutionID, sig.SignalID, breach); err != nil {
+				return nil, 0, "", err
+			}
+			break
 		}
 		if sig.StepSignalID == "" {
 			sources[sig.SignalID] = true

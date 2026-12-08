@@ -109,6 +109,8 @@ const (
 // CardUpdate carries the complete CardKit API request body for an operation.
 // StatusOnlyJSON is a version with fixed public status text and no actions.
 type CardUpdate struct {
+	Streaming      bool
+	Final          bool
 	Operation      CardOperation
 	Sequence       int
 	JSON           []byte
@@ -147,6 +149,7 @@ type CardFinal struct {
 }
 
 type cardRenderer struct {
+	final     bool
 	options   CardOptions
 	publish   CardPublisher
 	streaming bool
@@ -275,6 +278,7 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 }
 
 func (r *cardRenderer) finish(ctx context.Context, f CardFinal, compact, clipped bool) error {
+	r.final = true
 	if err := r.disable(ctx); err != nil {
 		return err
 	}
@@ -330,7 +334,7 @@ func (r *cardRenderer) disable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return r.publish(ctx, CardUpdate{CardDisableStreaming, r.sequence, payload, payload})
+	return r.publish(ctx, CardUpdate{Operation: CardDisableStreaming, Sequence: r.sequence, JSON: payload, StatusOnlyJSON: payload})
 }
 
 func (r *cardRenderer) send(ctx context.Context, body string, streaming, clipped bool, extras []cardElement) error {
@@ -355,7 +359,7 @@ func (r *cardRenderer) send(ctx context.Context, body string, streaming, clipped
 	if err != nil {
 		return err
 	}
-	if err := r.publish(ctx, CardUpdate{op, r.sequence, payload, safe}); err != nil {
+	if err := r.publish(ctx, CardUpdate{Streaming: streaming, Final: r.final, Operation: op, Sequence: r.sequence, JSON: payload, StatusOnlyJSON: safe}); err != nil {
 		return err
 	}
 	r.created, r.streaming = true, streaming

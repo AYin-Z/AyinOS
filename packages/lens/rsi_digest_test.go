@@ -59,6 +59,17 @@ func TestRouteHealthInclusiveWindowAndVeto(t *testing.T) {
 	if !h.Tripped || h.SecurityVetoes != 1 || h.Reason != "security_veto" {
 		t.Fatal(h)
 	}
+	add("redaction", "c", `{"security_or_redaction_failure":true}`, 0, false)
+	h, err = s.CheckRouteHealth(ctx, "c", now, window, 1, 20)
+	requireEvolution(t, err)
+	if !h.Tripped || h.SecurityVetoes != 1 || h.Reason != "security_veto" {
+		t.Fatal(h)
+	}
+	h, err = s.CheckRouteHealth(ctx, "c", now.Add(time.Minute), time.Second, 1, 20)
+	requireEvolution(t, err)
+	if !h.Tripped || !h.CooldownUntil.Equal(now.Add(5*time.Minute)) {
+		t.Fatal(h)
+	}
 	for _, flag := range []string{"crash", "timeout", "rate_limited", "error"} {
 		failed, err := proxyFailed([]byte(`{"` + flag + `":true}`))
 		if !failed || err != nil {

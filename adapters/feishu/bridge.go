@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"syscall"
 	"time"
@@ -61,6 +62,28 @@ func NewBridge(config Config, inbox *Inbox) (*Bridge, error) {
 		space = "owner:personal"
 	}
 	return &Bridge{client: LongConnClient{Config: config}, inbox: inbox, api: NewOpenAPIClient(config), space: space}, nil
+}
+
+// FinalizeAttached renders only the remaining operations against a confirmed
+// attachment. The original RunCard reservation covers disable and replacement.
+func (b *Bridge) FinalizeAttached(ctx context.Context, chat, card, message string, sequence int, streaming bool, final CardFinal, publish func(context.Context, CardUpdate) error) error {
+	if !validID(card) || !validID(message) || chat != b.client.Config.ChatID || sequence < 0 {
+		return ErrScope
+	}
+	o := CardOptions{Tenant: b.client.Config.TenantKey, App: b.client.Config.AppID, Chat: chat}
+	r := cardRenderer{options: o, publish: publish, created: true, streaming: streaming, sequence: sequence}
+	return r.finish(ctx, final, false, false)
+}
+func (b *Bridge) AttachedPublisher(ctx context.Context, chat, card, message string, check func(context.Context) (bool, error)) (*CardSession, error) {
+	if !validID(card) || !validID(message) {
+		return nil, ErrScope
+	}
+	s, err := b.api.NewCardPublisher(ctx, PublisherOptions{ChatID: chat, DeliveryCheck: check})
+	if err != nil {
+		return nil, err
+	}
+	s.started, s.cardID, s.messageID = true, card, message
+	return s, nil
 }
 
 // NewCardPublisher uses the inbound reply reservation, then binds the sent
@@ -263,4 +286,124 @@ func (b *Bridge) handleMessage(ctx context.Context, m InboundMessage) error {
 		_, _ = b.api.AddReaction(ctx, m.MessageID, "DONE")
 	}
 	return handlerErr
+}
+
+// ReadAttachedCard reconciles a mutation with the exact IM attachment. Both
+// reads and replacement attempts beyond the initial reservation spend quota.
+func (b *Bridge) ReadAttachedCard(ctx context.Context, mid string) (string, bool, error) {
+	if !validID(mid) {
+		return "", false, ErrInvalidEvent
+	}
+	if err := b.ReserveRecoveryCall(ctx); err != nil {
+		return "", false, err
+	}
+	item, err := b.getCardMessage(ctx, mid)
+	if err != nil {
+		return "", false, err
+	}
+	var state struct {
+		Config struct {
+			Streaming *bool `json:"streaming_mode"`
+		}
+	}
+	if err := json.Unmarshal([]byte(item.Body.Content), &state); err != nil {
+		return "", false, err
+	}
+	if state.Config.Streaming == nil {
+		return "", false, ErrInvalidEvent
+	}
+	digest, err := cardContentDigest(item.Body.Content)
+	return digest, *state.Config.Streaming, err
+}
+func (b *Bridge) ReserveRecoveryCall(ctx context.Context) error {
+	n, err := b.inbox.reserveCalls(ctx, b.client.Config.TenantKey, time.Now(), cardRedaction)
+	if err == nil && n == 0 {
+		return ErrCardQuota
+	}
+	return err
+}
+
+type imMessage struct {
+	ID     string `json:"message_id"`
+	Chat   string `json:"chat_id"`
+	Thread string `json:"thread_id"`
+	Kind   string `json:"msg_type"`
+	Sender struct {
+		ID string `json:"id"`
+	}
+	Body struct{ Content string }
+}
+type imPage struct {
+	Data struct {
+		Items []imMessage
+		More  bool   `json:"has_more"`
+		Next  string `json:"page_token"`
+	}
+}
+
+func (b *Bridge) getCardMessage(ctx context.Context, id string) (imMessage, error) {
+	var out imPage
+	if !validID(id) {
+		return imMessage{}, ErrInvalidEvent
+	}
+	if err := b.api.api(ctx, "GET", messagePath(id)+"?card_msg_content_type=user_card_content", nil, &out); err != nil {
+		return imMessage{}, err
+	}
+	if len(out.Data.Items) != 1 || out.Data.Items[0].ID != id || out.Data.Items[0].Chat != b.client.Config.ChatID {
+		return imMessage{}, ErrScope
+	}
+	return out.Data.Items[0], nil
+}
+
+// ResolveAttachment handles a crash after IM accepted the reply but before the
+// daemon saved its message ID. Match the provider's entity ID within the
+// original conversation. Never create another card or send another reply.
+func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string) (string, error) {
+	if err := b.ReserveRecoveryCall(ctx); err != nil {
+		return "", err
+	}
+	original, err := b.getCardMessage(ctx, inbound)
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{"container_id_type": {"chat"}, "container_id": {original.Chat}, "page_size": {"50"}, "sort_type": {"ByCreateTimeDesc"}}
+	if original.Thread != "" {
+		q.Set("container_id_type", "thread")
+		q.Set("container_id", original.Thread)
+	}
+	for {
+		if err := b.ReserveRecoveryCall(ctx); err != nil {
+			return "", err
+		}
+		var page imPage
+		if err := b.api.api(ctx, "GET", "im/v1/messages?"+q.Encode(), nil, &page); err != nil {
+			return "", err
+		}
+		for _, item := range page.Data.Items {
+			if item.Chat != original.Chat || (item.Kind != "interactive" && item.Kind != "card") || item.Sender.ID != b.client.Config.AppID || !validID(item.ID) {
+				continue
+			}
+			var entity struct {
+				Data struct {
+					ID string `json:"card_id"`
+				}
+			}
+			if err := b.ReserveRecoveryCall(ctx); err != nil {
+				return "", err
+			}
+			if err := b.api.api(ctx, "POST", "cardkit/v1/cards/id_convert", map[string]string{"message_id": item.ID}, &entity); err != nil {
+				return "", err
+			}
+			if entity.Data.ID == card {
+				return item.ID, nil
+			}
+		}
+		if !page.Data.More {
+			return "", errors.New("IM attachment receipt unavailable")
+		}
+		if page.Data.Next == "" || page.Data.Next == q.Get("page_token") {
+			return "", ErrInvalidEvent
+		}
+		q.Set("page_token", page.Data.Next)
+	}
 }

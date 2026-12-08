@@ -3,6 +3,7 @@ package lens
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -143,15 +144,51 @@ func recordRework(ctx context.Context, db signalWriter, signal ReworkSignal) err
 // QueryBucketSignals returns proxy and rework observations in recording order
 // at or after since. A zero since selects the entire bucket.
 func (s *Store) QueryBucketSignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
-	return s.bucketSignals(ctx, bucket, since, "recorded_at,signal_id")
+	return bucketSignals(ctx, s.db, bucket, since, "recorded_at,signal_id")
 }
 
 // Canary replay follows commit order so a threshold crossed before a later
 // passing sample remains visible even after an interruption between stores.
 func (s *Store) QueryCanarySignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
-	return s.bucketSignals(ctx, bucket, since, "rowid")
+	return bucketSignals(ctx, s.db, bucket, since, "rowid")
 }
-func (s *Store) bucketSignals(ctx context.Context, bucket string, since time.Time, order string) ([]StepSignal, error) {
+
+// SignalSnapshot owns the exclusive SQLite writer reservation through the
+// coordinator's final signal read and terminal cockpit commit.
+type SignalSnapshot struct{ conn *sql.Conn }
+
+func (s *Store) WithSignalSnapshot(ctx context.Context, visit func(SignalSnapshot) error) (err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer func() {
+		// Request cancellation must not release the writer reservation while the
+		// cockpit driver is still returning from its independent terminal commit.
+		if _, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rollbackErr != nil {
+			err = errors.Join(err, rollbackErr)
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	return visit(SignalSnapshot{conn})
+}
+
+func (s SignalSnapshot) CanarySignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
+	return bucketSignals(ctx, s.conn, bucket, since, "rowid")
+}
+
+// Validation writes roll back with the snapshot. The durable cockpit journal
+// projects the lesson only after the writer reservation is released.
+func (s SignalSnapshot) ValidateLesson(ctx context.Context, lesson EvolutionLesson) error {
+	return recordLesson(ctx, s.conn, lesson, true)
+}
+func bucketSignals(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, bucket string, since time.Time, order string) ([]StepSignal, error) {
 	if bucket == "" || (!since.IsZero() && !validEvolutionTime(since)) {
 		return nil, errors.New("invalid signal query")
 	}
@@ -159,7 +196,7 @@ func (s *Store) bucketSignals(ctx context.Context, bucket string, since time.Tim
 	if !since.IsZero() {
 		cutoff = since.UTC().Format(evolutionTimestamp)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,
+	rows, err := db.QueryContext(ctx, `SELECT signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,
 		rework_delay_sec,coalesce(rework_kind,''),security_veto,recorded_at,coalesce(step_signal_id,'')
 		FROM step_signals WHERE context_bucket=? AND recorded_at>=? ORDER BY `+order, bucket, cutoff)
 	if err != nil {

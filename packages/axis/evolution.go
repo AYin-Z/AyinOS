@@ -286,6 +286,7 @@ func (k *Kernel) EvolutionMatter(ctx context.Context, evolution string) (Matter,
 
 // Cohort rows are part of the authoritative DispatchStep transaction.
 type CanaryCohort struct {
+	Settled                                                                 bool
 	EvolutionID, MatterID, SpaceID, RunID, StepID, ModelRoute, TreatmentArm string
 	AssignedAt                                                              time.Time
 }
@@ -302,7 +303,9 @@ func recordCohort(ctx context.Context, tx *sql.Tx, evolutionID, arm, matterID, s
 func (k *Kernel) CanaryCohorts(ctx context.Context, id string) ([]CanaryCohort, error) {
 	var result []CanaryCohort
 	err := k.submit(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT evolution_id,matter_id,space_id,run_id,step_id,model_route,treatment_arm,assigned_at FROM canary_cohorts WHERE evolution_id=? ORDER BY run_id,step_id`, id)
+		rows, err := tx.QueryContext(ctx, `SELECT c.evolution_id,c.matter_id,c.space_id,c.run_id,c.step_id,c.model_route,c.treatment_arm,c.assigned_at,
+ s.status IN ('succeeded','failed') AND EXISTS(SELECT 1 FROM strategy_events e WHERE e.run=c.run_id AND e.source=c.step_id AND e.kind=CASE s.status WHEN 'succeeded' THEN 'step_completed' ELSE 'step_failed' END)
+ FROM canary_cohorts c JOIN steps s ON s.id=c.step_id AND s.run_id=c.run_id WHERE c.evolution_id=? ORDER BY c.run_id,c.step_id`, id)
 		if err != nil {
 			return err
 		}
@@ -310,7 +313,7 @@ func (k *Kernel) CanaryCohorts(ctx context.Context, id string) ([]CanaryCohort, 
 		for rows.Next() {
 			var c CanaryCohort
 			var at string
-			if err := rows.Scan(&c.EvolutionID, &c.MatterID, &c.SpaceID, &c.RunID, &c.StepID, &c.ModelRoute, &c.TreatmentArm, &at); err != nil {
+			if err := rows.Scan(&c.EvolutionID, &c.MatterID, &c.SpaceID, &c.RunID, &c.StepID, &c.ModelRoute, &c.TreatmentArm, &at, &c.Settled); err != nil {
 				return err
 			}
 			c.AssignedAt, err = time.Parse(time.RFC3339Nano, at)

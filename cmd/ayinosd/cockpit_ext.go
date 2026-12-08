@@ -73,6 +73,9 @@ func (a *application) initCockpit(c config, policy *vessel.EgressPolicy) error {
 	if err != nil {
 		return err
 	}
+	if err := migrateCardRuns(db); err != nil {
+		return err
+	}
 	routes := policy.ProviderClearances()
 	for id := range routes {
 		if _, err := a.sentinel.DestinationClearance(id); err != nil {
@@ -86,7 +89,7 @@ func (a *application) initCockpit(c config, policy *vessel.EgressPolicy) error {
 		return errors.New("enabled routes exceed ten-percent exploration floor")
 	}
 	a.rsi = &rsiController{app: a, routes: routes}
-	a.traces.ObserveSignals(a.rsi.evaluateSignals)
+	a.traces.ObserveSignals(a.rsi.EvaluateCanaries)
 	return a.rsi.EvaluateCanaries(context.Background())
 }
 
@@ -161,6 +164,9 @@ func (a *application) requestApproval(ctx context.Context, item approvalItem) er
 		return err
 	}
 	if item.Level == "L2" {
+		if item.StepID == "" || item.ExpectedWriterEpoch <= 0 {
+			return badRequest
+		}
 		// Do not reuse an ID from the legacy unbound authority, including a
 		// previously acknowledged card which may still be delivered.
 		var exists bool

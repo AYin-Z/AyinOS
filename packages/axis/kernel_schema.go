@@ -36,6 +36,9 @@ func migrateAxis(db *sql.DB) error {
 	if _, err = tx.Exec(orchestrationSchema); err != nil {
 		return err
 	}
+	if err := migrateGateApprovals(tx); err != nil {
+		return err
+	}
 	var violations int
 	if err = tx.QueryRow("SELECT count(*) FROM pragma_foreign_key_check").Scan(&violations); err != nil {
 		return err
@@ -218,15 +221,6 @@ CREATE TABLE IF NOT EXISTS strategy_joins(
 CREATE TABLE IF NOT EXISTS strategy_gates(
  run TEXT PRIMARY KEY REFERENCES strategy_runs(run), gate TEXT NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS l2_approvals(
- id TEXT PRIMARY KEY, run TEXT NOT NULL, matter TEXT NOT NULL, gate TEXT NOT NULL, step TEXT NOT NULL,
- revision INTEGER NOT NULL, writer_epoch INTEGER NOT NULL, digest TEXT NOT NULL, title TEXT NOT NULL,
- host TEXT NOT NULL,path TEXT NOT NULL,rollback TEXT NOT NULL,expires_ms INTEGER NOT NULL,
- decision TEXT NOT NULL DEFAULT '' CHECK(decision IN ('','approve','reject')),
- actor TEXT NOT NULL DEFAULT '',delivery_id TEXT NOT NULL DEFAULT '',receipt TEXT REFERENCES blackboard_entries(ref_id), applied_at_ms INTEGER,
- FOREIGN KEY(run,matter) REFERENCES v2_runs(id,matter_id),
- CHECK((decision='')=(receipt IS NULL) AND (decision='')=(applied_at_ms IS NULL))
-) STRICT;
 CREATE VIEW IF NOT EXISTS current_approval_gates AS
  SELECT r.id AS run,r.matter_id AS matter,g.gate,r.checkpoint_seq AS revision,r.writer_epoch,
  coalesce(json_extract(c.args,'$.step_id'),json_extract(r.state_blob,'$.step_id'),json_extract(r.state_blob,'$.blocked')) AS step
@@ -253,4 +247,15 @@ END;
 CREATE TRIGGER IF NOT EXISTS strategy_taint_ceiling BEFORE UPDATE OF taint_egress_rank ON v2_runs
  WHEN new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
  BEGIN SELECT RAISE(ABORT,'run egress ceiling exceeded'); END;
+`
+
+const gateApprovalSchema = `CREATE TABLE IF NOT EXISTS l2_approvals(
+ id TEXT PRIMARY KEY, run TEXT NOT NULL, matter TEXT NOT NULL, gate TEXT NOT NULL, step TEXT NOT NULL,
+ revision INTEGER NOT NULL, writer_epoch INTEGER NOT NULL, digest TEXT NOT NULL, title TEXT NOT NULL,
+ host TEXT NOT NULL,path TEXT NOT NULL,rollback TEXT NOT NULL,expires_ms INTEGER NOT NULL,
+ decision TEXT NOT NULL DEFAULT '' CHECK(decision IN ('','approve','reject')),
+ actor TEXT NOT NULL DEFAULT '',delivery_id TEXT NOT NULL DEFAULT '',receipt TEXT REFERENCES blackboard_entries(ref_id), applied_at_ms INTEGER,
+ FOREIGN KEY(run,matter) REFERENCES v2_runs(id,matter_id),
+ CHECK((decision!='' OR receipt IS NULL) AND (decision='')=(applied_at_ms IS NULL))
+) STRICT;
 `

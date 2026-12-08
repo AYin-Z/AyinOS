@@ -52,13 +52,6 @@ func (s *Store) ObserveSignals(f func(context.Context) error) {
 	s.onSignal = f
 }
 
-// WithSignalSnapshot serializes a window-close decision with signal commits.
-// It holds no database connection while the coordinator checks other ledgers.
-func (s *Store) WithSignalSnapshot(f func() error) error {
-	s.signalMu.Lock()
-	defer s.signalMu.Unlock()
-	return f()
-}
 func (s *Store) signalCommitted(ctx context.Context, err error) error {
 	if err != nil || s.onSignal == nil {
 		return err

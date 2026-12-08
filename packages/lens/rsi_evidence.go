@@ -85,7 +85,7 @@ func (s *Store) CheckRouteHealth(ctx context.Context, modelRoute string, now tim
 	case !errors.Is(err, sql.ErrNoRows):
 		return h, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT security_veto,proxy_signals_json FROM step_signals WHERE model_route=? AND step_signal_id IS NULL AND recorded_at>? AND recorded_at BETWEEN ? AND ?`, modelRoute, trippedAt, now.Add(-window).UTC().Format(evolutionTimestamp), now.UTC().Format(evolutionTimestamp))
+	rows, err := tx.QueryContext(ctx, `SELECT security_veto OR coalesce(json_extract(proxy_signals_json,'$.security_or_redaction_failure')=1,0),proxy_signals_json FROM step_signals WHERE model_route=? AND step_signal_id IS NULL AND recorded_at>? AND recorded_at BETWEEN ? AND ?`, modelRoute, trippedAt, now.Add(-window).UTC().Format(evolutionTimestamp), now.UTC().Format(evolutionTimestamp))
 	if err != nil {
 		return RouteHealth{}, err
 	}

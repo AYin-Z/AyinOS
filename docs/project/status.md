@@ -2,14 +2,22 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 20:06:04 +08:00
-- **当前阶段**：v0.2 Sprint 3 加固已通过本地验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 20:32:34 +08:00
+- **当前阶段**：v0.2 Sprint 3 第二轮加固已通过本地验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 3 Hardening Pass 2
+
+- **灰度裁决**以 Axis 匹配的步骤终态及策略事件为晋级依据。Lens 在独立 SQLite 连接上持有 `BEGIN IMMEDIATE` 至 Cockpit 提交终态。Axis 查询在加锁前完成，审计投影在解锁后执行。代理字段 `security_or_redaction_failure` 可独立触发持久路由熔断。[回归](../../cmd/ayinosd/sprint3_e2e_test.go)
+- **L2 审批**登记须携带原步骤和 writer epoch。跨空间决定仅写 Axis 的 `l2_approvals`。旧版混合来源黑板回执保留引用并清空可见摘要。Demo 新事项默认使用 T2，显式等级覆盖默认值，输入与人工覆盖继续参与清关。[审批及迁移回归](../../packages/axis/gate_approval_test.go)
+- **飞书**永久拒绝的任务进入 `failed` 并释放排队容量。桥启动时按租户、应用和群恢复 CardKit 绑定，核对不确定的 IM 回执和最终写入，按现行权限投递。旧版绑定缺少实体 ID 和发送序号，仅保留原回调与反馈能力。Forge 已将 WS 客户端、WebSocket 帧和 Pbbp2 编解码纳入 Ring-0。[恢复与配额约束](../../adapters/feishu/README.md)
+- 九个 Go 模块通过 vet 和真实 Bubblewrap 环境中的 race 测试。Axis、Strata、Lens 的独立模块 race、嵌入 SPA 的 race 与无 CGO 静态构建通过。仓库检查在普通与优化 Python 模式均为 8/8，Forge 为 27/27，升级回归使用本地升级前备份的临时副本。
+- 本轮覆盖 Astra Round-2 列出的九项 P1。飞书实租户验收及同报告的 P2-7 旧版 GET 来源检查仍待处理。
 
 ## v0.2 Sprint 3 Hardening
 

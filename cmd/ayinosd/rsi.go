@@ -99,15 +99,6 @@ func (a *application) selectDispatch(ctx context.Context, view axis.StrategyRead
 }
 
 func (r *rsiController) ProposeAndEvaluateRing2(ctx context.Context, matter string, c axis.EvolutionContract, diff, gate string) (axis.SLOVerdict, error) {
-	var verdict axis.SLOVerdict
-	err := r.app.traces.WithSignalSnapshot(func() error {
-		var err error
-		verdict, err = r.propose(ctx, matter, c, diff, gate)
-		return err
-	})
-	return verdict, err
-}
-func (r *rsiController) propose(ctx context.Context, matter string, c axis.EvolutionContract, diff, gate string) (axis.SLOVerdict, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.reconcile(ctx); err != nil {
@@ -198,9 +189,28 @@ func (r *rsiController) propose(ctx context.Context, matter string, c axis.Evolu
 }
 
 func (r *rsiController) evaluateCanary(ctx context.Context, p activePilot) (axis.SLOVerdict, error) {
-	c, before := p.contract, p.before
 	now := r.app.kernel.DomainClock().Now().UTC()
-	observed, missing, breach, err := r.cumulative(ctx, c, now)
+	cohorts, err := r.app.kernel.CanaryCohorts(ctx, p.contract.EvolutionID)
+	if err != nil {
+		return "", err
+	}
+	var verdict axis.SLOVerdict
+	err = r.app.traces.WithSignalSnapshot(ctx, func(snapshot lens.SignalSnapshot) error {
+		signals, err := snapshot.CanarySignals(ctx, p.contract.SpaceID, p.contract.FrozenAt)
+		if err != nil {
+			return err
+		}
+		verdict, err = r.decideCanary(ctx, p, now, cohorts, signals, snapshot)
+		return err
+	})
+	if err != nil {
+		return verdict, err
+	}
+	return verdict, r.reconcile(ctx)
+}
+func (r *rsiController) decideCanary(ctx context.Context, p activePilot, now time.Time, cohorts []axis.CanaryCohort, signals []lens.StepSignal, snapshot lens.SignalSnapshot) (axis.SLOVerdict, error) {
+	c, before := p.contract, p.before
+	observed, missing, breach, err := r.cumulative(ctx, c, now, cohorts, signals)
 	if err != nil {
 		return "", err
 	}
@@ -248,6 +258,9 @@ func (r *rsiController) evaluateCanary(ctx context.Context, p activePilot) (axis
 		return "", err
 	}
 	audit := lens.EvolutionAudit{EvolutionID: c.EvolutionID, MatterID: p.matter, SpaceID: c.SpaceID, Ring: lens.AuditRing2, Verdict: lens.LessonVerdict(verdict), Hypothesis: c.Hypothesis, HypothesisHash: c.HypothesisHash, TriggerEvidence: c.TriggerEvidence, DiffSummary: p.diff, RollbackTargetRev: c.RollbackTargetRev, GateSummary: p.gate, VerdictReason: reason, BaselineJSON: baseline, ObservedJSON: obs, TargetJSON: target, AuditPath: filepath.Join(r.app.evolutionLogDir, c.EvolutionID+".md"), RollbackCommand: "POST /api/v1/evolutions/" + c.EvolutionID + "/rollback", CreatedAt: now.UTC()}
+	if err := snapshot.ValidateLesson(ctx, pilotLesson(audit)); err != nil {
+		return "", err
+	}
 	return verdict, r.commit(ctx, before, after, audit)
 }
 
@@ -264,9 +277,6 @@ func (r *rsiController) commit(ctx context.Context, before, after axis.WeightSna
 	}
 	if !utf8.ValidString(audit.VerdictReason) || strings.ContainsRune(audit.VerdictReason, 0) || utf8.RuneCountInString(audit.VerdictReason) > 800 {
 		return axis.ErrTransition
-	}
-	if err := r.app.traces.ProjectPilotLesson(ctx, pilotLesson(audit), true); err != nil {
-		return err
 	}
 	prior, err := json.Marshal(before)
 	if err != nil {
@@ -294,10 +304,7 @@ func (r *rsiController) commit(ctx context.Context, before, after axis.WeightSna
 	if _, err := tx.ExecContext(ctx, "DELETE FROM pilot_active WHERE id=?", audit.EvolutionID); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return r.reconcile(ctx)
+	return tx.Commit()
 }
 func (r *rsiController) reconcile(ctx context.Context) error {
 	for {
@@ -388,5 +395,11 @@ func (r *rsiController) RollbackEvolution(ctx context.Context, id, actor string)
 		return err
 	}
 	a.AuditPath = filepath.Join(dir, id+".md")
-	return r.commit(ctx, current, target, a)
+	if err := r.app.traces.ProjectPilotLesson(ctx, pilotLesson(a), true); err != nil {
+		return err
+	}
+	if err := r.commit(ctx, current, target, a); err != nil {
+		return err
+	}
+	return r.reconcile(ctx)
 }

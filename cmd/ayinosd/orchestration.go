@@ -461,6 +461,16 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 	if c.scope != nil && (q.MatterID != c.scope.MatterID && !adopt || adopt && q.MatterID == c.scope.MatterID) {
 		return nil, axis.ErrAccessDenied
 	}
+	rank := axis.T2Shareable
+	if adopt && a.kernel.Profile() != axis.ProfileDemo {
+		rank = axis.T0LocalOnly
+	}
+	if q.Rank != nil {
+		rank = *q.Rank
+	}
+	if rank < axis.T2Shareable || rank > axis.T0LocalOnly {
+		return nil, badRequest
+	}
 	var m axis.Matter
 	var err error
 	if create {
@@ -473,7 +483,11 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		if q.Title == "" {
 			q.Title = q.MatterID
 		}
-		m = axis.Matter{ID: q.MatterID, Title: q.Title, Domain: "user.task", SpaceID: q.Space, MaxEgressRank: axis.T0LocalOnly}
+		ceiling := axis.T0LocalOnly
+		if q.Rank != nil || a.kernel.Profile() == axis.ProfileDemo {
+			ceiling = rank
+		}
+		m = axis.Matter{ID: q.MatterID, Title: q.Title, Domain: "user.task", SpaceID: q.Space, MaxEgressRank: ceiling}
 	} else {
 		m, err = a.kernel.GetMatter(ctx, q.MatterID)
 		if err != nil {
@@ -487,14 +501,7 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 	if err != nil {
 		return nil, err
 	}
-	rank := axis.T2Shareable
-	if adopt {
-		rank = axis.T0LocalOnly
-	}
-	if q.Rank != nil {
-		rank = *q.Rank
-	}
-	if rank < 0 || rank > m.MaxEgressRank {
+	if rank > m.MaxEgressRank {
 		return nil, badRequest
 	}
 	in := axis.StartRunInput{RunInput: axis.RunInput{ID: q.ID, MatterID: m.ID, Strategy: q.Strategy, TaintEgressRank: rank}, Plan: q.Plan}

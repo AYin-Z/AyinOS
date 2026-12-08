@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -321,6 +323,11 @@ type PublisherOptions struct {
 // CardSession supplies a CardPublisher (Publish) and confirmed IM/CardKit receipts.
 // One RunCard owns the ordered stream. IDs is safe to call from another goroutine.
 type CardSession struct {
+	// Persist the entity before IM attachment, then record the confirmed reply
+	// before any auxiliary thread projection. An empty message means no IM receipt.
+	AttachmentReceipt func(ctx context.Context, card, message string, sequence int, update CardUpdate, digest string) error
+	// Reserve a mutation's sequence and payload identity before the API call.
+	BeforeUpdate      func(ctx context.Context, update CardUpdate, sequence int, body []byte) error
 	client            *OpenAPIClient
 	opts              PublisherOptions
 	publishMu         sync.Mutex
@@ -328,6 +335,7 @@ type CardSession struct {
 	cardID, messageID string
 	started           bool
 	sequenceOffset    int
+	lastDigest        string
 	onSent            func(context.Context, string) error
 	reserveRedaction  func(context.Context) error
 	claimReply        func(context.Context) error
@@ -352,12 +360,23 @@ func (s *CardSession) IDs() (cardID, messageID string) {
 	return s.cardID, s.messageID
 }
 
-func (s *CardSession) authorized(ctx context.Context) bool {
+// Receipt reports the wire sequence (including a pre-attachment redaction)
+// and the digest of the latest confirmed payload.
+func (s *CardSession) Receipt(sequence int) (int, string) {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	return sequence + s.sequenceOffset, s.lastDigest
+}
+func (s *CardSession) recordDigest(body []byte) {
+	sum := sha256.Sum256(body)
+	s.lastDigest = hex.EncodeToString(sum[:])
+}
+
+func (s *CardSession) authorized(ctx context.Context) (bool, error) {
 	if s.opts.DeliveryCheck == nil {
-		return true
+		return true, nil
 	}
-	ok, err := s.opts.DeliveryCheck(ctx)
-	return ok && err == nil
+	return s.opts.DeliveryCheck(ctx)
 }
 
 func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
@@ -379,7 +398,13 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 			}
 		}
 	}
-	full := s.authorized(ctx)
+	full, err := s.authorized(ctx)
+	if err != nil {
+		if u.Final {
+			return err
+		}
+		full = false
+	}
 	body := u.JSON
 	if !full {
 		body = u.StatusOnlyJSON
@@ -412,7 +437,16 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 				return err
 			}
 		}
-		return s.client.config.request(ctx, method, dest, token, body, nil)
+		if s.BeforeUpdate != nil {
+			if err := s.BeforeUpdate(ctx, u, u.Sequence+s.sequenceOffset, body); err != nil {
+				return err
+			}
+		}
+		if err := s.client.config.request(ctx, method, dest, token, body, nil); err != nil {
+			return err
+		}
+		s.recordDigest(body)
+		return nil
 	}
 	s.started = true // Do not retry a create whose outcome is unknown.
 	var out struct {
@@ -432,7 +466,11 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 	s.receipts.Unlock()
 	// Creation and attachment to IM are distinct deliveries. Redact the
 	// unattached entity if its clearance changed while CardCreate was in flight.
-	if allowed := s.authorized(ctx); !allowed && full && !bytes.Equal(body, u.StatusOnlyJSON) {
+	allowed, err := s.authorized(ctx)
+	if err != nil {
+		allowed = false
+	}
+	if !allowed && full && !bytes.Equal(body, u.StatusOnlyJSON) {
 		if s.reserveRedaction != nil {
 			if err := s.reserveRedaction(ctx); err != nil {
 				return err
@@ -447,7 +485,14 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 		if err != nil {
 			return err
 		}
+		body = redacted
 		if err := s.client.config.request(ctx, "PUT", path+"/"+url.PathEscape(id), token, redacted, nil); err != nil {
+			return err
+		}
+	}
+	s.recordDigest(body)
+	if s.AttachmentReceipt != nil {
+		if err := s.AttachmentReceipt(ctx, id, "", s.sequenceOffset, u, s.lastDigest); err != nil {
 			return err
 		}
 	}
@@ -458,8 +503,43 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 	s.receipts.Lock()
 	s.messageID = message
 	s.receipts.Unlock()
+	if s.AttachmentReceipt != nil {
+		if err := s.AttachmentReceipt(ctx, id, message, s.sequenceOffset, u, s.lastDigest); err != nil {
+			return err
+		}
+	}
 	if s.onSent != nil {
 		return s.onSent(ctx, message)
 	}
 	return nil
+}
+
+// ReplacementDigest identifies the card content independent of request sequence
+// and JSON object key order, for comparison to an IM read-back receipt.
+func ReplacementDigest(body []byte) (string, error) {
+	var req cardRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", err
+	}
+	if req.Card == nil {
+		return "", ErrInvalidEvent
+	}
+	return cardContentDigest(req.Card.Data)
+}
+func cardContentDigest(raw string) (string, error) {
+	var content map[string]any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&content); err != nil {
+		return "", err
+	}
+	if content["schema"] != "2.0" {
+		return "", ErrInvalidEvent
+	}
+	data, err := json.Marshal(content)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
