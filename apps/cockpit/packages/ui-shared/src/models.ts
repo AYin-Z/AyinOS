@@ -73,6 +73,7 @@ export interface SingleAgentPlan {
 }
 
 export interface StartRunRequest {
+  target_envoy?: string;
   run_id?: string;
   matter_id?: string;
   space_id?: string;
@@ -127,6 +128,7 @@ export type WSTicketRequest = { matter_id: string; run_id: string } & (
 );
 
 export interface StreamEvent {
+  state?: string;
   id?: string;
   type: string;
   matter_id?: string;

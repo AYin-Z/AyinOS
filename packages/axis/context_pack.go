@@ -103,6 +103,50 @@ func summaryClearance(ctx context.Context, tx *sql.Tx, run, space string, ceilin
 	return -1, nil
 }
 
+// RecentChatHistory resolves the committed step's context whitelist and reads
+// the most recent six exchanges in chronological order. Only summaries cross
+// this boundary. The caller sends them under the dispatch grant/taint fence.
+func (k *Kernel) RecentChatHistory(ctx context.Context, run, step, matter, space string, rank EgressRank) ([]BlackboardRecord, error) {
+	var history []BlackboardRecord
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		t := transition{k: k, ctx: ctx, tx: tx}
+		scope, err := t.packScope(&ContextPackRequest{RunID: run, StepID: step, SpaceACL: map[string]EgressRank{space: rank}, MaxEgressRank: rank})
+		if err != nil {
+			return err
+		}
+		if scope.matter != matter || scope.space != space {
+			return ErrAccessDenied
+		}
+		cap, err := summaryClearance(ctx, tx, run, space, scope.ceiling)
+		if err != nil {
+			return err
+		}
+		if cap < scope.floor {
+			return ErrAccessDenied
+		}
+		refs, err := json.Marshal(scope.refs)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT kind,summary FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id
+   WHERE matter_id=? AND space_id=? AND egress_rank<=? AND (?='null' OR ref_id IN (SELECT value FROM json_each(?))) ORDER BY s.seq DESC LIMIT 12`, matter, space, cap, string(refs), string(refs))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var entry BlackboardRecord
+			if err := rows.Scan(&entry.Kind, &entry.Summary); err != nil {
+				return err
+			}
+			history = append(history, entry)
+		}
+		return rows.Err()
+	})
+	slices.Reverse(history)
+	return history, err
+}
+
 type packEntry struct {
 	ref, kind, producer, summary, digest string
 	rank                                 EgressRank

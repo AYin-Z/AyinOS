@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 22:18:52 +08:00`** v0.2.1 接通飞书及 Cockpit 的 Sentinel 流式聊天、Axis 黑板与步骤结算、Lens 计量，并支持部署源与 Access 所有者会话。[工程交接](docs/project/status.md#v021-实时聊天与-cockpit-会话)
+
 - **`2026-12-08 21:25:57 +08:00`** Sprint 4 支持 systemd 用户级 cgroup v2 委托及显式租约根。Axis 预留、S1 原子入组与恢复使用同一根，真实内核已验证清空及回收。[模板与验收](docs/project/status.md#sprint-4-s1-cgroup-v2)
 
 - **`2026-12-08 20:56:09 +08:00`** 修复旧版飞书 L2 卡片恢复。获取令牌失败计入三次恢复预算，创建结果不明时停止重发。[第四轮回归验收](docs/project/status.md#sprint-3-第四轮飞书恢复验收)

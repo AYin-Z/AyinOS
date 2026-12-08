@@ -117,9 +117,9 @@ func (s *Sentinel) ValidateHotSwap(ctx context.Context, run, provider string) er
 func (s *Sentinel) Client(run, provider string, dataRank EgressRank) *http.Client {
 	t := &sentinelTransport{sentinel: s, run: run, provider: provider, dataRank: dataRank}
 	if s.profile != "demo" {
-		t.direct = &http.Transport{DisableKeepAlives: true}
+		t.direct = &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 30 * time.Second}
 	}
-	return &http.Client{Timeout: 10 * time.Second, Transport: t,
+	return &http.Client{Transport: t,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 || len(via) >= 10 || req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return errDestination

@@ -23,7 +23,16 @@ import (
 	"ayinos/web"
 )
 
+type providerSentinel interface {
+	DestinationClearance(string) (vessel.EgressRank, error)
+	ValidateHotSwap(context.Context, string, string) error
+	Client(string, string, vessel.EgressRank) *http.Client
+}
+
 type application struct {
+	providers            providerConfig
+	previewDomain        string
+	lifetime             context.Context
 	cockpitDB            *sql.DB
 	stream               web.StreamHub
 	rsi                  *rsiController
@@ -36,7 +45,7 @@ type application struct {
 	user                 *strata.Reader
 	traces               *lens.Store
 	tokens               *vessel.TokenRegistry
-	sentinel             *vessel.Sentinel
+	sentinel             providerSentinel
 	sandbox              *vessel.S1Sandbox
 	previews             previewRequests
 	runDir               string
@@ -112,6 +121,12 @@ func loadRepositoryBindings(file string) (map[string]axis.RepositoryBinding, err
 func start(c config) (_ *application, err error) {
 	// Validate the immutable profile before loading any resources. OpenKernel
 	// repeats this check while claiming its own data directory.
+	if err = c.validateLive(); err != nil {
+		return nil, err
+	}
+	if c.previewDomain == "" {
+		c.previewDomain = "localhost"
+	}
 	if err = c.profile.ValidateDataDir(c.dir); err != nil {
 		return nil, err
 	}
@@ -143,6 +158,13 @@ func start(c config) (_ *application, err error) {
 		return nil, errors.New("offline S1 fixture requires eval profile and absolute executable path")
 	}
 	a := &application{control: make(controlLock, 1), offlineHarness: c.offlineHarness, registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
+	a.previewDomain = c.previewDomain
+	if c.providersEnv != "" {
+		a.providers, err = LoadProvidersEnv(c.providersEnv)
+		if err != nil {
+			return nil, err
+		}
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, a.close())
@@ -240,6 +262,9 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	fence.sandbox = a.sandbox
+	if err := a.kernel.FailInterruptedChats(context.Background()); err != nil {
+		return nil, err
+	}
 	if err := a.reconcileStaleLeases(context.Background()); err != nil {
 		return nil, err
 	}
@@ -283,13 +308,16 @@ func start(c config) (_ *application, err error) {
 	}
 
 	origin := "http://" + a.cockpit.Addr().String()
+	if c.cockpitOrigin != "" {
+		origin = c.cockpitOrigin
+	}
 	handlers := []http.Handler{
-		web.NewCockpit(web.CockpitConfig{Stream: &a.stream, DeliverEvent: a.deliverEvent, Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink}),
-		web.NewPreview(web.PreviewConfig{Domain: "localhost", CockpitOrigin: origin, Resolve: a.preview}),
+		web.NewCockpit(web.CockpitConfig{TrustedAccessEmail: c.trustedAccessEmail, MintOwnerSession: a.mintOwnerSession, Stream: &a.stream, DeliverEvent: a.deliverEvent, Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink}),
+		web.NewPreview(web.PreviewConfig{Domain: c.previewDomain, CockpitOrigin: origin, Resolve: a.preview}),
 		mcp, web.LocalCockpit(http.HandlerFunc(a.orchestration)),
 	}
 	httpCtx, stopHTTP := context.WithCancel(context.Background())
-	a.stopHTTP = stopHTTP
+	a.lifetime, a.stopHTTP = httpCtx, stopHTTP
 	a.serving.Go(func() {
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()

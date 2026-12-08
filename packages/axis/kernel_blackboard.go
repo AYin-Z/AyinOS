@@ -38,6 +38,10 @@ func (k *Kernel) writeBlackboard(ctx context.Context, actor Identity, b Blackboa
 }
 
 func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identity, b BlackboardEntry, receipt string) error {
+	return k.insertBlackboardTx(ctx, tx, actor, b, receipt, false)
+}
+
+func (k *Kernel) insertBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identity, b BlackboardEntry, receipt string, chat bool) error {
 	if !actor.valid() || !b.EgressRank.valid() {
 		return ErrAccessDenied
 	}
@@ -48,6 +52,10 @@ func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identi
 		return ErrTransition
 	}
 	switch b.Kind {
+	case "human_message", "assistant_message":
+		if !chat {
+			return ErrAccessDenied
+		} // Transcript roles are attested by the coordinator at settlement.
 	case "evolution_log", "gate_receipt":
 		return ErrAccessDenied // Reserved for the kernel verdict writer.
 	case "declassification":
@@ -74,7 +82,7 @@ func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identi
 		return ErrAccessDenied
 	}
 	if b.ProducerRunID != "" {
-		if actor.id != "run:"+b.ProducerRunID && !(actor.human() && (b.Kind == "human_override" || b.Kind == "human_worktree_delta")) {
+		if actor.id != "run:"+b.ProducerRunID && !chat && !(actor.human() && (b.Kind == "human_override" || b.Kind == "human_worktree_delta")) {
 			return ErrAccessDenied
 		}
 		var taint EgressRank

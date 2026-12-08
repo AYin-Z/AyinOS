@@ -34,7 +34,7 @@ func socketClient(t *testing.T, path string) *http.Client {
 	return &http.Client{Transport: tr, Timeout: 5 * time.Second}
 }
 func TestSprint2Assembly(t *testing.T) {
-	c, err := parseArgs([]string{"--profile", "eval", "--data-dir", t.TempDir(), "--registry-dir", "../../registry", "--preview-listen", "127.0.0.1:0"})
+	c, err := parseArgs([]string{"--profile", "eval", "--data-dir", t.TempDir(), "--registry-dir", "../../registry", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
 	requireOK(t, err)
 	requireOK(t, os.Chmod(c.dir, 0700))
 	c.sandboxOptions.AllowPGIDFallbackForTest = true

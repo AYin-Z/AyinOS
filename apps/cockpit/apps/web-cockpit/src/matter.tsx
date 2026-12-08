@@ -137,7 +137,7 @@ function MatterWorkspace({ matter, demo, envoy, records, onStarted, onRunChange 
     refetchInterval: 10_000,
   });
   const launch = useMutation({
-    mutationFn: (goal: string) => cockpit.startRun({ ...singleAgentRun(goal, envoy?.persona.default_model_route), matter_id: id }),
+    mutationFn: (goal: string) => cockpit.startRun({ ...singleAgentRun(goal), target_envoy: envoy?.persona.id, matter_id: id }),
     onSuccess: (receipt, goal) => { onStarted(receipt, goal); setSelected(receipt.run_id); setManualRun(""); },
   });
   const showcase = demo && id === demoMatters[0].id;
@@ -164,12 +164,15 @@ function MatterWorkspace({ matter, demo, envoy, records, onStarted, onRunChange 
   const selectedNode = nodes.find((node) => node.id === selected);
   const runId = manualRun || (selectedNode?.kind === "step" ? selectedNode.run_id : selected) || runNodes[0]?.id || "";
   const run = runNodes.find((node) => node.id === runId) ?? (runId ? { id: runId, kind: "run" as const } : undefined);
-  const live = useRunStream(id, runId, !demo);
+  const live = useRunStream(id, runId, !demo, ["succeeded", "failed", "canceled"].includes(run?.state ?? ""));
   const messages = new Map<string, ConversationMessage>();
   const entries = demo ? showcase ? demoEntries : [] : boardData ?? [];
   for (const { message } of records) if (message) messages.set(message.id, message);
   for (const message of [...(showcase ? demoMessages : treeData?.messages ?? []), ...live.messages]) {
-    if (!messages.has(message.id)) messages.set(message.id, message);
+    const previous = messages.get(message.id);
+    if (!previous || (message.role === "assistant" && message.text.length > previous.text.length)) {
+      messages.set(message.id, message);
+    }
   }
   const detail = treeData?.matter ?? matter;
 

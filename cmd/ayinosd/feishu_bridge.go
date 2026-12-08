@@ -8,6 +8,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"ayinos/axis"
@@ -17,12 +18,13 @@ import (
 )
 
 type liveFeishu struct {
-	lifetime context.Context
-	slots    chan struct{}
-	app      *application
-	config   feishu.Config
-	inbox    *feishu.Inbox
-	bridge   *feishu.Bridge
+	recoveryMu sync.Mutex
+	lifetime   context.Context
+	slots      chan struct{}
+	app        *application
+	config     feishu.Config
+	inbox      *feishu.Inbox
+	bridge     *feishu.Bridge
 }
 
 func (a *application) startFeishu(ctx context.Context, c config) error {
@@ -57,7 +59,7 @@ func (a *application) startFeishu(ctx context.Context, c config) error {
 	if err != nil {
 		return err
 	}
-	live := &liveFeishu{ctx, make(chan struct{}, 32), a, f, inbox, b}
+	live := &liveFeishu{lifetime: ctx, slots: make(chan struct{}, 32), app: a, config: f, inbox: inbox, bridge: b}
 	if err := live.resumeCards(ctx); err != nil {
 		return err
 	}
@@ -110,6 +112,10 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		return axis.ErrAccessDenied
 	}
 	input := axis.StartRunInput{RunInput: axis.RunInput{ID: run, MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: rank}, Plan: axis.RunPlan{Goal: msg.Text, Single: axis.SingleAgentConfig{ReadOnly: true, DestClearance: &rank}}}
+	if a.providers.deepseekKey != "" {
+		input.LiveChat = true
+		input.Plan.Single.Model = deepSeekRoute
+	}
 	input.ContextBucket = m.SpaceID
 	if err := a.rsi.EvaluateCanaries(ctx); err != nil {
 		return err
@@ -138,7 +144,11 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	default:
 		return err
 	}
-	step, err := f.cardRunStep(ctx, run)
+	cmds, err := a.kernel.StrategyCommands(ctx, run, 0)
+	if err != nil {
+		return err
+	}
+	step, lease, err := chatDispatch(cmds)
 	if err != nil {
 		return err
 	}
@@ -154,7 +164,22 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	if err != nil {
 		return err
 	}
+	var chat *chatAttempt
+	if a.providers.deepseekKey != "" && step.Model == deepSeekRoute {
+		grant, ok := axis.HumanGrantFrom(checked)
+		if !ok {
+			return axis.ErrAccessDenied
+		}
+		chat = &chatAttempt{DispatchStep: step, lease: lease, run: run, matter: m.ID, space: m.SpaceID, rank: rank, grant: grant, externalGroup: f.config.SurfaceMode == "project_group"}
+	}
 	if !msg.ReplyReserved {
+		if chat != nil {
+			a.serving.Go(func() {
+				if _, err := a.executeChat(f.lifetime, *chat, nil); err != nil {
+					log.Print("Feishu live chat stopped")
+				}
+			})
+		}
 		return nil
 	}
 	claimed, err := f.inbox.ReplyClaimed(ctx, msg)
@@ -164,6 +189,21 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	if claimed {
 		// The deterministic run belongs to this exact inbound message.
 		// A durable card_runs row confirms both the IM reply and its binding.
+		if chat != nil {
+			var card attachedCard
+			err := card.scan(a.cockpitDB.QueryRowContext(ctx, selectAttachedCard+" WHERE tenant=? AND app=? AND run=? AND step=? ORDER BY message IS NULL LIMIT 1", msg.Tenant, msg.App, run, step.ID))
+			if err != nil {
+				return err
+			}
+			done, err := f.reconcileCard(ctx, &card)
+			if err != nil {
+				return err
+			}
+			if !done || card.message == "" {
+				return errors.New("Feishu card awaits final receipt")
+			}
+			return f.inbox.TrackReactionTarget(ctx, msg.App, card.message, feishu.ThreadAddress{Tenant: msg.Tenant, Chat: msg.ChatID, Key: msg.ThreadKey})
+		}
 		var mid, state string
 		err = a.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(message,''),coalesce(state,'') FROM card_runs WHERE tenant=? AND app=? AND run=? AND step=? ORDER BY message IS NULL LIMIT 1", msg.Tenant, msg.App, run, step.ID).Scan(&mid, &state)
 		if err == nil && mid == "" && state == "abandoned" {
@@ -182,18 +222,36 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	default:
 		return feishu.ErrCardQuota
 	}
-	updates, unsubscribe := a.stream.Subscribe(web.TicketTarget{MatterID: m.ID, RunID: run})
+	var updates <-chan web.StreamEvent
+	var unsubscribe func()
+	if chat == nil {
+		updates, unsubscribe = a.stream.Subscribe(web.TicketTarget{MatterID: m.ID, RunID: run})
+	}
 	attached := make(chan struct{})
 	finished := make(chan error, 1)
 	a.serving.Go(func() {
 		defer func() { <-f.slots }()
-		defer unsubscribe()
-		err := f.runCard(f.lifetime, msg, run, step.ID, c, m, rank, read.GrantEpoch, updates, attached)
+		if unsubscribe != nil {
+			defer unsubscribe()
+		}
+		started := time.Now()
+		err := f.runCard(f.lifetime, msg, run, step.ID, c, m, rank, read.GrantEpoch, updates, attached, chat)
+		if err != nil && chat != nil {
+			a.failUnstartedChat(f.lifetime, *chat, started)
+		}
 		finished <- err
 		if err != nil && f.lifetime.Err() == nil {
 			log.Print("Feishu card delivery stopped")
 		}
 	})
+	if chat != nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-finished:
+			return err
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -214,23 +272,12 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 
 // The IM binding follows the run from its first dispatch, including gates on later steps.
 func (f *liveFeishu) cardRunStep(ctx context.Context, run string) (axis.DispatchStep, error) {
-	var step axis.DispatchStep
-	commands, err := f.app.kernel.StrategyCommands(ctx, run, 0)
+	cmds, err := f.app.kernel.StrategyCommands(ctx, run, 0)
 	if err != nil {
-		return step, err
+		return axis.DispatchStep{}, err
 	}
-	for _, cmd := range commands {
-		if cmd.Kind == "DispatchStep" {
-			if err := json.Unmarshal(cmd.Arguments, &step); err != nil {
-				return step, err
-			}
-			break
-		}
-	}
-	if step.ID == "" {
-		return step, axis.ErrTransition
-	}
-	return step, nil
+	step, _, err := chatDispatch(cmds)
+	return step, err
 }
 
 func (f *liveFeishu) allowDelivery(ctx context.Context, run, space string, c caller, rank axis.EgressRank, grantEpoch int64) (bool, error) {
@@ -251,9 +298,15 @@ func (f *liveFeishu) allowDelivery(ctx context.Context, run, space string, c cal
 	d, err := f.app.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: c.subject, SpaceID: space, Role: "read_full"}, state.TaintEgressRank)
 	return d.Allowed && d.GrantEpoch == grantEpoch, err
 }
-func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run, step string, c caller, m axis.Matter, rank axis.EgressRank, grantEpoch int64, updates <-chan web.StreamEvent, attached chan<- struct{}) error {
+func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run, step string, c caller, m axis.Matter, rank axis.EgressRank, grantEpoch int64, updates <-chan web.StreamEvent, attached chan<- struct{}, chat *chatAttempt) error {
 	a := f.app
 	delivery := func(ctx context.Context) (bool, error) {
+		if chat != nil {
+			state, err := a.kernel.GetRun(ctx, run)
+			if err != nil || state.WriterEpoch != 1 || state.State == "canceled" {
+				return false, err
+			}
+		}
 		return f.allowDelivery(ctx, run, m.SpaceID, c, rank, grantEpoch)
 	}
 	session, err := f.bridge.NewCardPublisher(ctx, msg, delivery)
@@ -276,6 +329,11 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 	}
 	session.BeforeUpdate = f.reserveCardUpdate(run)
 	opts := feishu.CardOptions{Tenant: msg.Tenant, App: msg.App, Chat: msg.ChatID}
+	ready := make(chan struct{})
+	if chat != nil {
+		opts.TruncationNotice = "回复超过卡片显示上限，已截短。"
+		opts.Ready = func() { close(ready) }
+	}
 	opts.PrepareFinal = func(ctx context.Context, final *feishu.CardFinal) error {
 		_, mid := session.IDs()
 		return f.prepareFinal(ctx, msg, run, mid, c, m, final)
@@ -293,6 +351,19 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 			case <-cardCtx.Done():
 				return false
 			}
+		}
+		if chat != nil {
+			select {
+			case <-ready:
+			case <-cardCtx.Done():
+				return
+			}
+			reply, err := a.executeChat(cardCtx, *chat, func(delta string) { send(feishu.CardEvent{Delta: delta}) })
+			if err != nil {
+				reply = "回复生成失败"
+			}
+			send(feishu.CardEvent{Final: &feishu.CardFinal{Body: reply, Summary: chatSummary(reply)}})
+			return
 		}
 		// Subscribe before querying the first snapshot so new approvals cannot be missed.
 		var pending bool
@@ -596,11 +667,17 @@ type attachedCard struct {
 	rank                                                    axis.EgressRank
 }
 
+const selectAttachedCard = `SELECT rowid,run,step,coalesce(card_id,''),coalesce(message,''),coalesce(actor,''),coalesce(space,''),epoch,coalesce(rank,0),coalesce(inbound,''),coalesce(thread,'')
+ FROM card_runs`
+
+func (c *attachedCard) scan(row interface{ Scan(...any) error }) error {
+	return row.Scan(&c.id, &c.run, &c.step, &c.card, &c.message, &c.actor, &c.space, &c.epoch, &c.rank, &c.inbound, &c.thread)
+}
+
 // Only rows present at startup have lost their live stream owner. Poll those
 // attachments until a decision is ready, including gates registered later.
 func (f *liveFeishu) resumeCards(ctx context.Context) error {
-	rows, err := f.app.cockpitDB.QueryContext(ctx, `SELECT rowid,run,step,coalesce(card_id,''),coalesce(message,''),coalesce(actor,''),coalesce(space,''),epoch,coalesce(rank,0),coalesce(inbound,''),coalesce(thread,'')
- FROM card_runs WHERE tenant=? AND app=? AND state IS NOT 'abandoned' AND
+	rows, err := f.app.cockpitDB.QueryContext(ctx, selectAttachedCard+` WHERE tenant=? AND app=? AND state IS NOT 'abandoned' AND
  ((chat=? AND (state='streaming' OR message IS NULL)) OR (coalesce(card_id,'')='' AND state IS NOT 'finalized' AND (chat IS NULL OR chat=?)))`, f.config.TenantKey, f.config.AppID, f.config.ChatID, f.config.ChatID)
 	if err != nil {
 		return err
@@ -609,7 +686,7 @@ func (f *liveFeishu) resumeCards(ctx context.Context) error {
 	var pending []attachedCard
 	for rows.Next() {
 		var c attachedCard
-		if err := rows.Scan(&c.id, &c.run, &c.step, &c.card, &c.message, &c.actor, &c.space, &c.epoch, &c.rank, &c.inbound, &c.thread); err != nil {
+		if err := c.scan(rows); err != nil {
 			return err
 		}
 		pending = append(pending, c)
@@ -742,6 +819,19 @@ func (f *liveFeishu) replaceLegacyCard(ctx context.Context, c *attachedCard, msg
 }
 
 func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done bool, err error) {
+	// Startup recovery and a redelivered live job may refer to the same card.
+	f.recoveryMu.Lock()
+	defer f.recoveryMu.Unlock()
+	var state string
+	if err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(state,''),coalesce(message,'') FROM card_runs WHERE rowid=?", c.id).Scan(&state, &c.message); err != nil {
+		return false, err
+	}
+	if state == "abandoned" {
+		return true, feishu.ErrPermanent
+	}
+	if state == "finalized" && c.message != "" {
+		return true, nil
+	}
 	// Debit the durable budget before every charged lookup, including each
 	// page and entity conversion. A crash may consume a slot, never refill it.
 	reserve := func(ctx context.Context) error {
@@ -866,6 +956,24 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done b
 				_, err := f.app.cockpitDB.ExecContext(frame, "UPDATE card_runs SET state='finalized' WHERE rowid=?", c.id)
 				done = err == nil
 				return err
+			}
+			if run.State == "succeeded" && run.WriterEpoch == 1 {
+				allowed, err := check(frame)
+				if err != nil {
+					return err
+				}
+				if allowed {
+					entries, err := f.app.kernel.ListBlackboard(frame, actor.actor(), run.MatterID, c.rank)
+					if err != nil {
+						return err
+					}
+					for _, entry := range entries {
+						if entry.ProducerRunID == run.ID && entry.RefID == "chat-assistant:"+c.step && entry.Kind == "assistant_message" && entry.SpaceID == c.space {
+							final.Body, final.Summary = entry.Summary, entry.Summary
+							break
+						}
+					}
+				}
 			}
 		default:
 			return nil

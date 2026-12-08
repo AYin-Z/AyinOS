@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -281,6 +282,21 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 	case "approval-intents", "evaluate-ring2", "tree", "approvals", "decide", "daily-digest", "rollback", "previews", "preview.decide", "summary", "nodes", "trace", "provenance":
 		return a.cockpitExtension(r, c, op)
 	case "matters":
+		if c.scope != nil && c.scope.OwnerCockpit() {
+			spaces, err := a.readableSpaces(ctx, c)
+			if err != nil {
+				return nil, err
+			}
+			matters := []string{}
+			for _, s := range spaces {
+				ids, err := a.kernel.SpaceMatters(ctx, s.id, s.rank)
+				if err != nil {
+					return nil, err
+				}
+				matters = append(matters, ids...)
+			}
+			return map[string][]string{"matters": matters}, nil
+		}
 		if c.scope == nil {
 			return nil, axis.ErrAccessDenied
 		}
@@ -297,7 +313,7 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 	case "run", "adopt":
 		return a.startMatter(r, c, op == "adopt")
 	case "blackboard":
-		if c.scope != nil && id != c.scope.MatterID {
+		if c.scope != nil && !c.scope.OwnerCockpit() && id != c.scope.MatterID {
 			return nil, axis.ErrAccessDenied
 		}
 		m, err := a.kernel.GetMatter(ctx, id)
@@ -311,14 +327,14 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 		entries, err := a.kernel.ListBlackboard(ctx, c.actor(), id, cap)
 		return map[string]any{"entries": entries}, err
 	}
-	if c.scope != nil && id != c.scope.RunID {
+	if c.scope != nil && !c.scope.OwnerCockpit() && id != c.scope.RunID {
 		return nil, axis.ErrAccessDenied
 	}
 	run, err := a.kernel.GetRun(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if c.scope != nil && run.MatterID != c.scope.MatterID {
+	if c.scope != nil && !c.scope.OwnerCockpit() && run.MatterID != c.scope.MatterID {
 		return nil, axis.ErrAccessDenied
 	}
 	m, err := a.kernel.GetMatter(ctx, run.MatterID)
@@ -458,10 +474,15 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 	if q.MatterID == "" {
 		q.MatterID = "matter-" + rand.Text()
 	}
-	if c.scope != nil && (q.MatterID != c.scope.MatterID && !adopt || adopt && q.MatterID == c.scope.MatterID) {
+	if c.scope != nil && !c.scope.OwnerCockpit() && (q.MatterID != c.scope.MatterID && !adopt || adopt && q.MatterID == c.scope.MatterID) {
 		return nil, axis.ErrAccessDenied
 	}
+	live := !adopt && a.providers.deepseekKey != "" && a.offlineHarness == "" && q.Strategy == "single_agent" && !q.Plan.Single.RequireGate && (q.Plan.Single.AdapterKind == "" || q.Plan.Single.AdapterKind == "in_process") && (q.Plan.Single.Model == "" || q.Plan.Single.Model == deepSeekRoute)
 	rank := axis.T2Shareable
+	if live {
+		rank = axis.T0TrustedAPI
+		q.Plan.Single.Model = deepSeekRoute
+	}
 	if adopt && a.kernel.Profile() != axis.ProfileDemo {
 		rank = axis.T0LocalOnly
 	}
@@ -484,7 +505,7 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 			q.Title = q.MatterID
 		}
 		ceiling := axis.T0LocalOnly
-		if q.Rank != nil || a.kernel.Profile() == axis.ProfileDemo {
+		if live || q.Rank != nil || a.kernel.Profile() == axis.ProfileDemo {
 			ceiling = rank
 		}
 		m = axis.Matter{ID: q.MatterID, Title: q.Title, Domain: "user.task", SpaceID: q.Space, MaxEgressRank: ceiling}
@@ -492,6 +513,9 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		m, err = a.kernel.GetMatter(ctx, q.MatterID)
 		if err != nil {
 			return nil, err
+		}
+		if live && q.Rank == nil {
+			rank = m.MaxEgressRank
 		}
 		if q.Space != "" && q.Space != m.SpaceID {
 			return nil, badRequest
@@ -509,6 +533,7 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		return nil, err
 	}
 	in.ContextBucket = m.SpaceID
+	in.LiveChat = live
 	if adopt {
 		var known bool
 		for _, e := range a.registry.Envoys {
@@ -541,8 +566,17 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 			return nil, err
 		}
 	} else {
-		if q.Repo != "" || q.Envoy != "" {
+		if q.Repo != "" {
 			return nil, badRequest
+		}
+		if q.Envoy != "" {
+			selected, _, err := a.chatPersona(q.Envoy, "")
+			if err != nil {
+				return nil, badRequest
+			}
+			if !live && in.Plan.Single.Model == "" {
+				in.Plan.Single.Model = selected.Persona.DefaultModelRoute
+			}
 		}
 		if create {
 			err = a.kernel.StartMatterRun(ctx, m, in)
@@ -569,6 +603,22 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 	}
 	a.stream.Publish(web.StreamEvent{MatterID: m.ID, RunID: q.ID, Type: "dag.node_state", State: "running"})
 	result := map[string]any{"run_id": q.ID, "matter_id": m.ID, "writer_epoch": 1, "children": children}
+	if live {
+		step, lease, err := chatDispatch(cmds)
+		if err != nil {
+			return nil, err
+		}
+		grant, ok := axis.HumanGrantFrom(ctx)
+		if !ok {
+			return nil, axis.ErrAccessDenied
+		}
+		j := chatAttempt{DispatchStep: step, lease: lease, run: q.ID, matter: m.ID, space: m.SpaceID, envoy: q.Envoy, rank: min(rank, step.DestClearance), grant: grant}
+		a.serving.Go(func() {
+			if _, err := a.executeChat(a.lifetime, j, nil); err != nil {
+				log.Print("Cockpit live chat stopped")
+			}
+		})
+	}
 	if a.offlineHarness != "" {
 		// The run is already committed even if fixture execution fails. Return
 		// its identity so callers can inspect it without replaying creation.

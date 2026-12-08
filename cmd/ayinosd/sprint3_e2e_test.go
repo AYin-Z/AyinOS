@@ -712,12 +712,13 @@ func TestSprint3Pilot(t *testing.T) {
 }
 
 func TestSprint3Feishu(t *testing.T) {
-	for _, scenario := range []string{"live", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-token-retry", "upgrade-token-exhausted", "upgrade-lost-create-receipt", "upgrade-stale-epoch"} {
+	for _, scenario := range []string{"live", "deepseek", "deepseek-revoked", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-token-retry", "upgrade-token-exhausted", "upgrade-lost-create-receipt", "upgrade-stale-epoch"} {
 		t.Run(scenario, func(t *testing.T) { sprint3Feishu(t, scenario) })
 	}
 }
 func sprint3Feishu(t *testing.T, scenario string) {
-	restart, lostReceipt := scenario != "live", scenario == "restart-after-lost-im-receipt"
+	modelChat := strings.HasPrefix(scenario, "deepseek")
+	restart, lostReceipt := !modelChat && scenario != "live", scenario == "restart-after-lost-im-receipt"
 	staleEpoch := scenario == "upgrade-stale-epoch"
 	legacy := strings.HasPrefix(scenario, "upgrade-")
 	mid := "reply"
@@ -881,6 +882,10 @@ func sprint3Feishu(t *testing.T, scenario string) {
 		profile = "prod"
 	}
 	cfg := testConfig(t, profile)
+	if modelChat {
+		cfg.providersEnv = filepath.Join(t.TempDir(), "providers.env")
+		requireOK(t, os.WriteFile(cfg.providersEnv, []byte("DEEPSEEK_API_KEY=test-fixture"), 0600))
+	}
 	cfg.feishuConfig = &feishu.Config{AppID: "app", AppSecret: "fixture", TenantKey: "tenant", ChatID: "chat", OwnerOpenID: "human", BaseURL: mock.URL, AllowLoopbackInsecure: true}
 	a, err := start(cfg)
 	requireOK(t, err)
@@ -889,6 +894,21 @@ func sprint3Feishu(t *testing.T, scenario string) {
 			requireOK(t, a.close())
 		}
 	}()
+	finishModel, releaseModel := context.WithCancel(t.Context())
+	defer releaseModel()
+	if modelChat {
+		a.sentinel = newChatPeer(t, a, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"chat-progress"}}]}`)
+			w.(http.Flusher).Flush()
+			select {
+			case <-finishModel.Done():
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprintf(w, "data: %s\n", fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, "chat-finish"+strings.Repeat("文", 11000)))
+			fmt.Fprintln(w, "data: [DONE]")
+		})
+	}
 	var p peer
 	select {
 	case p = <-peers:
@@ -962,6 +982,54 @@ func sprint3Feishu(t *testing.T, scenario string) {
 	requireOK(t, err)
 	if record.MatterID != surfaceID("matter", "tenant", "app", "chat", "owner:personal", "thread") {
 		t.Fatal(record)
+	}
+	if modelChat {
+		needsText(t, take(), "chat-progress")
+		if scenario == "deepseek-revoked" {
+			requireOK(t, a.kernel.RevokeGrant(t.Context(), axis.GrantKey{PrincipalID: "owner", SpaceID: "owner:personal", Role: "read_full"}))
+		}
+		releaseModel()
+		needsText(t, take(), "PATCH")
+		final := take()
+		if len(final)-len("PUT ") > feishu.MaxCardPayload {
+			t.Fatal("oversized card")
+		}
+		if scenario == "deepseek-revoked" {
+			if strings.Contains(final, "chat-progress") || strings.Contains(final, "chat-finish") {
+				t.Fatal("revocation leaked final reply")
+			}
+			needsText(t, final, "状态已更新")
+		} else {
+			needsText(t, final, "PUT", "chat-progresschat-finish")
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for jobStatus() != "done" {
+			if time.Now().After(deadline) {
+				t.Fatal("message did not finish")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		result, err := a.kernel.GetRun(t.Context(), run)
+		requireOK(t, err)
+		if scenario == "deepseek" && result.State != "succeeded" || scenario == "deepseek-revoked" && result.State != "failed" {
+			t.Fatal(result.State)
+		}
+		if scenario == "deepseek" {
+			// A crash can leave the IM receipt durable before feedback routing is registered.
+			_, err = inbox.Exec("DELETE FROM reaction_targets WHERE message='reply'; UPDATE bridge_jobs SET status='pending' WHERE message='in' AND kind='message'")
+			requireOK(t, err)
+			send("event", incoming)
+			deadline = time.Now().Add(3 * time.Second)
+			for jobStatus() != "done" && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			var thread string
+			requireOK(t, inbox.QueryRow("SELECT thread FROM reaction_targets WHERE tenant='tenant' AND app='app' AND message='reply'").Scan(&thread))
+			if thread != "thread" || attachments.Load() != 1 || jobStatus() != "done" {
+				t.Fatal("live replay lost its feedback binding")
+			}
+		}
+		return
 	}
 	if !lostReceipt {
 		needsText(t, take(), "Run dispatched")

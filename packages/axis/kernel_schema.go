@@ -201,6 +201,10 @@ CREATE TABLE IF NOT EXISTS admitted_pre_cgroup(lease TEXT PRIMARY KEY REFERENCES
 CREATE TRIGGER IF NOT EXISTS clear_pre_cgroup AFTER UPDATE OF state ON leases WHEN new.state!='reserved'
  BEGIN DELETE FROM pre_cgroup_leases WHERE lease=new.id; END;
 
+CREATE TABLE IF NOT EXISTS live_chat_leases(lease TEXT PRIMARY KEY REFERENCES leases(id)) STRICT;
+CREATE TRIGGER IF NOT EXISTS close_chat_lease AFTER UPDATE OF state ON leases WHEN NEW.state='released' BEGIN
+ DELETE FROM live_chat_leases WHERE lease=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS strategy_runs(
  run TEXT PRIMARY KEY REFERENCES v2_runs(id), plan TEXT NOT NULL CHECK(json_valid(plan)),
  ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 0 AND 3),

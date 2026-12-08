@@ -46,6 +46,13 @@ type humanGrantKey struct{}
 func (g HumanGrant) Context(ctx context.Context) context.Context {
 	return context.WithValue(ctx, humanGrantKey{}, g)
 }
+
+// HumanGrantFrom carries the original authorization into asynchronous work.
+func HumanGrantFrom(ctx context.Context) (HumanGrant, bool) {
+	g, ok := ctx.Value(humanGrantKey{}).(HumanGrant)
+	return g, ok
+}
+
 func (g HumanGrant) check(ctx context.Context, tx *sql.Tx) error {
 	if !g.Actor.human() {
 		return ErrAccessDenied
@@ -85,6 +92,11 @@ type BlackboardRecord struct {
 	ContentURI       string     `json:"content_uri,omitempty"`
 	ContentSHA256    string     `json:"content_sha256,omitempty"`
 	SupersedesRef    string     `json:"supersedes_ref,omitempty"`
+}
+
+// HumanAuthored reports only coordinator- or human-authenticated entry kinds.
+func (b BlackboardRecord) HumanAuthored() bool {
+	return b.Kind == "human_message" || b.Kind == "human_override" || b.Kind == "human_worktree_delta"
 }
 
 // Blackboard summaries require read_summary or read_full at the entry rank.

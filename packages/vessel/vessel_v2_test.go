@@ -72,7 +72,12 @@ func TestRingZeroPolicy(t *testing.T) {
 		t.Fatal("expected local GPU")
 	}
 	before := httptest.NewRequest("GET", "https://api.deepseek.com/v1", nil)
-	check := s.Client("run", "deepseek-official", 2).CheckRedirect
+	client := s.Client("run", "deepseek-official", 2)
+	transport := client.Transport.(*sentinelTransport).direct
+	if client.Timeout != 0 || transport.ResponseHeaderTimeout != 30*time.Second || !transport.DisableKeepAlives {
+		t.Fatal("stream deadline or isolation changed")
+	}
+	check := client.CheckRedirect
 	for _, target := range []string{"http://api.deepseek.com/v2", "https://api.anthropic.com/v2"} {
 		if check(httptest.NewRequest("GET", target, nil), []*http.Request{before}) == nil {
 			t.Fatal("followed unsafe redirect")

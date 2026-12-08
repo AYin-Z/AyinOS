@@ -53,14 +53,16 @@ type CockpitAuthority interface {
 type PTYInputSink func(ctx context.Context, runID string, input []byte) error
 
 type CockpitConfig struct {
-	Origin, Profile string
-	Authorize       func(*http.Request, TicketTarget) (TicketIdentity, error)
-	Authority       CockpitAuthority
-	PTYInputSink    PTYInputSink
-	Orchestration   http.Handler
-	Stream          *StreamHub
-	DeliverEvent    func(context.Context, PTYTicket, func() error) error
-	VisibleMatters  func(*http.Request) ([]string, error)
+	Origin, Profile    string
+	TrustedAccessEmail string
+	MintOwnerSession   func(http.ResponseWriter, *http.Request) error
+	Authorize          func(*http.Request, TicketTarget) (TicketIdentity, error)
+	Authority          CockpitAuthority
+	PTYInputSink       PTYInputSink
+	Orchestration      http.Handler
+	Stream             *StreamHub
+	DeliverEvent       func(context.Context, PTYTicket, func() error) error
+	VisibleMatters     func(*http.Request) ([]string, error)
 }
 
 type ticket struct {
@@ -79,7 +81,18 @@ type cockpit struct {
 func NewCockpit(config CockpitConfig) http.Handler {
 	c := &cockpit{config: config, tickets: make(map[string]ticket), now: time.Now}
 	mux := http.NewServeMux()
-	mux.Handle("GET /", cockpitAssets())
+	assets := cockpitAssets()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		jwt := r.Header.Values("Cf-Access-Jwt-Assertion")
+		if config.TrustedAccessEmail != "" && config.Profile == "prod" && strings.HasPrefix(config.Origin, "https://") && r.Method == "GET" && r.URL.EscapedPath() == "/" && c.originHost(r) && exactHeader(r.Header, "Cf-Access-Authenticated-User-Email", config.TrustedAccessEmail) && len(jwt) == 1 && strings.TrimSpace(jwt[0]) != "" && !strings.Contains(jwt[0], ",") {
+			if config.MintOwnerSession == nil || config.MintOwnerSession(w, r) != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
+		assets.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
@@ -528,12 +541,14 @@ func (c *cockpit) servePTY(ctx context.Context, conn net.Conn, r io.Reader, t PT
 }
 
 type StreamEvent struct {
-	Type     string `json:"type"`
-	MatterID string `json:"matter_id"`
-	RunID    string `json:"run_id"`
-	StepID   string `json:"step_id,omitempty"`
-	Delta    string `json:"delta,omitempty"`
-	State    string `json:"state,omitempty"`
+	WriterEpoch int64  `json:"-"`
+	GrantEpoch  int64  `json:"-"`
+	Type        string `json:"type"`
+	MatterID    string `json:"matter_id"`
+	RunID       string `json:"run_id"`
+	StepID      string `json:"step_id,omitempty"`
+	Delta       string `json:"delta,omitempty"`
+	State       string `json:"state,omitempty"`
 }
 
 // Slow consumers reconnect and refresh their projections. Never block a kernel
@@ -608,12 +623,18 @@ func (c *cockpit) stream(r *http.Request, t PTYTicket, events <-chan StreamEvent
 			if !ok {
 				return fmt.Errorf("stream overflow")
 			}
+			if event.WriterEpoch != 0 && (event.WriterEpoch != t.WriterEpoch || event.GrantEpoch != t.GrantEpoch) {
+				continue
+			}
 			p, err := json.Marshal(event)
 			if err != nil {
 				return err
 			}
 			if err := visit(func() error { return send(wsText, p) }); err != nil {
 				return err
+			}
+			if event.Type == "dag.node_state" && (event.State == "succeeded" || event.State == "failed") && event.WriterEpoch != 0 {
+				return nil
 			}
 		}
 	}

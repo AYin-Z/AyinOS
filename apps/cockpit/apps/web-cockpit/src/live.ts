@@ -18,20 +18,21 @@ function readEvent(data: string, type?: string): StreamEvent | undefined {
   return undefined;
 }
 
-export function useRunStream(matter: string, run: string, enabled: boolean) {
+export function useRunStream(matter: string, run: string, enabled: boolean, finished: boolean) {
   const client = useQueryClient();
   const scope = JSON.stringify([matter, run]);
   const [connection, setConnection] = useState<{ scope: string; transport: Transport }>();
   const [live, setLive] = useState<{ scope: string; messages: ConversationMessage[] }>();
 
   useEffect(() => {
-    if (!enabled || !matter || !run) return;
+    if (!enabled || finished || !matter || !run) return;
     const controller = new AbortController();
     const path = cockpit.eventsPath(matter, run);
     let socket: WebSocket | undefined;
     let events: EventSource | undefined;
     let refreshTimer: number | undefined;
     let reconnectTimer: number | undefined;
+    let terminal = false;
     const seen = new Set<string>();
 
     function refresh(event: StreamEvent) {
@@ -69,6 +70,7 @@ export function useRunStream(matter: string, run: string, enabled: boolean) {
         });
         return;
       }
+      if (event.type === "dag.node_state" && ["succeeded", "failed", "canceled"].includes(event.state ?? "")) terminal = true;
       refresh(event);
     }
 
@@ -79,7 +81,7 @@ export function useRunStream(matter: string, run: string, enabled: boolean) {
     }
 
     function fallback() {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || terminal) return;
       setConnection({ scope, transport: "polling" });
       if (!("EventSource" in window)) {
         poll();
@@ -96,7 +98,7 @@ export function useRunStream(matter: string, run: string, enabled: boolean) {
       }
       stream.onerror = () => {
         stream.close();
-        poll();
+        if (!terminal) poll();
       };
     }
 
@@ -121,10 +123,10 @@ export function useRunStream(matter: string, run: string, enabled: boolean) {
       window.clearTimeout(refreshTimer);
       window.clearTimeout(reconnectTimer);
     };
-  }, [client, matter, run, enabled, scope]);
+  }, [client, matter, run, enabled, finished, scope]);
 
   return {
-    transport: enabled && connection?.scope === scope ? connection.transport : "polling",
+    transport: enabled && !finished && connection?.scope === scope ? connection.transport : "polling",
     messages: enabled && live?.scope === scope ? live.messages : [],
   };
 }

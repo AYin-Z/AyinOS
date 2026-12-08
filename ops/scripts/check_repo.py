@@ -117,6 +117,7 @@ def check_ring0_guards() -> None:
         "cmd/ayinosd/cockpit_ext.go",
         "cmd/ayinosd/rsi.go",
         "cmd/ayinosd/feishu_bridge.go",
+        "cmd/ayinosd/live_llm.go",
         "cmd/ayinosd/authority.go",
         "cmd/ayinosd/runtime.go",
         "packages/vessel/token.go",

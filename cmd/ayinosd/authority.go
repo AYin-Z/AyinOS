@@ -43,10 +43,22 @@ func (f *sandboxFence) promote(ctx context.Context, run string, rank axis.Egress
 }
 
 func (a *application) withRunRank(ctx context.Context, id string, visit func(vessel.EgressRank) error) error {
-	return a.kernel.WithGrantEpoch(ctx, func(int64) error {
+	return a.kernel.WithGrantEpoch(ctx, func(epoch int64) error {
 		run, err := a.kernel.GetRun(ctx, id)
 		if err != nil || run.State != "running" {
 			return axis.ErrAccessDenied
+		}
+		if j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt); ok {
+			if j.grant.Epoch != epoch || run.MatterID != j.matter || run.WriterEpoch != 1 || run.ID != j.run || run.TaintEgressRank > j.rank {
+				return axis.ErrAccessDenied
+			}
+			spaces, err := a.kernel.RunInputSpaces(ctx, id)
+			if err != nil {
+				return err
+			}
+			if len(spaces) != 1 || spaces[0] != j.space {
+				return axis.ErrAccessDenied
+			}
 		}
 		return visit(vessel.EgressRank(run.TaintEgressRank))
 	})
@@ -198,6 +210,52 @@ func (a *application) session(r *http.Request, cookie, permission string) (vesse
 	return scope, err
 }
 
+func (a *application) mintOwnerSession(w http.ResponseWriter, r *http.Request) error {
+	const name = "__Host-ayinos"
+	const ttl = 8 * time.Hour
+	setCookie := func(token string) {
+		http.SetCookie(w, &http.Cookie{Name: name, Value: token, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: int(ttl.Seconds())})
+	}
+	return a.kernel.WithGrantEpoch(r.Context(), func(epoch int64) error {
+		if cookie, err := r.Cookie(name); err == nil {
+			err = a.tokens.WithScopeAtEpoch(r.Context(), cookie.Value, epoch, func(s vessel.TokenScope) error {
+				if !s.OwnerCockpit() {
+					return axis.ErrAccessDenied
+				}
+				return nil
+			})
+			if err == nil {
+				setCookie(cookie.Value)
+				return nil
+			}
+		}
+		ids, err := a.kernel.CockpitSpaces(r.Context())
+		if err != nil {
+			return err
+		}
+		spaces := make(map[string]vessel.EgressRank)
+		for _, space := range ids {
+			rank, err := a.readCap(r.Context(), caller{subject: "owner"}, space)
+			if err != nil {
+				return err
+			}
+			if rank >= 0 {
+				spaces[space] = vessel.EgressRank(rank)
+			}
+		}
+		tools := make(map[string]struct{})
+		for _, op := range strings.Fields("matters envoys tree blackboard approvals decide daily-digest rollback previews preview.decide summary nodes trace provenance run adopt attach handoff cancel events pty.read pty.write") {
+			tools["cockpit."+op] = struct{}{}
+		}
+		tok, err := a.tokens.Issue(vessel.TokenScope{HumanSession: true, Subject: "owner", GrantEpoch: epoch, DestClearance: vessel.T0LocalOnly, AllowedSpaces: spaces, AllowedTools: tools, ExpiresAt: time.Now().Add(ttl)})
+		if err != nil {
+			return err
+		}
+		setCookie(tok.JTI)
+		return nil
+	})
+}
+
 func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.TicketIdentity, error) {
 	cookie, err := r.Cookie("__Host-ayinos")
 	if err != nil {
@@ -212,16 +270,30 @@ func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.T
 }
 
 func (a *application) withTicket(ctx context.Context, session string, target web.TicketTarget, visit func(web.TicketIdentity) error) error {
+	return a.visitTicket(ctx, session, target, false, visit)
+}
+
+func (a *application) visitTicket(ctx context.Context, session string, target web.TicketTarget, drain bool, visit func(web.TicketIdentity) error) error {
 	return a.tokens.WithScope(ctx, session, func(s vessel.TokenScope) error {
-		if _, ok := s.AllowedTools["cockpit."+target.Purpose]; !ok || s.RunID != target.RunID || s.MatterID != target.MatterID {
+		if _, ok := s.AllowedTools["cockpit."+target.Purpose]; !ok || !s.OwnerCockpit() && (s.RunID != target.RunID || s.MatterID != target.MatterID) {
 			return axis.ErrAccessDenied
 		}
-		run, err := a.kernel.GetRun(ctx, s.RunID)
+		run, err := a.kernel.GetRun(ctx, target.RunID)
 		observingWait := target.Endpoint == "stream" && (run.State == "waiting_gate" || run.State == "waiting_children")
-		if err != nil || run.MatterID != s.MatterID || (run.State != "running" && !observingWait) || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
+		drainingChat := drain && s.OwnerCockpit() && target.Endpoint == "stream" && (run.State == "succeeded" || run.State == "failed")
+		if err != nil || run.MatterID != target.MatterID || run.TaintEgressRank > axis.EgressRank(s.DestClearance) || (run.State != "running" && !observingWait && !drainingChat) {
 			return axis.ErrAccessDenied
 		}
-		if target.Endpoint == "stream" {
+		if s.OwnerCockpit() {
+			m, err := a.kernel.GetMatter(ctx, run.MatterID)
+			if err != nil {
+				return err
+			}
+			if err := a.readMatter(ctx, caller{s.Subject, &s}, m); err != nil {
+				return err
+			}
+		}
+		if target.Endpoint == "stream" || s.OwnerCockpit() {
 			if err := a.readInputs(ctx, caller{s.Subject, &s}, run.ID, run.TaintEgressRank); err != nil {
 				return err
 			}

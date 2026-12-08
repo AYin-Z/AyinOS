@@ -2,7 +2,7 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 21:37:30 +08:00
+- **最后更新**：2026-12-08 22:18:52 +08:00
 - **当前阶段**：**`v0.2.0` MVP 7/7 DoD 全部真机达标并正式常驻上线**。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
@@ -10,6 +10,16 @@
 - **生产部署**：`systemd --user` `ayinosd.service`（`active`，`Delegate=yes` + `DelegateSubgroup=daemon`，`/home/ayin/.local/bin/ayinosd` 21 MB 静态含嵌入 SPA，`/srv/data/ayinos` 四分库 WAL + 飞书长连接 `cli_ab92bf7b06b85ce3`，带飞书长连接实测 `VmRSS` **21.9 MiB**；已登记 `/srv/ops/inventory/services/deployment--ayinosd.json`，未改动现役 Hermes/Paseo/MemOS）
 
 ---
+
+## v0.2.1 实时聊天与 Cockpit 会话
+
+开发树已接通 DeepSeek 官方 SSE。生产部署记录仍对应 v0.2.0。测试使用临时实例、回环模型和飞书服务，真实租户、模型凭据与 Cloudflare 隧道的联合验收待部署时执行。
+
+- 飞书同话题和 Cockpit 同事项共享 Axis 清关路径。新建 Web 实时聊天默认使用 `T0_TRUSTED_API`，续聊继承事项等级；显式本地模型和带门步骤保留原派发语义。飞书沿用群绑定的等级。历史取当前事项、空间与步骤引用范围内最近十二条可读摘要。通过 `@pm`、`@architect`、`@teacher`、`@secretary` 或对应中文名选择人格。
+- Sentinel 将首部等待限制为 30 秒，聊天请求总期限为 90 秒。成功回合的提示与回复各以最多 800 字写入黑板，与释放 lease、提交步骤终态处于同一事务。Lens 单独记录耗时、首轮成功标记和 token 数；缺少上游计量时按字符估算。在途进程丢失后由新实例结算失败，卡片按外部回执及已清关摘要恢复。
+- 受信入口只在生产回环 8780 的 `GET /` 签发会话。四视图投影、按对象的流票据和现行 IAM 授权继续在交付时核对。配置及生产信任前提见 [Cockpit 接入说明](../../apps/cockpit/README.md#v021-实时聊天与生产入口)。
+
+验证使用 `GOPROXY=off`。九模块 vet 与 race、三个 Tier 1 独立模块 race、嵌入 SPA race、无 CGO 静态构建、Cockpit TypeScript 检查与 Vite 构建均通过。仓库门禁在普通和优化模式下各通过八项，Forge 使用升级前备份的临时副本跑全 27 项。飞书测试覆盖中途撤权、截断、回执重放与反馈绑定，浏览器协议测试覆盖真实 WS 握手、增量及终态。独立代码复核通过。
 
 ## Sprint 4 真机常驻部署与 RFC-0005 §6.2 7 项 DoD 终验台账
 

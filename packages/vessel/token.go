@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +30,12 @@ type TokenScope struct {
 	LeaseID, PreviewID               string
 	PreviewRank                      EgressRank
 	ExpiresAt                        time.Time
+}
+
+// OwnerCockpit identifies an unbound browser session. Worker and PTY
+// capabilities always retain their individual dispatch bindings.
+func (s TokenScope) OwnerCockpit() bool {
+	return s.HumanSession && s.Subject == "owner" && s.MatterID == "" && s.RunID == "" && s.StepID == ""
 }
 
 func (s TokenScope) clone() TokenScope {
@@ -59,9 +66,16 @@ func NewTokenRegistry(epochs GrantEpochProvider) *TokenRegistry {
 }
 
 func (r *TokenRegistry) Issue(scope TokenScope) (ScopedToken, error) {
-	if r.epochs == nil || scope.Subject == "" || scope.MatterID == "" || scope.RunID == "" || scope.StepID == "" ||
+	if r.epochs == nil || scope.Subject == "" || !scope.OwnerCockpit() && (scope.MatterID == "" || scope.RunID == "" || scope.StepID == "") ||
 		!scope.DestClearance.valid() || scope.GrantEpoch < 0 || !time.Now().Before(scope.ExpiresAt) {
 		return ScopedToken{}, errUnauthorized
+	}
+	if scope.OwnerCockpit() {
+		for tool := range scope.AllowedTools {
+			if !strings.HasPrefix(tool, "cockpit.") {
+				return ScopedToken{}, errUnauthorized
+			}
+		}
 	}
 	for space, cap := range scope.AllowedSpaces {
 		if space == "" || !cap.valid() {

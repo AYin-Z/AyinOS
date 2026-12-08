@@ -28,7 +28,8 @@ export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
       const goal = String(form.get("goal") ?? "").trim();
       const selected = adopt ? envoys.find((profile) => profile.persona.id === adoptEnvoy) : envoy;
       const model = selected?.persona.default_model_route;
-      const request = singleAgentRun(goal, model);
+      const request = singleAgentRun(goal, adopt ? model : undefined);
+      if (!adopt && selected) request.target_envoy = selected.persona.id;
       const title = String(form.get("title") ?? "").trim();
       if (title) request.title = title;
       if (strategy === "supervisor_dag") {

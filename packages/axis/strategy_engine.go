@@ -36,6 +36,7 @@ type RunPlan struct {
 	DAG           DAGConfig          `json:"dag"`
 }
 type StartRunInput struct {
+	LiveChat bool `json:"-"`
 	RunInput
 	Plan RunPlan `json:"plan"`
 }
@@ -296,7 +297,13 @@ func (t transition) start(in StartRunInput) error {
 	if err != nil {
 		return err
 	}
-	return t.commit(in.RunInput, view, 1, blob, cmds)
+	if err := t.commit(in.RunInput, view, 1, blob, cmds); err != nil {
+		return err
+	}
+	if in.LiveChat {
+		return changed(t.tx.ExecContext(t.ctx, `INSERT INTO live_chat_leases SELECT l.id FROM leases l JOIN steps s ON s.id=l.step_id WHERE s.run_id=? AND l.kind='in_process' AND l.state='reserved'`, in.ID))
+	}
+	return nil
 }
 
 type snapshotClock struct{ instant time.Time }
@@ -358,6 +365,35 @@ func (t transition) readView(r *RunInput, p RunPlan, seq int64) (StrategyReadVie
 
 // SettleStrategyStep commits the physical exit and its strategy event together.
 func (k *Kernel) SettleStrategyStep(ctx context.Context, run, step, lease string, epoch int64, kind string) error {
+	return k.settleStrategyStep(ctx, run, step, lease, epoch, kind, nil, false)
+}
+
+// FailUnstartedChat cannot cancel another delivery that has already claimed the lease.
+func (k *Kernel) FailUnstartedChat(ctx context.Context, run, step, lease string, epoch int64) error {
+	return k.settleStrategyStep(ctx, run, step, lease, epoch, StepFailed, nil, true)
+}
+
+// CompleteChatStep publishes the cleared conversation and releases the exact
+// writer attempt in one transaction. The original human grant is rechecked.
+func (k *Kernel) CompleteChatStep(ctx context.Context, run, step, lease string, epoch int64, matter string, rank EgressRank, prompt, reply string) error {
+	g, ok := ctx.Value(humanGrantKey{}).(HumanGrant)
+	if !ok {
+		return ErrAccessDenied
+	}
+	entries := []BlackboardEntry{
+		{RefID: "chat-user:" + run, Kind: "human_message", Summary: prompt},
+		{RefID: "chat-assistant:" + step, Kind: "assistant_message", Summary: reply},
+	}
+	for i := range entries {
+		entries[i].MatterID = matter
+		entries[i].SpaceID = g.SpaceID
+		entries[i].ProducerRunID = run
+		entries[i].EgressRank = rank
+	}
+	return k.settleStrategyStep(ctx, run, step, lease, epoch, StepCompleted, entries, false)
+}
+
+func (k *Kernel) settleStrategyStep(ctx context.Context, run, step, lease string, epoch int64, kind string, entries []BlackboardEntry, reservedOnly bool) error {
 	outcome := "succeeded"
 	if kind == StepFailed {
 		outcome = "failed"
@@ -367,16 +403,55 @@ func (k *Kernel) SettleStrategyStep(ctx context.Context, run, step, lease string
 	return k.orchestrationTx(ctx, func(t transition) error {
 		var valid bool
 		if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases l JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id
- WHERE l.id=? AND s.id=? AND r.id=? AND r.writer_epoch=? AND l.owner_instance_id=? AND l.state IN ('reserved','running'))`, lease, step, run, epoch, k.instanceID).Scan(&valid); err != nil {
+ WHERE l.id=? AND s.id=? AND r.id=? AND r.writer_epoch=? AND l.owner_instance_id=? AND l.state IN ('reserved','running') AND (NOT ? OR (l.state='reserved' AND EXISTS(SELECT 1 FROM live_chat_leases WHERE lease=l.id))))`, lease, step, run, epoch, k.instanceID, reservedOnly).Scan(&valid); err != nil {
 			return err
 		}
 		if !valid {
 			return ErrTransition
 		}
+		for _, entry := range entries {
+			grant := ctx.Value(humanGrantKey{}).(HumanGrant)
+			if err := k.insertBlackboardTx(ctx, t.tx, grant.Actor, entry, "", true); err != nil {
+				return err
+			}
+		}
 		if err := releaseLeaseTx(ctx, t.tx, lease, outcome, k.timestamp()); err != nil {
 			return err
 		}
 		return t.event(run, StrategyEvent{Kind: kind, SourceID: step}, false)
+	})
+}
+
+// FailInterruptedChats runs under the new daemon's instance lock before any
+// listener starts. A previous process cannot resume its provider stream.
+func (k *Kernel) FailInterruptedChats(ctx context.Context) error {
+	return k.orchestrationTx(ctx, func(t transition) error {
+		rows, err := t.tx.QueryContext(ctx, `SELECT r.id,s.id,l.id FROM live_chat_leases c JOIN leases l ON l.id=c.lease JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id WHERE l.owner_instance_id!=? AND r.state='running' AND r.writer_epoch=1`, k.instanceID)
+		if err != nil {
+			return err
+		}
+		type interrupted struct{ run, step, lease string }
+		var pending []interrupted
+		defer rows.Close()
+		for rows.Next() {
+			var v interrupted
+			if err := rows.Scan(&v.run, &v.step, &v.lease); err != nil {
+				return err
+			}
+			pending = append(pending, v)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, v := range pending {
+			if err := releaseLeaseTx(ctx, t.tx, v.lease, "failed", k.timestamp()); err != nil {
+				return err
+			}
+			if err := t.event(v.run, StrategyEvent{Kind: StepFailed, SourceID: v.step}, false); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -586,7 +661,7 @@ func (t transition) apply(r RunInput, view StrategyReadView, c *Command) (string
 			return "", err
 		}
 		child := RunInput{ID: a.ID, MatterID: r.MatterID, ParentRunID: r.ID, Strategy: a.Strategy, TaintEgressRank: r.TaintEgressRank, ExperimentID: r.ExperimentID, TreatmentArm: r.TreatmentArm, Seed: r.Seed, EpochIdx: r.EpochIdx}
-		return "", t.start(StartRunInput{child, a.Plan})
+		return "", t.start(StartRunInput{RunInput: child, Plan: a.Plan})
 	case "DispatchStep":
 		var a DispatchStep
 		if err := json.Unmarshal(c.Arguments, &a); err != nil {

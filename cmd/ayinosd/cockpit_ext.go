@@ -110,7 +110,7 @@ func privateDirectory(path string) error {
 }
 
 func (a *application) deliverEvent(ctx context.Context, t web.PTYTicket, send func() error) error {
-	return a.withTicket(ctx, t.Session, t.TicketTarget, func(now web.TicketIdentity) error {
+	return a.visitTicket(ctx, t.Session, t.TicketTarget, true, func(now web.TicketIdentity) error {
 		if now != t.TicketIdentity || t.Endpoint != "stream" {
 			return axis.ErrAccessDenied
 		}
@@ -421,12 +421,12 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 		var m axis.Matter
 		var err error
 		if op == "tree" {
-			if c.scope != nil && id != c.scope.MatterID {
+			if c.scope != nil && !c.scope.OwnerCockpit() && id != c.scope.MatterID {
 				return nil, axis.ErrAccessDenied
 			}
 			m, err = a.kernel.GetMatter(ctx, id)
 		} else {
-			if c.scope != nil && id != c.scope.RunID {
+			if c.scope != nil && !c.scope.OwnerCockpit() && id != c.scope.RunID {
 				return nil, axis.ErrAccessDenied
 			}
 			m, err = a.runMatter(ctx, id)
@@ -459,10 +459,17 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 		messages := []map[string]string{}
 		for _, b := range board {
 			role := "assistant"
-			if strings.HasPrefix(b.Kind, "human_") {
+			if b.HumanAuthored() {
 				role = "user"
 			}
-			messages = append(messages, map[string]string{"id": b.RefID, "role": role, "text": b.Summary})
+			messageID := b.RefID
+			if b.Kind == "human_message" && b.RefID == "chat-user:"+b.ProducerRunID {
+				messageID = "goal-" + b.ProducerRunID
+			}
+			if b.Kind == "assistant_message" {
+				messageID = strings.TrimPrefix(b.RefID, "chat-assistant:")
+			}
+			messages = append(messages, map[string]string{"id": messageID, "role": role, "text": b.Summary})
 		}
 		return map[string]any{"matter": map[string]string{"id": m.ID, "title": m.Title, "space_id": m.SpaceID}, "nodes": nodes, "messages": messages}, nil
 	case "approvals":
@@ -786,7 +793,7 @@ func (a *application) previewOperation(r *http.Request, c caller, op string) (an
 		} else if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, map[string]string{"run_id": s.RunID, "preview_id": id, "title": m.Title, "state": "active", "navigation_url": "https://" + id + ".preview.localhost/"})
+		candidates = append(candidates, map[string]string{"run_id": s.RunID, "preview_id": id, "title": m.Title, "state": "active", "navigation_url": "https://" + id + ".preview." + a.previewDomain + "/"})
 		ids = append(ids, id)
 	}
 	if decision == "" {

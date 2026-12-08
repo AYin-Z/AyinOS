@@ -128,10 +128,13 @@ type CardUpdate struct {
 type CardPublisher func(ctx context.Context, update CardUpdate) error
 
 type CardOptions struct {
+	// Ready starts the producer after quota reservation and any initial IM attachment.
+	Ready func()
 	// Bind actions only after IM has confirmed the created card receipt.
 	PrepareFinal      func(context.Context, *CardFinal) error
 	Ring0             bool // Immutable projection chosen before the initial frame.
 	Tenant, App, Chat string
+	TruncationNotice  string // Optional notice for surfaces that retain only a summary.
 	BlackboardURL     string // Optional cleared link. Omission uses a text placeholder.
 	ForgeOrigin       string // Trusted HTTPS origin of the independent ayin-forge service.
 }
@@ -213,6 +216,9 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 			result = errors.Join(result, r.disable(cleanup))
 		}
 	}()
+	if o.Ready != nil {
+		o.Ready()
+	}
 	timer := time.NewTimer(window)
 	defer timer.Stop()
 	var accumulated strings.Builder
@@ -347,6 +353,9 @@ func (r *cardRenderer) send(ctx context.Context, body string, streaming, clipped
 		r.sequence++
 	}
 	placeholder := cardElement{Tag: "div", Text: plainText("完整正文见黑板（链接待提供）")}
+	if r.options.TruncationNotice != "" {
+		placeholder.Text = plainText(r.options.TruncationNotice)
+	}
 	if r.options.BlackboardURL != "" {
 		placeholder = linkElement("查看黑板", r.options.BlackboardURL)
 	}
