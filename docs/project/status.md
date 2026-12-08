@@ -2,8 +2,8 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 10:04:33 +08:00
-- **当前阶段**：**`Phase 1.5 · 详细架构设计冻结` 进行中**（暂停 v0.2 写码）——已完成 [RFC-0001 (v2)](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md) 与 [RFC-0002 (v2)](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md) 首轮批注收敛（双轨入口 + 多常驻 Envoy 交互层 + 下层直操上行感知 + 活性超时 + 压力准入 + Astra 周期性事故复盘），并落盘 [RFC-0003](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（五层解耦、统一 MCP Gateway、双轨热切与外部 Agent 双向纳新管线）待批注；随后推进 `RFC-0004` / `RFC-0005`；现役生产服务零触碰。
+- **最后更新**：2026-12-08 10:19:56 +08:00
+- **当前阶段**：**`Phase 1.5 · 详细架构设计冻结`（扩充至 6 篇完整 RFC）进行中**（暂停 v0.2 写码）——已完成 [RFC-0001 (v2)](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)、[RFC-0002 (v2)](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md)、[RFC-0003 (v2)](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（新增 S0–S3 分层沙箱与双向接管解耦）及 [RFC-0004](../rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)（`AyinLink` 全能智能路由/aTrust/多机聚合 Ring-0 契约），待批注后继续起草 `RFC-0005`（交互面与权限心流）与新增的 `RFC-0006`（`ayin-strata` 采集→处理→入库→消费全链路）；现役生产服务零触碰。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
