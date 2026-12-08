@@ -305,6 +305,39 @@ class ForgeIntegrationTests(unittest.TestCase):
                 "gate_id": "sh -c arbitrary", "scopes": ["business/a"]}]})
         self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], revision)
 
+    def test_approval_expires_when_target_base_moves(self) -> None:
+        self.goal("moved", scopes=["cmd/ayinosd"])
+        self.candidate("moved", "cmd/ayinosd/authority.go", "package main\n")
+        self.assertFalse(self.integrate("moved")[0])
+        detail = self.store.get_intent_detail("moved")
+        self.store.approve_candidate("moved", detail["candidate_sha"], approved_by="owner", approval_channel="cli")
+        self.write(self.repo, "business/other.txt", "other\n")
+        base = self.commit(self.repo, "advance target")
+        self.assertFalse(self.integrate("moved")[0])
+        updated = self.store.get_intent_detail("moved")
+        self.assertEqual(updated["status"], "awaiting_approval")
+        self.assertEqual(updated["review_base_sha"], base)
+        self.assertNotEqual(detail["review_tree_sha"], updated["review_tree_sha"])
+
+    def test_approval_expires_when_final_tree_changes(self) -> None:
+        self.goal("tree-drift", scopes=["cmd/ayinosd"])
+        self.candidate("tree-drift", "cmd/ayinosd/authority.go", "package main\n")
+        self.assertFalse(self.integrate("tree-drift")[0])
+        reviewed = self.store.get_intent_detail("tree-drift")
+        self.store.approve_candidate("tree-drift", reviewed["candidate_sha"], approved_by="owner", approval_channel="cli")
+
+        def different_tidy(tree: Path, paths: list[str], env: dict[str, str]) -> set[str]:
+            self.write(tree, "cmd/go.mod", "module fixture\n")
+            return {"cmd/go.mod"}
+
+        with patch("autopilot._tidy_modules", different_tidy):
+            self.assertFalse(self.integrate("tree-drift")[0])
+        current = self.store.get_intent_detail("tree-drift")
+        self.assertEqual(current["status"], "awaiting_approval")
+        self.assertEqual(current["candidate_sha"], reviewed["candidate_sha"])
+        self.assertEqual(current["review_base_sha"], reviewed["review_base_sha"])
+        self.assertNotEqual(current["review_tree_sha"], reviewed["review_tree_sha"])
+
     def test_ring0_paths_require_candidate_approval(self) -> None:
         head = self.git(self.repo, "rev-parse", "HEAD")
         for intent_id, path, content in (

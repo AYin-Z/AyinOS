@@ -30,7 +30,7 @@ func (t TicketTarget) valid() bool {
 }
 
 type TicketIdentity struct {
-	Subject                 string
+	Subject, LeaseID        string
 	WriterEpoch, GrantEpoch int64
 }
 

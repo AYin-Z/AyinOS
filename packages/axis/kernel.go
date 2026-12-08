@@ -18,6 +18,7 @@ type KernelOptions struct {
 	DomainClock     DomainClock
 	RuntimeClock    RuntimeMonotonicClock
 	RevocationFence RevocationFence
+	BeforePromotion func(context.Context, string, EgressRank) error
 }
 
 type kernelRequest struct {
@@ -34,8 +35,10 @@ type Kernel struct {
 	runtime            RuntimeMonotonicClock
 	bootID, instanceID string
 	fence              RevocationFence
+	beforePromotion    func(context.Context, string, EgressRank) error
 	lock               *os.File
 
+	delivery sync.RWMutex // orders external byte delivery against authority transitions
 	mu       sync.RWMutex
 	closed   bool
 	requests chan kernelRequest
@@ -59,7 +62,7 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Kernel{profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence,
+	k := &Kernel{profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
 		bootID: bootID, instanceID: instance, requests: make(chan kernelRequest), done: make(chan struct{})}
 	if k.clock == nil {
 		k.clock = SystemDomainClock{}
@@ -67,20 +70,20 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	if k.runtime == nil {
 		k.runtime = SystemRuntimeMonotonicClock{}
 	}
+	k.lock, err = lockKernelDir(opts.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	if opts.Profile == ProfilePrivateBench {
 		k.db, err = sql.Open("sqlite", ":memory:?_pragma=foreign_keys(ON)")
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, k.lock.Close())
 		}
 		k.db.SetMaxOpenConns(1)
 		if err := migrateAxis(k.db); err != nil {
-			return nil, errors.Join(err, k.db.Close())
+			return nil, errors.Join(err, k.db.Close(), k.lock.Close())
 		}
 	} else {
-		k.lock, err = lockKernelDir(opts.DataDir)
-		if err != nil {
-			return nil, err
-		}
 		path := filepath.Join(opts.DataDir, "axis.db")
 		if opts.Profile != ProfileProd {
 			// Claim a fresh database even if another isolated launcher raced validation.

@@ -104,6 +104,17 @@ def check_ring0_guards() -> None:
         raise ValueError("Forge PROTECTED_PATHS must be a literal sequence of paths")
     required = {
         EGRESS_POLICY, "packages/axis", "ring0/ayin-link",
+        "cmd/ayinosd/authority.go",
+        "cmd/ayinosd/runtime.go",
+        "packages/vessel/token.go",
+        "packages/vessel/mcp_gateway.go",
+        "packages/vessel/sandbox.go",
+        "packages/strata/delivery.go",
+        "packages/strata/revocations.go",
+        "packages/strata/strata.go",
+        "packages/strata/v2.go",
+        "packages/web/preview_v2.go",
+        "packages/vessel/extprod_broker.go",
         "packages/vessel/egress_policy.go", "packages/vessel/sentinel.go",
     }
     missing = required.difference(protected)

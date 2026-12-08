@@ -155,6 +155,10 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type previewRecorder struct{ *httptest.ResponseRecorder }
+
+func (previewRecorder) SetWriteDeadline(time.Time) error { return nil }
+
 func TestPreviewBoundary(t *testing.T) {
 	const origin = "https://cockpit.example"
 	const csp = "default-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss://r.preview.example; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; form-action 'none'; frame-ancestors https://cockpit.example; base-uri 'none'"
@@ -173,7 +177,7 @@ func TestPreviewBoundary(t *testing.T) {
 		if id != "r" {
 			return PreviewRun{}, errors.New("unknown run")
 		}
-		return PreviewRun{Private: true, Transport: transport}, nil
+		return PreviewRun{Context: t.Context(), Deliver: func(send func() error) error { return send() }, Private: true, Transport: transport}, nil
 	}})
 	for _, test := range []struct {
 		path string
@@ -184,7 +188,7 @@ func TestPreviewBoundary(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer synthetic")
 		req.Header.Set("Remote-User", "owner")
 		out := httptest.NewRecorder()
-		handler.ServeHTTP(out, req)
+		handler.ServeHTTP(previewRecorder{out}, req)
 		if out.Code != test.code || out.Header().Get("Content-Security-Policy") != csp || out.Header().Get("Referrer-Policy") != "no-referrer" || out.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" || out.Header().Get("Set-Cookie") != "" {
 			t.Fatalf("%s: %d %v", test.path, out.Code, out.Header())
 		}

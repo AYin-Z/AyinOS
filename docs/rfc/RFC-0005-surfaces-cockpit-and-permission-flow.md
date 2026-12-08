@@ -110,10 +110,10 @@ v0.2 Broker 仅支持下表动词。服务端目标注册表固定 target_id、�
 
 | 动词 | 输入与 Broker 固定行为 |
 |---|---|
-| `extprod.read.health` | 仅 target_id，调用登记的只读健康探针。 |
-| `extprod.read.logs` | target_id、登记的日志流 ID、限定时间窗与行数上限；返回清关后的日志。 |
-| `extprod.apply.static_bundle` | target_id、不可变静态资源包引用与 rollback_rev；仅安装已校验的静态文件，不接受可执行文件、链接、钩子或命令。 |
-| `extprod.apply.upsert_batch` | target_id、登记的数据集与 schema 版本、不可变数据批引用、rollback_rev；执行预置参数化 upsert，按批记录幂等键。 |
+| `extprod.read.health`（Broker `read_health`） | 仅 target_id，调用登记的只读健康探针。 |
+| `extprod.read.logs`（Broker `read_logs`） | target_id、登记的日志流 ID、限定时间窗与行数上限；返回清关后的日志。 |
+| `extprod.apply.static_bundle`（Broker `deploy_static_bundle`） | target_id、release_id、登记的 target_dir、不可变静态资源包引用与 rollback_rev；仅安装已校验的静态文件，不接受可执行文件、链接、钩子或命令。 |
+| `extprod.apply.upsert_batch`（Broker `batch_upsert`） | target_id、batch_id、登记的数据集与 schema 版本、不可变数据批引用、rollback_rev；执行预置参数化 upsert，按批记录幂等键。 |
 
 Worker 在 S1 内运行清洗脚本；Broker 只执行预装处理器，生产凭据仅在沙箱外使用。L2 卡展示目标、Diff/工件 SHA-256、预检、已验证的回退版本及操作。Broker 独立核对人类批准、TTL 和 `approval_id`，将目标注册版本纳入 canonical_params，按带类型、长度明确的规范编码计算 `action_digest = SHA256(target_id, verb, canonical_params, SHA256(immutable_artifact_bytes), rollback_rev)`，从固定内容句柄复验并使用同一批字节。参数、目标注册版本或字节变化须重新批准。写前持久登记意图/认领，写后记录目标回执；崩溃后按业务键对账所有未派发或未收回执项，结果不明保持 unknown。
 

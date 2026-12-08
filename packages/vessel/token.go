@@ -23,7 +23,9 @@ type TokenScope struct {
 	DestClearance                    EgressRank
 	AllowedSpaces                    map[string]EgressRank
 	AllowedTools                     map[string]struct{}
-	GrantEpoch                       int64
+	GrantEpoch, WriterEpoch          int64
+	LeaseID, PreviewID               string
+	PreviewRank                      EgressRank
 	ExpiresAt                        time.Time
 }
 

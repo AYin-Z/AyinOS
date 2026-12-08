@@ -13,10 +13,10 @@
 
 ## v0.2 Sprint 1C Assembly
 
-- 基线 `51394a8`，本地隔离装配。启动时 Axis 先验证 profile 与数据目录，再打开内核、`strata-user.db`、`strata-system.db` 和 `lens.db`。CLI 提供 `version`、`profile-check`、`health`。[装配入口](../../cmd/ayinosd/main.go)
-- `<data-dir>/run/mcp.sock` 提供 `strata.search`。Sentinel 限定目的地，Axis 在结果发送前复核全局 grant epoch，Strata 在限量前排除撤销与被纠正的记录。交付命中前提交 Run 输入来源和最高秩。全局 epoch 变化时同步终止已进入挂载预留或运行中的 S1 尝试。[端到端验证](../../cmd/ayinosd/main_test.go)
-- 回环 `8780` 提供对象绑定的 30 秒单次 WS 握手，`8781` 按 Run 域名、会话与 Run 污点转发到独立 Unix socket。私有响应采用纯文本和限定源的 CSP。SPA、事件流生产者、交互式 PTY、SSO 会话签发及预览 Worker 调度仍待接入。[接口与构建开关](../../packages/web/README.md)
-- Forge 对出境策略、Go 策略加载器及 Sentinel 启用候选人工审批。纯 Go 双二进制、九模块 vet 与 race、三个叶模块独立 race、CLI 健康与两种信号退出均已验证。Forge 的外部现役数据库副本用例按夹具条件跳过。
+- 装配基线 `51394a8`，本轮修复基于 `985167f`，保留未提交工作树。启动时 Axis 先验证 profile 与数据目录，再打开内核、`strata-user.db`、`strata-system.db` 和 `lens.db`。private-bench 使用内存 Axis 与独立临时目录中的 Strata、CAS 和 Lens，MCP 保留实例目录下的 socket。CLI 提供 `version`、`profile-check`、`health`。[装配入口](../../cmd/ayinosd/main.go)
+- `<data-dir>/run/mcp.sock` 提供 `strata.search`。Sentinel 限定目的地，Axis 在结果发送前复核全局 grant epoch，Strata 在限量前及实际交付前复核命中版本。MCP 写响应使用独立围栏与 100 ms 写期限。交付命中前提交 Run 输入来源和最高秩。S1 按挂载空间、尝试租约和 epoch 准入。撤权封闭准入、确认进程退出并关闭 UDS。Run 接收 rank 2/3 数据前关闭通用出口与活动流。[端到端验证](../../cmd/ayinosd/main_test.go)
+- 回环 `8780` 提供对象绑定的 30 秒单次 WS 握手，`8781` 按独立 preview_id、会话与签发时的 Run 秩转发到独立 Unix socket。私有响应采用纯文本和限定源的 CSP。SPA、事件流生产者、交互式 PTY、SSO 会话签发及预览 Worker 调度仍待接入。[接口与构建开关](../../packages/web/README.md)
+- Forge 对授权执行点绑定候选 SHA、目标基线及 tidy 后最终树审批。本地 GPU 固定使用 `http://127.0.0.1:8086`。PTY 签票和兑换均校验当前持锁主体及活动租约。纯 Go 双二进制、九模块 vet 与 race、三个叶模块独立 race、CLI 健康与两种信号退出均已验证。Forge 的外部现役数据库副本用例按夹具条件跳过。
 
 ## v0.2 Sprint 1A Foundation
 

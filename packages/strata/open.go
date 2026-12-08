@@ -120,7 +120,11 @@ func Open(path, root, domain string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, root: root, domain: domain}, nil
+	var filename string
+	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&filename); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return &Store{db: db, root: root, domain: domain, fencePath: filename + ".delivery.lock"}, nil
 }
 
 func initialize(db *sql.DB, domain string) error {
@@ -128,8 +132,12 @@ func initialize(db *sql.DB, domain string) error {
 	// SQLite's busy handler when another connection is also opening it.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, err := db.Exec("PRAGMA journal_mode=WAL")
+		var mode string
+		err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
 		if err == nil {
+			if mode != "wal" {
+				return fmt.Errorf("archive journal mode is %q, expected WAL", mode)
+			}
 			break
 		}
 		var sqliteErr *sqlite.Error

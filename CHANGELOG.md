@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 16:47:30 +08:00`** 修复 Sprint 1 审查的交付、S1 撤权与出口、预览隔离、PTY 租约、SQLite、实例恢复、Sentinel、Forge 审批及生产动词契约。加入实际 Bubblewrap 严格门禁与并发回归。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)
+
 - **`2026-12-08 16:24:06 +08:00`**：Sprint 1C 装配纯 Go 守护进程与 CLI、实时 grant epoch 和 S1 撤权围栏、双源 Web 骨架及经授权的 Strata MCP 检索。Forge 扩展策略加载器与 Sentinel 的审批保护。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)
 - **`2026-12-08 15:52:46 +08:00`**：落地 v0.2 Sprint 1A Foundation。八个 Go 模块统一使用纯 Go SQLite 与根工作区。新增 Ring-0 [出境策略](registry/providers/egress-policy.yaml)，扩展 Forge 候选审批保护路径，加入 SQLite、导入边界和 Ring-0 静态门禁。
 - **`2026-12-08 10:19:56 +08:00`**：吸收用户对 `RFC-0003` 的批注与 `strata` 追问，将 Phase 1.5 详细架构冻结扩充至 6 篇 RFC——① 升级 [RFC-0003](docs/rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md) 至 v2（新增 **Tier S0–S3 分层沙箱架构**[`bwrap`+`cgroups v2` / 无网 Rootless 容器 / 无 LLM Ops Surface]、新增人↔参谋双向接管解耦 `ayinos run/attach/adopt`、校准 `AyinLink` 全能智能路由定位、锁定 Streamable HTTP MCP Gateway 与热切前对账规则）；② 起草 [RFC-0004](docs/rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)（基于实盘 `AyinLink@ea83406` 固化国内直连/海外智能/SG 严格池/校网 aTrust 聚合定位、向上 4 原语契约与双 Windows 独立施工蓝图）；③ 在 [docs/rfc/README.md](docs/rfc/README.md) 正式增设 **`RFC-0006`（`ayin-strata` 采集→处理→入库→消费全链路详细设计）**。

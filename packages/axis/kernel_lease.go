@@ -125,3 +125,48 @@ func (k *Kernel) ScanStaleLeases(ctx context.Context) ([]StaleLease, error) {
 	}
 	return leases, nil
 }
+
+// AssignRunWriter is a trusted dispatch/handoff operation. CAS on the old
+// writer epoch prevents a delayed handoff from replacing a newer principal.
+func (k *Kernel) AssignRunWriter(ctx context.Context, run, principal, lease string, expected int64) (int64, error) {
+	var epoch int64
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		now, err := k.runtime.BootElapsed()
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `UPDATE v2_runs SET writer_epoch=writer_epoch+1 WHERE id=? AND state='running' AND writer_epoch=?
+   AND EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id WHERE s.run_id=? AND l.id=? AND l.state='running'
+    AND l.owner_instance_id=? AND l.boot_id=? AND l.expires_mono_ns>?) RETURNING writer_epoch`, run, expected, run, lease, k.instanceID, k.bootID, int64(now)).Scan(&epoch)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO run_writers VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET principal=excluded.principal,lease_id=excluded.lease_id`, run, principal, lease)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return epoch, nil
+}
+
+func (k *Kernel) CheckRunWriter(ctx context.Context, run, step, principal, lease string, epoch int64) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		now, err := k.runtime.BootElapsed()
+		if err != nil {
+			return err
+		}
+		var active bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_writers w JOIN v2_runs r ON r.id=w.run_id
+   JOIN leases l ON l.id=w.lease_id JOIN steps s ON s.id=l.step_id
+   WHERE r.id=? AND s.id=? AND s.run_id=r.id AND r.state='running' AND r.writer_epoch=? AND w.principal=? AND l.id=? AND l.state='running'
+   AND l.boot_id=? AND l.owner_instance_id=? AND l.expires_mono_ns>?)`, run, step, epoch, principal, lease, k.bootID, k.instanceID, int64(now)).Scan(&active)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrAccessDenied
+		}
+		return nil
+	})
+}

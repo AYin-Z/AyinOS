@@ -129,7 +129,7 @@ func TestLongReadBackfillAndTracePressure(t *testing.T) {
 	}
 	archive := bind[*strata.Store](t)(strata.Open(limited(strataPath), filepath.Join(dir, "objects"), "user"))
 	lensPath := filepath.Join(dir, "lens")
-	traces := bind[*lens.Store](t)(lens.Open(limited(lensPath)))
+	traces := bind[*lens.Store](t)(lens.OpenDSN(limited(lensPath)))
 	defer traces.Close()
 	defer archive.Close()
 	check(t, archive.Put(ctx, sensory(liveID, "baseline"), liveText))

@@ -17,13 +17,18 @@ func migrateAxis(db *sql.DB) error {
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 2 {
+	if version > 3 {
 		return fmt.Errorf("unsupported axis schema version %d", version)
 	}
-	if version == 2 {
+	if version == 3 {
 		return tx.Commit()
 	}
-	if _, err = tx.Exec(ledgerSchema + controlSchema + kernelSchema + legacyProjection); err != nil {
+	if version < 2 {
+		if _, err = tx.Exec(ledgerSchema + controlSchema + kernelSchema + legacyProjection); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`CREATE TABLE run_writers(run_id TEXT PRIMARY KEY REFERENCES v2_runs(id), principal TEXT NOT NULL CHECK(principal!=''), lease_id TEXT NOT NULL REFERENCES leases(id)) STRICT`); err != nil {
 		return err
 	}
 	var violations int
@@ -33,7 +38,7 @@ func migrateAxis(db *sql.DB) error {
 	if violations != 0 {
 		return fmt.Errorf("axis migration found %d foreign key violations", violations)
 	}
-	if _, err = tx.Exec("PRAGMA user_version=2"); err != nil {
+	if _, err = tx.Exec("PRAGMA user_version=3"); err != nil {
 		return err
 	}
 	return tx.Commit()

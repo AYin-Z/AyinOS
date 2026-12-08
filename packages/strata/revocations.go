@@ -51,6 +51,11 @@ func (s *Store) Revoke(ctx context.Context, space, eventID, reason string) (int6
 	if !validRevocationTarget(space, eventID, reason) {
 		return 0, errors.New("invalid revocation target or reason")
 	}
+	lock, err := s.deliveryLock(ctx, true)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Close()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -158,6 +163,11 @@ func (s *Store) RevocationsSince(ctx context.Context, after int64) ([]Revocation
 // transaction. A restore coordinator must verify the feed's authority and
 // freshness and apply it through the required watermark before serving reads.
 func (s *Store) ReplayRevocations(ctx context.Context, records []RevocationRecord) error {
+	lock, err := s.deliveryLock(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

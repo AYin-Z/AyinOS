@@ -53,8 +53,8 @@ type Envelope struct {
 	CorrectsVersion string `json:"corrects_version,omitempty"`
 }
 type Store struct {
-	db           *sql.DB
-	root, domain string
+	db                      *sql.DB
+	root, domain, fencePath string
 }
 type Record struct {
 	Envelope Envelope
@@ -86,6 +86,13 @@ func (s *Store) validEnvelope(e Envelope) bool {
 }
 
 func (s *Store) put(ctx context.Context, e Envelope, body []byte, text string, v2 *EnvelopeV2) error {
+	if e.CorrectsVersion != "" {
+		lock, err := s.deliveryLock(ctx, true)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

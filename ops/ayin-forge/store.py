@@ -628,6 +628,8 @@ class ForgeStore:
                 "revision": "INTEGER NOT NULL DEFAULT 0", "active_run_id": "TEXT",
                 "superseded_by": "TEXT REFERENCES intents(id)", "gate_id": "TEXT NOT NULL DEFAULT ''",
                 "candidate_sha": "TEXT NOT NULL DEFAULT ''", "pending_approval": "INTEGER NOT NULL DEFAULT 0",
+                "review_base_sha": "TEXT NOT NULL DEFAULT ''", "review_tree_sha": "TEXT NOT NULL DEFAULT ''",
+                "approved_base_sha": "TEXT NOT NULL DEFAULT ''", "approved_tree_sha": "TEXT NOT NULL DEFAULT ''",
                 "approved_candidate_sha": "TEXT NOT NULL DEFAULT ''", "approved_by": "TEXT NOT NULL DEFAULT ''",
                 "approval_channel": "TEXT NOT NULL DEFAULT ''", "approved_at": "TEXT NOT NULL DEFAULT ''",
                 "verification_source": "TEXT NOT NULL DEFAULT ''",
@@ -1314,11 +1316,11 @@ class ForgeStore:
                 (candidate, intent_id))
         return self.get_intent_detail(intent_id)
 
-    def await_approval(self, intent_id: str, revision: int, candidate: str, base: str) -> None:
+    def await_approval(self, intent_id: str, revision: int, candidate: str, base: str, target_base: str, final_tree: str) -> None:
         with self._connect() as conn:
             changed = conn.execute("""UPDATE intents SET status='awaiting_approval', pending_approval=1,
-                candidate_sha=?, candidate_base_sha=?, updated_at=? WHERE id=? AND revision=? AND status='verifying'""",
-                (candidate, base, utc_now_iso(), intent_id, revision)).rowcount
+                candidate_sha=?, candidate_base_sha=?, review_base_sha=?, review_tree_sha=?, approved_candidate_sha='', updated_at=? WHERE id=? AND revision=? AND status='verifying'""",
+                (candidate, base, target_base, final_tree, utc_now_iso(), intent_id, revision)).rowcount
             if not changed:
                 raise ValueError("Candidate revision changed")
 
@@ -1343,7 +1345,7 @@ class ForgeStore:
         now = utc_now_iso()
         with self._connect() as conn:
             changed = conn.execute(
-                """UPDATE intents SET approved_candidate_sha=?, approved_by=?, approval_channel=?, approved_at=?,
+                """UPDATE intents SET approved_candidate_sha=?, approved_base_sha=review_base_sha, approved_tree_sha=review_tree_sha, approved_by=?, approval_channel=?, approved_at=?,
                 pending_approval=0, status='verifying', updated_at=?
                 WHERE id=? AND status='awaiting_approval' AND candidate_sha=?""",
                 (sha, actor, channel, now, now, intent_id, sha),

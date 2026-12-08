@@ -6,11 +6,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type Trace struct {
@@ -39,12 +42,39 @@ func Open(path string) (*Store, error) {
 	if path == "" || path == ":memory:" {
 		return nil, errors.New("persistent database required")
 	}
-	db, err := sql.Open("sqlite", path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	return openLocation(&url.URL{Scheme: "file", Path: abs})
+}
+
+// OpenDSN is the explicit entry point for trusted SQLite connection options.
+func OpenDSN(dsn string) (*Store, error) {
+	location, err := url.Parse(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if location.Scheme != "file" || !filepath.IsAbs(location.Path) || location.Host != "" || location.Query().Get("mode") == "memory" {
+		return nil, errors.New("persistent absolute file URL required")
+	}
+	return openLocation(location)
+}
+func openLocation(location *url.URL) (*Store, error) {
+	options := location.Query()
+	options.Add("_pragma", "busy_timeout(5000)")
+	options.Add("_pragma", "synchronous(FULL)")
+	options.Add("_pragma", "foreign_keys(ON)")
+	location.RawQuery = options.Encode()
+	db, err := sql.Open("sqlite", location.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS traces(id TEXT PRIMARY KEY, domain TEXT NOT NULL, ref TEXT NOT NULL, recorded_at TEXT NOT NULL, detail TEXT NOT NULL);
+	if err := enableWAL(db); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS traces(id TEXT PRIMARY KEY, domain TEXT NOT NULL, ref TEXT NOT NULL, recorded_at TEXT NOT NULL, detail TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS fault_incidents(service TEXT, kind TEXT, version TEXT, last INTEGER NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY(service,kind,version));
  CREATE TABLE IF NOT EXISTS fault_admissions(at INTEGER NOT NULL);` + evolutionSchema)
 	if err != nil {
@@ -53,6 +83,27 @@ func Open(path string) (*Store, error) {
 	}
 	return &Store{db: db}, nil
 }
+func enableWAL(db *sql.DB) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var mode string
+		err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
+		if err == nil {
+			if mode != "wal" {
+				return fmt.Errorf("lens journal mode is %q, expected WAL", mode)
+			}
+			break
+		}
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline) {
+			return fmt.Errorf("enable lens WAL: %w", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return nil
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Put(ctx context.Context, t Trace) error {
 	if err := validateTrace(t); err != nil {

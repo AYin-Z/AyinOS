@@ -72,6 +72,8 @@ def main() -> int:
         test_cmd = [go_bin, "test"]
         if not args.no_race:
             test_cmd.append("-race")
+        if env.get("AYINOS_REQUIRE_BWRAP") == "1":
+            test_cmd.append("-count=1")
         test_cmd.append("./...")
         tst = subprocess.run(test_cmd, cwd=str(mod_dir), env=env, capture_output=True, text=True)
         if tst.returncode != 0:

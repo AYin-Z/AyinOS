@@ -4,7 +4,7 @@
 
 `ayinosd` 默认在 `127.0.0.1:8780` 提供首页、`GET /api/v1/health`、`GET /api/v1/profile` 与按当前会话列出事项 ID 的 `GET /api/v1/matters`。默认构建内置占位页，`cockpit_embed` 构建嵌入 `webdist/`，仓内含可独立构建的首页。
 
-已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。主体、writer epoch、grant epoch 与有效期均由服务端确定。
+已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。服务端在 PTY 签票和兑换时核对主体、活动 lease ID、writer epoch、grant epoch 与过期时间。
 
 ```json
 {"endpoint":"stream","matter_id":"m","run_id":"r","purpose":"events"}
@@ -12,7 +12,7 @@
 
 签发与握手都需要匹配配置的 `Origin` 和 `Sec-Fetch-Site: same-origin`。返回的 `ticket` 可在 30 秒内用于一次 `GET /api/v1/stream?ticket=...` 或对应的 `GET /api/v1/runs/{id}/pty?ticket=...` WebSocket 升级。当前骨架返回 101 后发送正常关闭帧。装配层使用受信调度器签发的内存能力，Cockpit 读取 `__Host-ayinos`，预览读取 `__Host-ayinos-preview`；生产登录和会话签发 UI 待接入。
 
-逐 Run 预览使用 `<run_id>.preview.localhost`，监听 `127.0.0.1:8781`。经会话及 Run 校验后，GET/HEAD 资源请求通过 `<data-dir>/run/previews/<run_id>.sock` 发往对应 Worker。代理仅转发资源所需的 Accept 头，响应按白名单重建。私有响应及其错误页附带逐 Run CSP、no-referrer 和 same-origin CORP，Worker 正文按纯文本返回。
+每次签发预览能力时分配独立的 `<preview_id>.preview.localhost`，监听 `127.0.0.1:8781`。经会话及 Run 校验后，GET/HEAD 资源请求通过 `<data-dir>/run/previews/<run_id>.sock` 发往对应 Worker。升秩或撤权取消在途请求，后续私有预览需重新签发源与凭据。发送每块响应前复核 grant epoch 与 Run 秩。代理仅转发资源所需的 Accept 头，响应按白名单重建。私有响应及其错误页附带逐 Run CSP、no-referrer 和 same-origin CORP，Worker 正文按纯文本返回。
 
 ## 离线业务状态页
 

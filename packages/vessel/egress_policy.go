@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -31,9 +33,10 @@ var (
 )
 
 type providerPolicy struct {
-	host          string
-	local         bool
-	MaxEgressRank EgressRank
+	host           string
+	local          bool
+	kind, endpoint string
+	MaxEgressRank  EgressRank
 }
 
 // EgressPolicy is immutable after validation.
@@ -201,10 +204,15 @@ func parseProvider(f map[string]string) (providerPolicy, error) {
 	if len(r) != 1 || r[0] < '0' || r[0] > '3' {
 		return providerPolicy{}, errPolicy
 	}
-	p := providerPolicy{MaxEgressRank: EgressRank(r[0] - '0'), host: f["tls_sni_pin"]}
+	p := providerPolicy{kind: f["kind"], endpoint: f["endpoint"], MaxEgressRank: EgressRank(r[0] - '0'), host: f["tls_sni_pin"]}
 	switch f["kind"] {
 	case "local_loopback":
-		if len(f) != 2 {
+		u, err := url.Parse(f["endpoint"])
+		if err != nil || len(f) != 3 || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || f["endpoint"] != "http://"+u.Host {
+			return providerPolicy{}, errPolicy
+		}
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 {
 			return providerPolicy{}, errPolicy
 		}
 		p.local = true

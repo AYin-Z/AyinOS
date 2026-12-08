@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 type EgressRank int
@@ -93,6 +94,8 @@ func (k *Kernel) GrantSpace(ctx context.Context, g SpaceGrant) error {
 }
 
 func (k *Kernel) RevokeGrant(ctx context.Context, key GrantKey) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error {
 		var epoch int64
 		err := tx.QueryRowContext(ctx, `UPDATE iam_meta SET grant_epoch=grant_epoch+1 WHERE singleton=1 RETURNING grant_epoch`).Scan(&epoch)
@@ -152,14 +155,29 @@ func requireGrant(ctx context.Context, tx *sql.Tx, key GrantKey, rank EgressRank
 	return nil
 }
 
-// WithGrantEpoch serializes delivery with grant changes, including their cleanup
-// fences. The visitor must be bounded and must not call back into the kernel.
+// WithGrantEpoch keeps authority stable during bounded delivery. The SQLite
+// writer only reads the epoch and completes its transaction before the visit.
 func (k *Kernel) WithGrantEpoch(ctx context.Context, visit func(int64) error) error {
-	return k.submit(ctx, func(tx *sql.Tx) error {
-		var epoch int64
-		if err := tx.QueryRowContext(ctx, "SELECT grant_epoch FROM iam_meta WHERE singleton=1").Scan(&epoch); err != nil {
-			return err
+	if !k.delivery.TryRLock() {
+		wait, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for !k.delivery.TryRLock() {
+			select {
+			case <-wait.Done():
+				return wait.Err()
+			case <-tick.C:
+			}
 		}
-		return visit(epoch)
+	}
+	defer k.delivery.RUnlock()
+	var epoch int64
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT grant_epoch FROM iam_meta WHERE singleton=1").Scan(&epoch)
 	})
+	if err != nil {
+		return err
+	}
+	return visit(epoch)
 }

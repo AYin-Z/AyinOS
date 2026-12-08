@@ -113,6 +113,8 @@ func (k *Kernel) GetRun(ctx context.Context, id string) (RunSnapshot, error) {
 }
 
 func (k *Kernel) FinishRun(ctx context.Context, id, outcome string) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
 		return ErrTransition
 	}
@@ -126,6 +128,8 @@ func (k *Kernel) FinishRun(ctx context.Context, id, outcome string) error {
 // PromoteRunTaint raises the floor for inputs already bound to the run's space.
 // Use RecordRunInput before delivering bytes from another space.
 func (k *Kernel) PromoteRunTaint(ctx context.Context, run string, rank EgressRank) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error { return k.promote(ctx, tx, run, rank) })
 }
 
@@ -133,13 +137,19 @@ func (k *Kernel) promote(ctx context.Context, tx *sql.Tx, run string, rank Egres
 	if !rank.valid() {
 		return ErrTransition
 	}
-	return changed(tx.ExecContext(ctx, `UPDATE v2_runs SET taint_egress_rank=max(taint_egress_rank,?),updated_at=?
+	err := changed(tx.ExecContext(ctx, `UPDATE v2_runs SET taint_egress_rank=max(taint_egress_rank,?),updated_at=?
 	 WHERE id=? AND state='running' AND ?<=(SELECT max_egress_rank FROM matters WHERE id=matter_id)`, rank, k.timestamp(), run, rank))
+	if err == nil && rank > 0 && k.beforePromotion != nil {
+		return k.beforePromotion(ctx, run, rank)
+	}
+	return err
 }
 
 // RecordRunInput is called by the trusted delivery layer under its delivery
 // fence before exposing any input. Space provenance survives caller restarts.
 func (k *Kernel) RecordRunInput(ctx context.Context, run, space string, rank EgressRank) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error {
 		if err := requireGrant(ctx, tx, GrantKey{"run:" + run, space, "read_full"}, rank); err != nil {
 			return err
@@ -153,6 +163,8 @@ func (k *Kernel) RecordRunInput(ctx context.Context, run, space string, rank Egr
 }
 
 func (k *Kernel) CreateStep(ctx context.Context, s Step) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	if len(s.Metadata) == 0 {
 		s.Metadata = json.RawMessage("{}")
 	}
@@ -168,6 +180,8 @@ func (k *Kernel) CreateStep(ctx context.Context, s Step) error {
 
 // InheritStepMount promotes the entire run before its step can see the mount.
 func (k *Kernel) InheritStepMount(ctx context.Context, step string, rank EgressRank) (EgressRank, error) {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	var inherited EgressRank
 	err := k.submit(ctx, func(tx *sql.Tx) error {
 		var run string
@@ -175,6 +189,40 @@ func (k *Kernel) InheritStepMount(ctx context.Context, step string, rank EgressR
 			return err
 		}
 		if err := k.promote(ctx, tx, run, rank); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, "SELECT taint_egress_rank FROM v2_runs WHERE id=?", run).Scan(&inherited)
+	})
+	return inherited, err
+}
+
+// AdmitMount binds the trusted mount manifest to the current dispatch attempt.
+func (k *Kernel) AdmitMount(ctx context.Context, step, run, lease, space string, epoch int64, rank EgressRank) (EgressRank, error) {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
+	var inherited EgressRank
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		now, err := k.runtime.BootElapsed()
+		if err != nil {
+			return err
+		}
+		var valid bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id
+   WHERE s.id=? AND s.run_id=? AND s.status='leased' AND l.id=? AND l.state='reserved' AND l.kind='subprocess'
+   AND l.boot_id=? AND l.owner_instance_id=? AND l.expires_mono_ns>?)`, step, run, lease, k.bootID, k.instanceID, int64(now)).Scan(&valid); err != nil {
+			return err
+		}
+		d, err := evaluateGrant(ctx, tx, GrantKey{"run:" + run, space, "read_full"}, rank)
+		if err != nil {
+			return err
+		}
+		if !valid || !d.Allowed || d.GrantEpoch != epoch {
+			return ErrAccessDenied
+		}
+		if err := k.promote(ctx, tx, run, rank); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO run_input_spaces VALUES(?,?) ON CONFLICT DO NOTHING", run, space); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, "SELECT taint_egress_rank FROM v2_runs WHERE id=?", run).Scan(&inherited)

@@ -21,6 +21,8 @@ const mcpVersion = "2025-06-18"
 type ToolResult struct {
 	Text, SpaceID string
 	EgressRank    EgressRank
+	// WithActive holds the source-version fence while deliver runs.
+	WithActive func(context.Context, int, func() error) error
 }
 
 type MCPTool struct {
@@ -77,7 +79,7 @@ type rpcReply struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-func (g *MCPGateway) dispatch(ctx context.Context, scope TokenScope, req rpcRequest) (any, *rpcError) {
+func (g *MCPGateway) dispatch(ctx context.Context, scope TokenScope, req rpcRequest, matched *ToolResult) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		return map[string]any{"protocolVersion": mcpVersion, "capabilities": map[string]any{"tools": struct{}{}}, "serverInfo": map[string]string{"name": "ayin-vessel", "version": "0.2"}}, nil
@@ -121,6 +123,7 @@ func (g *MCPGateway) dispatch(ctx context.Context, scope TokenScope, req rpcRequ
 		if err != nil || !allowed || !out.EgressRank.valid() || out.EgressRank > cap || out.EgressRank > scope.DestClearance {
 			return nil, &rpcError{-32001, "tool result withheld"}
 		}
+		*matched = out
 		return map[string]any{"content": []map[string]string{{"type": "text", "text": out.Text}}}, nil
 	default:
 		return nil, &rpcError{-32601, "method not found"}
@@ -158,6 +161,7 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
+	var matched ToolResult
 	var req rpcRequest
 	reply := rpcReply{Version: "2.0"}
 	status := http.StatusOK
@@ -179,7 +183,7 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithDeadline(r.Context(), scope.ExpiresAt)
 		defer cancel()
-		reply.Result, reply.Error = g.dispatch(ctx, scope, req)
+		reply.Result, reply.Error = g.dispatch(ctx, scope, req, &matched)
 	}
 	body, err := json.Marshal(reply)
 	if err != nil {
@@ -189,25 +193,40 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// One buffered block. No result, raw tool error or partial JSON is sent
 	// while the adapter runs. Keep a stalled client from pinning the IAM fence.
 	started := false
-	err = g.tokens.WithScope(r.Context(), jti, func(TokenScope) error {
-		rc := http.NewResponseController(w)
-		deadline := time.Now().Add(100 * time.Millisecond)
-		if scope.ExpiresAt.Before(deadline) {
-			deadline = scope.ExpiresAt
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	err = g.tokens.WithScope(ctx, jti, func(live TokenScope) error {
+		cap, ok := live.AllowedSpaces[matched.SpaceID]
+		clearance := min(cap, live.DestClearance)
+		if matched.SpaceID != "" && (!ok || matched.EgressRank > clearance) {
+			return errUnauthorized
 		}
-		if err := rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return err
+		write := func() error {
+			if ctx.Err() != nil || !time.Now().Before(live.ExpiresAt) {
+				return errUnauthorized
+			}
+			rc := http.NewResponseController(w)
+			deadline := time.Now().Add(100 * time.Millisecond)
+			if live.ExpiresAt.Before(deadline) {
+				deadline = live.ExpiresAt
+			}
+			if err := rc.SetWriteDeadline(deadline); err != nil {
+				return err
+			}
+			w.Header().Set("Content-Type", "application/json")
+			started = true
+			w.WriteHeader(status)
+			if status != http.StatusAccepted {
+				if _, err := w.Write(body); err != nil {
+					return err
+				}
+			}
+			return rc.Flush()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		started = true
-		w.WriteHeader(status)
-		if status == http.StatusAccepted {
-			return nil
+		if matched.WithActive != nil {
+			return matched.WithActive(ctx, int(clearance), write)
 		}
-		if _, err := w.Write(body); err != nil {
-			return err
-		}
-		return rc.Flush()
+		return write()
 	})
 	if err != nil && !started {
 		w.WriteHeader(http.StatusUnauthorized)

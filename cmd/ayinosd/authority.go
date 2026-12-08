@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"ayinos/axis"
@@ -18,19 +21,41 @@ import (
 
 // Axis and S1 call in opposite directions. Both pointers are set during
 // assembly before any listener starts or any step can be dispatched.
-type sandboxFence struct{ sandbox *vessel.S1Sandbox }
+type sandboxFence struct {
+	sandbox *vessel.S1Sandbox
+	app     *application
+}
 
-func (f *sandboxFence) BeforeRevoke(context.Context, axis.GrantKey, int64) error {
+func (f *sandboxFence) BeforeRevoke(ctx context.Context, key axis.GrantKey, epoch int64) error {
 	if f.sandbox == nil {
 		return errors.New("sandbox fence unavailable")
 	}
-	return f.sandbox.RevokeAdmitted()
+	f.app.previews.invalidate("", 0)
+	return f.sandbox.RevokeEpoch(epoch)
+}
+
+func (f *sandboxFence) promote(ctx context.Context, run string, rank axis.EgressRank) error {
+	f.app.previews.invalidate(run, rank)
+	return f.sandbox.Promote(run, vessel.EgressRank(rank))
+}
+
+func (a *application) withRunRank(ctx context.Context, id string, visit func(vessel.EgressRank) error) error {
+	return a.kernel.WithGrantEpoch(ctx, func(int64) error {
+		run, err := a.kernel.GetRun(ctx, id)
+		if err != nil || run.State != "running" {
+			return axis.ErrAccessDenied
+		}
+		return visit(vessel.EgressRank(run.TaintEgressRank))
+	})
 }
 
 type mountRecorder struct{ kernel *axis.Kernel }
 
-func (m mountRecorder) InheritMountTaint(ctx context.Context, id string, rank vessel.EgressRank) (vessel.EgressRank, error) {
-	high, err := m.kernel.InheritStepMount(ctx, id, axis.EgressRank(rank))
+func (m mountRecorder) InheritMountTaint(ctx context.Context, step vessel.S1Step, rank vessel.EgressRank) (vessel.EgressRank, error) {
+	if step.Egress != nil && (m.kernel.Profile() == axis.ProfileDemo || m.kernel.Profile() == axis.ProfilePrivateBench) {
+		return 0, axis.ErrAccessDenied
+	}
+	high, err := m.kernel.AdmitMount(ctx, step.ID, step.RunID, step.LeaseID, step.SpaceID, step.GrantEpoch, axis.EgressRank(rank))
 	return vessel.EgressRank(high), err
 }
 
@@ -47,7 +72,14 @@ func (a *application) issueToken(ctx context.Context, provider string, scope ves
 		if scope.GrantEpoch != epoch {
 			return axis.ErrAccessDenied
 		}
-		var err error
+		run, err := a.kernel.GetRun(ctx, scope.RunID)
+		if err != nil || run.State != "running" || run.MatterID != scope.MatterID || vessel.EgressRank(run.TaintEgressRank) > scope.DestClearance {
+			return axis.ErrAccessDenied
+		}
+		if _, ok := scope.AllowedTools["preview"]; ok {
+			scope.PreviewID = "p-" + strings.ToLower(rand.Text())
+			scope.PreviewRank = vessel.EgressRank(run.TaintEgressRank)
+		}
 		token, err = a.tokens.Issue(scope)
 		return err
 	})
@@ -92,13 +124,17 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 		return vessel.ToolResult{}, err
 	}
 	type hit struct {
-		EventID string `json:"event_id"`
-		Text    string `json:"text"`
+		strata.VersionRef
+		Text string `json:"text"`
 	}
 	hits := make([]hit, 0, len(records))
 	result := vessel.ToolResult{SpaceID: args.Space}
+	refs := make([]strata.VersionRef, 0, len(records))
 	for _, row := range records {
-		hits = append(hits, hit{row.Envelope.EventID, row.Text})
+		e := row.Envelope
+		ref := strata.VersionRef{SpaceID: e.SpaceID, EventID: e.EventID, SourceKey: e.Source.Key, Version: e.Source.Version}
+		refs = append(refs, ref)
+		hits = append(hits, hit{ref, row.Text})
 		result.EgressRank = max(result.EgressRank, vessel.EgressRank(row.Envelope.EgressRank))
 	}
 	if len(hits) > 0 {
@@ -109,6 +145,15 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 		}
 	}
 	body, err := json.Marshal(hits)
+	result.WithActive = func(ctx context.Context, clearance int, send func() error) error {
+		// MCP invokes this inside the Axis delivery fence. A later input
+		// may have raised this run above the destination of the captured token.
+		run, err := a.kernel.GetRun(ctx, scope.RunID)
+		if err != nil || run.State != "running" || run.TaintEgressRank > axis.EgressRank(scope.DestClearance) {
+			return axis.ErrAccessDenied
+		}
+		return a.user.WithActiveVersions(ctx, refs, clearance, send)
+	}
 	result.Text = string(body)
 	return result, err
 }
@@ -152,25 +197,76 @@ func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.T
 	if err != nil || run.MatterID != s.MatterID || run.State != "running" || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
 		return web.TicketIdentity{}, axis.ErrAccessDenied
 	}
+	if target.Endpoint == "pty" {
+		if err := a.kernel.CheckRunWriter(r.Context(), s.RunID, s.StepID, s.Subject, s.LeaseID, s.WriterEpoch); err != nil {
+			return web.TicketIdentity{}, err
+		}
+		return web.TicketIdentity{Subject: s.Subject, WriterEpoch: s.WriterEpoch, LeaseID: s.LeaseID, GrantEpoch: s.GrantEpoch}, nil
+	}
 	return web.TicketIdentity{Subject: s.Subject, WriterEpoch: run.WriterEpoch, GrantEpoch: s.GrantEpoch}, nil
 }
 
 func (a *application) preview(r *http.Request, id string) (web.PreviewRun, error) {
-	s, err := a.session(r, "__Host-ayinos-preview", "preview")
-	if err != nil || s.RunID != id {
-		return web.PreviewRun{}, axis.ErrAccessDenied
+	cookie, err := r.Cookie("__Host-ayinos-preview")
+	if err != nil {
+		return web.PreviewRun{}, err
 	}
-	run, err := a.kernel.GetRun(r.Context(), id)
-	if err != nil || run.State != "running" || run.MatterID != s.MatterID || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
-		return web.PreviewRun{}, axis.ErrAccessDenied
+	var preview web.PreviewRun
+	check := func(ctx context.Context, visit func(vessel.TokenScope) error) error {
+		return a.tokens.WithScope(ctx, cookie.Value, func(s vessel.TokenScope) error {
+			if _, ok := s.AllowedTools["preview"]; !ok || !filepath.IsLocal(s.RunID) || filepath.Base(s.RunID) != s.RunID || id != s.PreviewID {
+				return axis.ErrAccessDenied
+			}
+			run, err := a.kernel.GetRun(ctx, s.RunID)
+			if err != nil || run.State != "running" || run.MatterID != s.MatterID || vessel.EgressRank(run.TaintEgressRank) != s.PreviewRank || s.PreviewRank > s.DestClearance {
+				return axis.ErrAccessDenied
+			}
+			return visit(s)
+		})
 	}
-	// id is one validated DNS label. Routes never take a URL from the worker
-	// or browser. The dispatcher owns the per-run Unix socket directory.
-	socket := filepath.Join(a.runDir, "previews", id+".sock")
-	return web.PreviewRun{Private: run.TaintEgressRank > axis.T2Shareable, Transport: &http.Transport{
-		DisableKeepAlives: true, ResponseHeaderTimeout: 5 * time.Second,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	err = check(r.Context(), func(s vessel.TokenScope) error {
+		ctx, cancel := context.WithDeadline(r.Context(), s.ExpiresAt)
+		preview.Context = ctx
+		preview.Release = a.previews.track(s, cancel)
+		preview.Private = s.PreviewRank > vessel.T2Shareable
+		socket := filepath.Join(a.runDir, "previews", s.RunID+".sock")
+		preview.Transport = &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 5 * time.Second, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-		},
-	}}, nil
+		}}
+		preview.Deliver = func(send func() error) error { return check(ctx, func(vessel.TokenScope) error { return send() }) }
+		return nil
+	})
+	return preview, err
+}
+
+type previewRequest struct {
+	run    string
+	rank   axis.EgressRank
+	cancel context.CancelFunc
+}
+type previewRequests struct {
+	mu     sync.Mutex
+	active map[*previewRequest]bool
+}
+
+func (p *previewRequests) track(s vessel.TokenScope, cancel context.CancelFunc) func() {
+	entry := &previewRequest{s.RunID, axis.EgressRank(s.PreviewRank), cancel}
+	p.mu.Lock()
+	if p.active == nil {
+		p.active = make(map[*previewRequest]bool)
+	}
+	p.active[entry] = true
+	p.mu.Unlock()
+	return func() { p.mu.Lock(); defer p.mu.Unlock(); delete(p.active, entry); cancel() }
+}
+
+func (p *previewRequests) invalidate(run string, rank axis.EgressRank) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for entry := range p.active {
+		if run == "" || (entry.run == run && entry.rank < rank) {
+			entry.cancel()
+			delete(p.active, entry)
+		}
+	}
 }

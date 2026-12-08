@@ -54,6 +54,8 @@ func (k *Kernel) writeBlackboard(ctx context.Context, actor Identity, b Blackboa
 			return ErrAccessDenied
 		}
 	}
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error {
 		var matterSpace string
 		var cap EgressRank

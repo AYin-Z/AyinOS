@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,13 +36,15 @@ func TestRingZeroPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewSentinel(p, "prod", nil)
+	rankState := T0TrustedAPI
+	ranks := func(_ context.Context, _ string, visit func(EgressRank) error) error { return visit(rankState) }
+	s, err := NewSentinel(p, "prod", nil, ranks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for provider, url := range map[string]string{"deepseek-official": "https://api.deepseek.com/v1", "bailian-official": "https://dashscope.aliyuncs.com/v1"} {
 		for rank := T2Shareable; rank <= T0LocalOnly; rank++ {
-			if ok := s.AuthorizeDestination(provider, url, rank) == nil; ok != (rank <= T0TrustedAPI) {
+			if ok := s.authorizeDestination(provider, url, rank) == nil; ok != (rank <= T0TrustedAPI) {
 				t.Fatalf("%s rank %d: allowed=%t", provider, rank, ok)
 			}
 		}
@@ -48,26 +52,26 @@ func TestRingZeroPolicy(t *testing.T) {
 	for id := range p.providers {
 		for rank := T2Shareable; rank <= T0LocalOnly; rank++ {
 			for _, host := range []string{"memos.memtensor.cn", "relay.example.org", "arbitrary.example.org"} {
-				if s.AuthorizeDestination(id, "https://"+host, rank) == nil {
+				if s.authorizeDestination(id, "https://"+host, rank) == nil {
 					t.Fatalf("allowed %s -> %s at %d", id, host, rank)
 				}
 			}
 		}
 	}
 	for _, target := range []string{"http://api.deepseek.com", "https://api.deepseek.com:444", "https://user@api.deepseek.com", "https://api.deepseek.com.example.org", "https://api.deepſeek.com", "https://api.deepseek.com@other.example", "//api.deepseek.com"} {
-		if s.AuthorizeDestination("deepseek-official", target, T2Shareable) == nil {
+		if s.authorizeDestination("deepseek-official", target, T2Shareable) == nil {
 			t.Errorf("allowed %s", target)
 		}
 	}
-	if s.ValidateHotSwap(T0TrustedAPI, "anthropic-official") == nil || s.ValidateHotSwap(T0TrustedAPI, "deepseek-official") != nil ||
-		s.ValidateHotSwap(-1, "local-gpu") == nil || s.ValidateHotSwap(0, "unknown") == nil {
+	if s.ValidateHotSwap(t.Context(), "run", "anthropic-official") == nil || s.ValidateHotSwap(t.Context(), "run", "deepseek-official") != nil ||
+		s.checkRank(-1, "local-gpu") == nil || s.checkRank(0, "unknown") == nil {
 		t.Fatal("incorrect hot-swap decision")
 	}
-	if s.AuthorizeDestination("local-gpu", "http://127.0.0.1:18101", T0LocalOnly) != nil {
+	if s.authorizeDestination("local-gpu", "http://127.0.0.1:8086", T0LocalOnly) != nil {
 		t.Fatal("expected local GPU")
 	}
 	before := httptest.NewRequest("GET", "https://api.deepseek.com/v1", nil)
-	check := s.CheckRedirect("deepseek-official", 2)
+	check := s.Client("run", "deepseek-official", 2).CheckRedirect
 	for _, target := range []string{"http://api.deepseek.com/v2", "https://api.anthropic.com/v2"} {
 		if check(httptest.NewRequest("GET", target, nil), []*http.Request{before}) == nil {
 			t.Fatal("followed unsafe redirect")
@@ -76,11 +80,11 @@ func TestRingZeroPolicy(t *testing.T) {
 	if check(httptest.NewRequest("GET", "https://api.deepseek.com/v2", nil), []*http.Request{before}) != nil {
 		t.Fatal("blocked same-origin redirect")
 	}
-	if _, err := NewSentinel(p, "prod", rejectingMiddleware{}); err == nil {
+	if _, err := NewSentinel(p, "prod", rejectingMiddleware{}, ranks); err == nil {
 		t.Fatal("prod accepted hook")
 	}
-	eval, err := NewSentinel(p, "eval", rejectingMiddleware{})
-	if err != nil || eval.AuthorizeDestination("deepseek-official", before.URL.String(), 2) == nil {
+	eval, err := NewSentinel(p, "eval", rejectingMiddleware{}, ranks)
+	if err != nil || eval.authorizeDestination("deepseek-official", before.URL.String(), 2) == nil {
 		t.Fatal("eval hook ignored")
 	}
 }
@@ -140,12 +144,17 @@ func issue(t *testing.T, r *TokenRegistry, run string) ScopedToken {
 func rpc(method, params string) string {
 	return `{"jsonrpc":"2.0","id":7,"method":"` + method + `","params":` + params + `}`
 }
+
+type deadlineRecorder struct{ *httptest.ResponseRecorder }
+
+func (deadlineRecorder) SetWriteDeadline(time.Time) error { return nil }
+
 func request(handler http.Handler, jti, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+jti)
 	req.Header.Set("X-Dest-Clearance", "3")
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
+	handler.ServeHTTP(deadlineRecorder{w}, req)
 	return w
 }
 
@@ -155,7 +164,7 @@ func TestMCPPermissions(t *testing.T) {
 	epoch := &testEpoch{epoch: 1}
 	reg := NewTokenRegistry(epoch)
 	token := issue(t, reg, "run")
-	result := ToolResult{"private-value", "project:test", 1}
+	result := ToolResult{"private-value", "project:test", 1, nil}
 	var calls int
 	tool := MCPTool{Call: func(ctx context.Context, s TokenScope, args json.RawMessage) (ToolResult, error) {
 		calls++
@@ -178,7 +187,7 @@ func TestMCPPermissions(t *testing.T) {
 	if !strings.Contains(w.Body.String(), result.Text) {
 		t.Fatal("in-scope result missing")
 	}
-	for _, out := range []ToolResult{{"blocked-payload", "project:test", 2}, {"blocked-payload", "other", 0}, {"blocked-payload", "", -1}} {
+	for _, out := range []ToolResult{{"blocked-payload", "project:test", 2, nil}, {"blocked-payload", "other", 0, nil}, {"blocked-payload", "", -1, nil}} {
 		result = out
 		w = request(g, token.JTI, rpc("tools/call", callRead))
 		if w.Code != 200 || strings.Contains(w.Body.String(), out.Text) || strings.Contains(w.Body.String(), `"result":`) {
@@ -214,7 +223,7 @@ func TestMCPRechecksBufferedBytes(t *testing.T) {
 			g, err := NewMCPGateway(r, map[string]MCPTool{"read": {Call: func(context.Context, TokenScope, json.RawMessage) (ToolResult, error) {
 				close(start)
 				<-release
-				return ToolResult{"buffered-secret", "project:test", 1}, nil
+				return ToolResult{"buffered-secret", "project:test", 1, nil}, nil
 			}}})
 			if err != nil {
 				t.Fatal(err)
@@ -293,7 +302,7 @@ func TestMCPTransports(t *testing.T) {
 
 type epochTaint struct{ rank EgressRank }
 
-func (e epochTaint) InheritMountTaint(_ context.Context, _ string, r EgressRank) (EgressRank, error) {
+func (e epochTaint) InheritMountTaint(_ context.Context, _ S1Step, r EgressRank) (EgressRank, error) {
 	return max(r, e.rank), nil
 }
 
@@ -347,6 +356,9 @@ func requireUserNS(t *testing.T) {
 		return
 	}
 	if strings.Contains(string(output), "No permissions to create a new namespace") || strings.Contains(string(output), "Creating new namespace failed: Operation not permitted") {
+		if os.Getenv("AYINOS_REQUIRE_BWRAP") == "1" {
+			t.Fatalf("required Bubblewrap unavailable: %s", output)
+		}
 		t.Skipf("unprivileged Bubblewrap user namespace unavailable: %s", output)
 	}
 	t.Fatalf("unexpected bwrap probe failure: %v: %s", err, output)
@@ -443,8 +455,43 @@ else:
 	if reached.Load() {
 		t.Fatal("sandbox reached host TCP listener")
 	}
-	if err := s.RevokeAndTerminate(step.ID); err != nil {
+	fd, err := net.Dial("unix", filepath.Join(h.process.dir, "mcp.sock"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer fd.Close()
+	// Stop the revoker immediately before the snapshot; a different step
+	// concurrently presents an otherwise valid old manifest.
+	s.mu.Lock()
+	revoked := make(chan error, 1)
+	go func() { revoked <- s.RevokeEpoch(1) }()
+	for s.admission.TryRLock() {
+		s.admission.RUnlock()
+		runtime.Gosched()
+	}
+	stale := step
+	stale.ID = "concurrent"
+	attempt := make(chan error, 1)
+	go func() { _, err := s.Start(ctx, stale); attempt <- err }()
+	s.mu.Unlock()
+	if err := <-revoked; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-attempt; err == nil {
+		t.Fatal("admitted stale epoch")
+	}
+	if err := fd.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if n, err := fd.Read(one[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("open step FD after revoke: %d %v", n, err)
+	}
+	s.mu.Lock()
+	survivors := len(s.active) + len(s.admitting)
+	s.mu.Unlock()
+	if survivors != 0 {
+		t.Fatalf("%d surviving attempts", survivors)
 	}
 	if h.Wait() == nil {
 		t.Fatal("expected terminated process")
@@ -487,12 +534,12 @@ type execFake struct{ ops []BrokerOperation }
 
 func (e *execFake) ExecuteExternal(_ context.Context, op BrokerOperation) (ToolResult, error) {
 	e.ops = append(e.ops, op)
-	return ToolResult{"ok", "project:test", 1}, nil
+	return ToolResult{"ok", "project:test", 1, nil}, nil
 }
 
 func TestExternalProdBroker(t *testing.T) {
 	target := ExternalTarget{ID: "site", Host: "prod.example", Port: 443, AssetDomain: "external_prod", Version: "v7",
-		ReadCredentialRef: "ref/read", WriteCredentialRef: "ref/write", AllowedVerbs: map[ExternalVerb]bool{ReadHealth: true, ReadLogs: true, StageArtifact: true, ApplyRelease: true}, LogStreams: map[string]bool{"api": true}}
+		ReadCredentialRef: "ref/read", WriteCredentialRef: "ref/write", AllowedVerbs: map[ExternalVerb]bool{ReadHealth: true, ReadLogs: true, DeployStaticBundle: true, BatchUpsert: true}, LogStreams: map[string]bool{"api": true}, TargetDirs: map[string]bool{"/static": true}, DatasetSchemas: map[string]string{"events": "v1"}}
 	reg, err := NewTargetRegistry([]ExternalTarget{target})
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +555,7 @@ func TestExternalProdBroker(t *testing.T) {
 		{TargetID: "site", Verb: ReadHealth, Params: map[string]string{"script": "unregistered"}},
 		{TargetID: "site", Verb: ReadLogs, Params: map[string]string{"stream": "foreign", "minutes": "1", "lines": "2"}},
 		{TargetID: "site", Verb: ReadLogs, Params: map[string]string{"stream": "api", "minutes": "61", "lines": "2"}},
-		{TargetID: "site", Verb: ApplyRelease, Params: map[string]string{"command": "unregistered"}},
+		{TargetID: "site", Verb: BatchUpsert, Params: map[string]string{"command": "unregistered"}},
 	} {
 		if _, err := b.Execute(t.Context(), req); err == nil {
 			t.Fatalf("accepted %#v", req)
@@ -526,15 +573,27 @@ func TestExternalProdBroker(t *testing.T) {
 			t.Fatal("incorrect read identity")
 		}
 	}
-	for _, verb := range []ExternalVerb{StageArtifact, ApplyRelease} {
+	for _, verb := range []ExternalVerb{DeployStaticBundle, BatchUpsert} {
 		req := ExternalRequest{TargetID: "site", Verb: verb, ArtifactSHA256: fmt.Sprintf("%x", sha256.Sum256(data)), RollbackRev: "rev-old", ApprovalID: "approval", AssetDomain: "personal"}
+		if verb == DeployStaticBundle {
+			req.Params = map[string]string{"release_id": "release", "target_dir": "/static"}
+		} else {
+			req.Params = map[string]string{"dataset_id": "events", "schema_version": "v1", "batch_id": "batch"}
+		}
 		digest, err := reg.ActionDigest(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf(`site|%s|{"target_version":"v7","host":"prod.example","port":443}|%s|rev-old`, verb, req.ArtifactSHA256))))
-		if digest != want {
-			t.Fatalf("digest %s, want %s", digest, want)
+		driftParam := req
+		driftParam.Params = maps.Clone(req.Params)
+		if verb == DeployStaticBundle {
+			driftParam.Params["release_id"] = "next"
+		} else {
+			driftParam.Params["batch_id"] = "next"
+		}
+		other, err := reg.ActionDigest(driftParam)
+		if err != nil || other == digest {
+			t.Fatal("typed action parameters missing from digest")
 		}
 		valid := L2Receipt{ApprovalID: req.ApprovalID, Level: 2, HumanSubject: "owner", ActionDigest: digest, ExpiresAt: time.Now().Add(time.Minute)}
 		before := len(executor.ops)
@@ -574,8 +633,8 @@ func TestExternalProdBroker(t *testing.T) {
 
 type recordingMount func(context.Context, string, EgressRank) (EgressRank, error)
 
-func (r recordingMount) InheritMountTaint(ctx context.Context, id string, rank EgressRank) (EgressRank, error) {
-	return r(ctx, id, rank)
+func (r recordingMount) InheritMountTaint(ctx context.Context, step S1Step, rank EgressRank) (EgressRank, error) {
+	return r(ctx, step.ID, rank)
 }
 
 func TestRevokeDuringMountReservation(t *testing.T) {
@@ -620,7 +679,7 @@ func TestMCPStepBindingAndExpiry(t *testing.T) {
 		r.Header.Set("MCP-Protocol-Version", version)
 		r = r.WithContext(context.WithValue(r.Context(), socketStepKey{}, step))
 		w := httptest.NewRecorder()
-		g.ServeHTTP(w, r)
+		g.ServeHTTP(deadlineRecorder{w}, r)
 		return w
 	}
 	if send("step", mcpVersion).Code != 200 || send("elsewhere", mcpVersion).Code != 401 || send("step", "unknown").Code != 400 {
@@ -634,7 +693,7 @@ func TestMCPStepBindingAndExpiry(t *testing.T) {
 	// Simulate expiry between dispatch and final authorization deterministically.
 	tool := MCPTool{Call: func(ctx context.Context, _ TokenScope, _ json.RawMessage) (ToolResult, error) {
 		<-ctx.Done()
-		return ToolResult{"expired payload", "project:test", 0}, nil
+		return ToolResult{"expired payload", "project:test", 0, nil}, nil
 	}}
 	g, err = NewMCPGateway(reg, map[string]MCPTool{"read": tool})
 	if err != nil {
@@ -658,5 +717,66 @@ func TestExternalRequestRejectsUnknownFields(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"target_id":"site","verb":"read_health","asset_domain":"personal"}`), &req); err != nil || req.TargetID != "site" || req.Verb != ReadHealth {
 		t.Fatal("valid broker input rejected")
+	}
+}
+
+func TestMCPRequiresDeadline(t *testing.T) {
+	reg := NewTokenRegistry(&testEpoch{epoch: 1})
+	token := issue(t, reg, "run")
+	g, err := NewMCPGateway(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/mcp", strings.NewReader(rpc("ping", "{}")))
+	r.Header.Set("Authorization", "Bearer "+token.JTI)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 401 || w.Body.Len() != 0 {
+		t.Fatal("writer without deadline received response")
+	}
+}
+
+func TestSentinelProfileAndRank(t *testing.T) {
+	p, err := LoadEgressPolicy(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rank := T2Shareable
+	read := func(_ context.Context, run string, visit func(EgressRank) error) error {
+		if run != "r" {
+			return errDestination
+		}
+		return visit(rank)
+	}
+	for _, profile := range []string{"demo", "private-bench", "prod"} {
+		s, err := NewSentinel(p, profile, nil, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"local-gpu", "deepseek-official", "anthropic-official"} {
+			allowed := profile != "demo" && (profile != "private-bench" || id != "anthropic-official")
+			if ok := s.ValidateHotSwap(t.Context(), "r", id) == nil; ok != allowed {
+				t.Fatalf("%s %s: %v", profile, id, ok)
+			}
+		}
+		if s.authorizeDestination("local-gpu", "http://127.0.0.1:8087", 0) == nil || s.authorizeDestination("local-gpu", "https://127.0.0.1:8086", 0) == nil {
+			t.Fatal("unregistered GPU origin")
+		}
+	}
+	s, err := NewSentinel(p, "prod", nil, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := s.Client("r", "deepseek-official", 0)
+	rank = T0LocalOnly
+	if s.ValidateHotSwap(t.Context(), "r", "deepseek-official") == nil {
+		t.Fatal("hot-swap ignored promotion")
+	}
+	req, err := http.NewRequestWithContext(t.Context(), "GET", "https://api.deepseek.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(req); !errors.Is(err, errDestination) {
+		t.Fatalf("send ignored promotion: %v", err)
 	}
 }

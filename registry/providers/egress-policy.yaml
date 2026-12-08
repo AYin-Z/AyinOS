@@ -13,6 +13,7 @@ providers:
   local-gpu:
     max_egress_rank: 3
     kind: local_loopback
+    endpoint: http://127.0.0.1:8086
   deepseek-official:
     endpoint: https://api.deepseek.com
     tls_sni_pin: api.deepseek.com

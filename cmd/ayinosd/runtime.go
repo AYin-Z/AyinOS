@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"ayinos/axis"
@@ -24,6 +25,7 @@ type application struct {
 	tokens               *vessel.TokenRegistry
 	sentinel             *vessel.Sentinel
 	sandbox              *vessel.S1Sandbox
+	previews             previewRequests
 	runDir               string
 	cockpit, previewHTTP net.Listener
 	servers              []*http.Server
@@ -57,29 +59,41 @@ func start(c config) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	storeDir := c.dir
+	if c.profile == axis.ProfilePrivateBench {
+		// Isolate archive, CAS and telemetry while preserving the launcher socket path.
+		dir, err := os.MkdirTemp("", "ayinos-private-bench-")
+		if err != nil {
+			return nil, err
+		}
+		storeDir = dir
+	}
 	a := &application{runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 3)}
+	if c.profile == axis.ProfilePrivateBench {
+		a.closeStores = append(a.closeStores, func() error { return os.RemoveAll(storeDir) })
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, a.close())
 		}
 	}()
-	a.sentinel, err = vessel.NewSentinel(policy, string(c.profile), nil)
+	a.sentinel, err = vessel.NewSentinel(policy, string(c.profile), nil, a.withRunRank)
 	if err != nil {
 		return nil, err
 	}
-	fence := &sandboxFence{}
-	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Profile: c.profile, DataDir: c.dir, RevocationFence: fence})
+	fence := &sandboxFence{app: a}
+	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
 	if err != nil {
 		return nil, err
 	}
 	a.closeStores = append(a.closeStores, a.kernel.Close)
 	var system *strata.Store
-	a.user, system, err = strata.OpenDual(c.dir)
+	a.user, system, err = strata.OpenDual(storeDir)
 	if err != nil {
 		return nil, err
 	}
 	a.closeStores = append(a.closeStores, a.user.Close, system.Close)
-	traces, err := lens.Open(filepath.Join(c.dir, "lens.db"))
+	traces, err := lens.Open(filepath.Join(storeDir, "lens.db"))
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +138,11 @@ func start(c config) (_ *application, err error) {
 	}
 	a.listeners = append(a.listeners, a.previewHTTP)
 	socket := filepath.Join(a.runDir, "mcp.sock")
+	if c.profile == axis.ProfileProd {
+		if err := removeStaleSocket(socket); err != nil {
+			return nil, err
+		}
+	}
 	uds, err := net.Listen("unix", socket)
 	if err != nil {
 		return nil, err
@@ -174,4 +193,34 @@ func (a *application) close() error {
 		err = errors.Join(err, a.closeStores[i]())
 	}
 	return err
+}
+
+// Called under the exclusive instance lock in the private run directory.
+func removeStaleSocket(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode()&os.ModeSocket == 0 || st.Uid != uint32(os.Geteuid()) {
+		return errors.New("unexpected MCP socket owner or type")
+	}
+	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+	if err == nil {
+		return errors.Join(errors.New("MCP listener active"), conn.Close())
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, current) {
+		return errors.New("MCP socket replaced")
+	}
+	return os.Remove(path)
 }

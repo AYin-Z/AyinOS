@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -99,5 +100,28 @@ func TestLegacyTraceRemainsReadable(t *testing.T) {
 	got, err := s.Get(ctx, want.ID)
 	if err != nil || got != want {
 		t.Fatalf("legacy trace = %+v, error = %v", got, err)
+	}
+}
+
+func TestLiteralQuestionMarkPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tenant?mode=memory")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "lens.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.db.SetMaxIdleConns(0)
+	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "synchronous": "2", "foreign_keys": "1"} {
+		var got string
+		if err := store.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s=%q: %v", pragma, got, err)
+		}
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
 	}
 }

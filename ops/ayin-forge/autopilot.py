@@ -24,6 +24,17 @@ from worker import (DEFAULT_WORKTREE_ROOT, cleanup_worktree, dispatch_worker, is
 PROTECTED_PATHS = (
     "registry/providers/egress-policy.yaml",
     "packages/axis",
+    "cmd/ayinosd/authority.go",
+    "cmd/ayinosd/runtime.go",
+    "packages/vessel/token.go",
+    "packages/vessel/mcp_gateway.go",
+    "packages/vessel/sandbox.go",
+    "packages/strata/delivery.go",
+    "packages/strata/revocations.go",
+    "packages/strata/strata.go",
+    "packages/strata/v2.go",
+    "packages/web/preview_v2.go",
+    "packages/vessel/extprod_broker.go",
     "packages/vessel/egress_policy.go",
     "packages/vessel/sentinel.go",
     "ring0/ayin-link",
@@ -449,12 +460,7 @@ def verify_and_integrate_intent(
                             raise IntegrationRejected("Integration has no changes or exceeds intent scope")
                         _require_sanitized(tree, paths)
                         protected = list(PROTECTED_PATHS)
-                        approved = item["approved_candidate_sha"] == candidate
-                        if not approved and any(in_scope(path, protected) for path in paths):
-                            store.await_approval(iid, item["revision"], candidate, baseline)
-                            return False, "Candidate awaits protected-path approval", "", paths
-                        # Tidy runs against the staged tree. Recheck the full final index
-                        # and bind approval to the original candidate before publication.
+                        protected_candidate = any(in_scope(path, protected) for path in paths)
                         before_tree = _text(_git(tree, "write-tree"))
                         allowed = _tidy_modules(tree, paths, env)
                         _git(tree, "add", "-A")
@@ -465,10 +471,12 @@ def verify_and_integrate_intent(
                         if not all(in_scope(path, item["scopes"]) or path in allowed for path in paths):
                             raise IntegrationRejected("Integration exceeds intent scope")
                         _require_sanitized(tree, paths)
-                        if not approved and any(in_scope(path, protected) for path in paths):
-                            store.await_approval(iid, item["revision"], candidate, baseline)
-                            return False, "Candidate awaits protected-path approval", "", paths
                         tree_sha = _text(_git(tree, "write-tree"))
+                        approved = (item["approved_candidate_sha"], item["approved_base_sha"],
+                                    item["approved_tree_sha"]) == (candidate, base, tree_sha)
+                        if (protected_candidate or any(in_scope(path, protected) for path in paths)) and not approved:
+                            store.await_approval(iid, item["revision"], candidate, baseline, base, tree_sha)
+                            return False, "Candidate awaits protected-path approval", "", paths
                         clean_title = " ".join(str(item["title"]).split())
                         merged = _commit_tree(
                             tree,

@@ -413,7 +413,7 @@ func TestLegacyDatabaseMigration(t *testing.T) {
 		if projected != "waiting_gate" || quarantine != "system:legacy" || taint != T0LocalOnly {
 			t.Fatal(projected, quarantine, taint)
 		}
-		if version != 2 || state != "running" || reserved != 50 || total != 57 || approvals != 1 {
+		if version != 3 || state != "running" || reserved != 50 || total != 57 || approvals != 1 {
 			t.Fatal(version, state, reserved, total, approvals)
 		}
 		must(t, k.Close())
@@ -504,5 +504,35 @@ func TestMigrationRollsBackOnSchemaConflict(t *testing.T) {
 	must(t, db.QueryRow("SELECT owner FROM tasks WHERE id='original'").Scan(&owner))
 	if version != 0 || partial != 0 || owner != "owner" {
 		t.Fatal(version, partial, owner)
+	}
+}
+
+func TestMountAttemptAuthorization(t *testing.T) {
+	k := testKernel(t, KernelOptions{})
+	setupRun(t, k)
+	ctx := t.Context()
+	must(t, k.CreateStep(ctx, Step{ID: "s", RunID: "r", Kind: "tool", AdapterKind: "subprocess"}))
+	l, err := k.ReserveLease(ctx, "s", "subprocess", time.Minute)
+	must(t, err)
+	key := grant(t, k, "run:r", "project:a", "read_full", 2)
+	for _, bad := range []struct {
+		lease, space string
+		epoch        int64
+		rank         EgressRank
+	}{
+		{"other", "project:a", 0, 2}, {l.ID, "unknown", 0, 2}, {l.ID, "project:a", 1, 2}, {l.ID, "project:a", 0, 3},
+	} {
+		if _, err := k.AdmitMount(ctx, "s", "r", bad.lease, bad.space, bad.epoch, bad.rank); err == nil {
+			t.Fatal("unauthorized mount", bad)
+		}
+	}
+	rank, err := k.AdmitMount(ctx, "s", "r", l.ID, "project:a", 0, 2)
+	must(t, err)
+	if rank != 2 {
+		t.Fatal(rank)
+	}
+	must(t, k.RevokeGrant(ctx, key))
+	if _, err := k.AdmitMount(ctx, "s", "r", l.ID, "project:a", 0, 0); err == nil {
+		t.Fatal("stale grant admitted")
 	}
 }

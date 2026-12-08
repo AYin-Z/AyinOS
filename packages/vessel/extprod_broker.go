@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,13 +19,13 @@ import (
 type ExternalVerb string
 
 const (
-	ReadHealth    ExternalVerb = "read_health"
-	ReadLogs      ExternalVerb = "read_logs"
-	StageArtifact ExternalVerb = "stage_artifact"
-	ApplyRelease  ExternalVerb = "apply_release"
+	ReadHealth         ExternalVerb = "read_health"
+	ReadLogs           ExternalVerb = "read_logs"
+	DeployStaticBundle ExternalVerb = "deploy_static_bundle"
+	BatchUpsert        ExternalVerb = "batch_upsert"
 )
 
-func (v ExternalVerb) write() bool { return v == StageArtifact || v == ApplyRelease }
+func (v ExternalVerb) write() bool { return v == DeployStaticBundle || v == BatchUpsert }
 func (v ExternalVerb) valid() bool { return v == ReadHealth || v == ReadLogs || v.write() }
 
 type ExternalTarget struct {
@@ -33,6 +34,8 @@ type ExternalTarget struct {
 	ReadCredentialRef, WriteCredentialRef string
 	AllowedVerbs                          map[ExternalVerb]bool
 	LogStreams                            map[string]bool
+	TargetDirs                            map[string]bool
+	DatasetSchemas                        map[string]string
 }
 
 type TargetRegistry struct{ targets map[string]ExternalTarget }
@@ -60,6 +63,18 @@ func NewTargetRegistry(targets []ExternalTarget) (*TargetRegistry, error) {
 		}
 		t.AllowedVerbs = maps.Clone(t.AllowedVerbs)
 		t.LogStreams = maps.Clone(t.LogStreams)
+		t.TargetDirs = maps.Clone(t.TargetDirs)
+		for dir := range t.TargetDirs {
+			if !path.IsAbs(dir) || path.Clean(dir) != dir || dir == "/" {
+				return nil, errExternal
+			}
+		}
+		t.DatasetSchemas = maps.Clone(t.DatasetSchemas)
+		for dataset, version := range t.DatasetSchemas {
+			if !identifier.MatchString(dataset) || !identifier.MatchString(version) {
+				return nil, errExternal
+			}
+		}
 		r.targets[t.ID] = t
 	}
 	return r, nil
@@ -95,7 +110,21 @@ type LogQuery struct {
 	Minutes, Lines int
 }
 
+type DeployParams struct {
+	ReleaseID string `json:"release_id"`
+	TargetDir string `json:"target_dir"`
+}
+type BatchParams struct {
+	DatasetID     string `json:"dataset_id"`
+	SchemaVersion string `json:"schema_version"`
+	BatchID       string `json:"batch_id"`
+}
+type WriteParams struct {
+	Deploy *DeployParams `json:"deploy,omitempty"`
+	Batch  *BatchParams  `json:"batch,omitempty"`
+}
 type BrokerOperation struct {
+	WriteParams
 	TargetID, Host, CredentialRef                         string
 	Port                                                  uint16
 	Verb                                                  ExternalVerb
@@ -140,25 +169,47 @@ var errExternal = errors.New("external operation rejected")
 // ActionDigest is also used by the host's approval UI. It binds the registry
 // version and resolved destination as well as the closed request parameters.
 func (r *TargetRegistry) ActionDigest(req ExternalRequest) (string, error) {
-	target, ok := r.targets[req.TargetID]
-	if !ok || !req.Verb.write() || !target.AllowedVerbs[req.Verb] || len(req.Params) != 0 ||
-		!identifier.MatchString(req.RollbackRev) || len(req.ArtifactSHA256) != 64 || req.ArtifactSHA256 != strings.ToLower(req.ArtifactSHA256) {
-		return "", errExternal
+	_, digest, err := r.approvedAction(req)
+	return digest, err
+}
+
+func (r *TargetRegistry) approvedAction(req ExternalRequest) (WriteParams, string, error) {
+	var params WriteParams
+	t, ok := r.targets[req.TargetID]
+	if !ok || !req.Verb.write() || !t.AllowedVerbs[req.Verb] || !identifier.MatchString(req.RollbackRev) || len(req.ArtifactSHA256) != 64 || strings.ToLower(req.ArtifactSHA256) != req.ArtifactSHA256 {
+		return params, "", errExternal
 	}
 	if _, err := hex.DecodeString(req.ArtifactSHA256); err != nil {
-		return "", errExternal
+		return params, "", errExternal
 	}
-	// Each field has a fixed type and identifiers/digests exclude '|'.
-	params, err := json.Marshal(struct {
-		Version string `json:"target_version"`
-		Host    string `json:"host"`
-		Port    uint16 `json:"port"`
-	}{target.Version, target.Host, target.Port})
+	switch req.Verb {
+	case DeployStaticBundle:
+		d := DeployParams{req.Params["release_id"], req.Params["target_dir"]}
+		if len(req.Params) != 2 || !identifier.MatchString(d.ReleaseID) || !t.TargetDirs[d.TargetDir] {
+			return params, "", errExternal
+		}
+		params.Deploy = &d
+	case BatchUpsert:
+		b := BatchParams{req.Params["dataset_id"], req.Params["schema_version"], req.Params["batch_id"]}
+		if len(req.Params) != 3 || !identifier.MatchString(b.BatchID) || b.SchemaVersion == "" || t.DatasetSchemas[b.DatasetID] != b.SchemaVersion {
+			return params, "", errExternal
+		}
+		params.Batch = &b
+	}
+	canonical, err := json.Marshal(struct {
+		TargetID string       `json:"target_id"`
+		Verb     ExternalVerb `json:"verb"`
+		Version  string       `json:"target_version"`
+		Host     string       `json:"host"`
+		Port     uint16       `json:"port"`
+		Params   WriteParams  `json:"params"`
+		Artifact string       `json:"artifact_sha256"`
+		Rollback string       `json:"rollback_rev"`
+	}{t.ID, req.Verb, t.Version, t.Host, t.Port, params, req.ArtifactSHA256, req.RollbackRev})
 	if err != nil {
-		return "", err
+		return params, "", err
 	}
-	canonical := strings.Join([]string{target.ID, string(req.Verb), string(params), req.ArtifactSHA256, req.RollbackRev}, "|")
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(canonical))), nil
+	return params, fmt.Sprintf("%x", sha256.Sum256(canonical)), nil
 }
 
 func boundedInt(s string, max int) (int, bool) {
@@ -176,7 +227,8 @@ func (b *ExternalProdBroker) Execute(ctx context.Context, req ExternalRequest) (
 	}
 	op := BrokerOperation{TargetID: t.ID, Host: t.Host, Port: t.Port, Verb: req.Verb, CredentialRef: t.ReadCredentialRef}
 	if req.Verb.write() {
-		digest, err := b.Targets.ActionDigest(req)
+		params, digest, err := b.Targets.approvedAction(req)
+		op.WriteParams = params
 		if err != nil || req.ApprovalID == "" || b.Artifacts == nil || b.Approvals == nil {
 			return ToolResult{}, errExternal
 		}

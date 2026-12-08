@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -223,9 +224,9 @@ func checkBrowserSurfaces(t *testing.T, a *application, scope vessel.TokenScope)
 		status                 int
 	}{
 		{a.cockpit.Addr().String(), a.cockpit.Addr().String(), "/api/v1/matters", `{"matters":["matter"]}`, 200},
-		{a.previewHTTP.Addr().String(), "run.preview.localhost", "/", "run preview", 200},
+		{a.previewHTTP.Addr().String(), tok.PreviewID + ".preview.localhost", "/", "run preview", 200},
 		{a.previewHTTP.Addr().String(), "other.preview.localhost", "/", "", 404},
-		{a.previewHTTP.Addr().String(), "run.preview.localhost", "/api/v1/health", "", 404},
+		{a.previewHTTP.Addr().String(), tok.PreviewID + ".preview.localhost", "/api/v1/health", "", 404},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+tc.addr+tc.path, nil)
 		requireOK(t, err)
@@ -240,8 +241,383 @@ func checkBrowserSurfaces(t *testing.T, a *application, scope vessel.TokenScope)
 		if resp.StatusCode != tc.status || (tc.body != "" && strings.TrimSpace(string(body)) != tc.body) {
 			t.Fatalf("%s%s: HTTP %d %q", tc.host, tc.path, resp.StatusCode, body)
 		}
-		if tc.host == "run.preview.localhost" && (resp.Header.Get("Set-Cookie") != "" || resp.Header.Get("Referrer-Policy") != "no-referrer") {
+		if tc.host == tok.PreviewID+".preview.localhost" && (resp.Header.Get("Set-Cookie") != "" || resp.Header.Get("Referrer-Policy") != "no-referrer") {
 			t.Fatal("preview response boundary")
 		}
 	}
+}
+
+func fixtureRun(t *testing.T) (*application, vessel.TokenScope) {
+	t.Helper()
+	c := testConfig(t, "eval")
+	a, err := start(c)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, a.close()) })
+	ctx := t.Context()
+	requireOK(t, a.kernel.CreateSpace(ctx, axis.Space{ID: "fixture", Kind: "eval", MaxEgressRank: 3}))
+	requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: "m", SpaceID: "fixture", Title: "fixture", Domain: "user.task", MaxEgressRank: 3}))
+	requireOK(t, a.kernel.CreateRun(ctx, axis.RunInput{ID: "r", MatterID: "m", Strategy: "single_agent"}))
+	requireOK(t, a.kernel.CreateStep(ctx, axis.Step{ID: "s", RunID: "r", Kind: "tool", AdapterKind: "subprocess"}))
+	for _, sub := range []string{"owner", "run:r"} {
+		requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: sub, SpaceID: "fixture", Role: "read_full"}, MaxEgressRank: 3}))
+	}
+	return a, vessel.TokenScope{Subject: "owner", MatterID: "m", RunID: "r", StepID: "s", DestClearance: 3, AllowedSpaces: map[string]vessel.EgressRank{"fixture": 3}, AllowedTools: map[string]struct{}{"strata.search": {}, "preview": {}, "cockpit.pty.write": {}}, ExpiresAt: time.Now().Add(time.Minute)}
+}
+
+func fixtureEvent(n int, rank int) strata.EnvelopeV2 {
+	const stamp = "2026-01-01T00:00:00Z"
+	return strata.EnvelopeV2{SchemaVersion: "2.0", SpaceID: "fixture", EventID: fmt.Sprintf("018f0000-0000-7000-8000-%012x", n), EventType: "env.user.note", Source: strata.Source{Instance: "fixture", Key: "source", Version: fmt.Sprint(n)}, OccurredAt: stamp, CommittedAt: stamp, ReceivedAt: stamp, EgressRank: rank, Modality: "text", Blobs: []strata.Blob{}}
+}
+
+const fixtureSearch = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strata.search","arguments":{"space_id":"fixture"}}}`
+
+func TestDeliveryVersionRace(t *testing.T) {
+	for _, op := range []string{"correct", "revoke"} {
+		t.Run(op, func(t *testing.T) {
+			a, s := fixtureRun(t)
+			ctx := t.Context()
+			token, err := a.issueToken(ctx, "local-gpu", s)
+			requireOK(t, err)
+			event := fixtureEvent(1, 2)
+			requireOK(t, a.user.PutV2(ctx, event, "withheld"))
+			queried, release := make(chan struct{}), make(chan struct{})
+			gateway, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{"strata.search": {Call: func(ctx context.Context, s vessel.TokenScope, raw json.RawMessage) (vessel.ToolResult, error) {
+				result, err := a.search(ctx, s, raw)
+				close(queried)
+				<-release
+				return result, err
+			}}})
+			requireOK(t, err)
+			server := httptest.NewServer(gateway)
+			defer server.Close()
+			req, err := http.NewRequestWithContext(ctx, "POST", server.URL, strings.NewReader(fixtureSearch))
+			requireOK(t, err)
+			req.Header.Set("Authorization", "Bearer "+token.JTI)
+			result := make(chan *http.Response, 1)
+			go func() {
+				resp, e := server.Client().Do(req)
+				if e != nil {
+					t.Error(e)
+				}
+				result <- resp
+			}()
+			<-queried
+			// A second archive handle also participates in the delivery fence.
+			dir := filepath.Dir(a.runDir)
+			other, err := strata.Open(filepath.Join(dir, "strata-user.db"), filepath.Join(dir, "cas-user"), "user")
+			requireOK(t, err)
+			if op == "correct" {
+				replacement := fixtureEvent(2, 3)
+				replacement.CorrectsVersion = "1"
+				err = other.PutV2(ctx, replacement, "replacement")
+			} else {
+				_, err = other.Revoke(ctx, event.SpaceID, event.EventID, "withdrawn")
+			}
+			close(release)
+			requireOK(t, err)
+			requireOK(t, other.Close())
+			resp := <-result
+			if resp == nil {
+				t.Fatal("missing response")
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			requireOK(t, err)
+			if (resp.StatusCode != 401 && resp.StatusCode != 409) || len(body) != 0 {
+				t.Fatalf("stale delivery %d %q", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestPreviewTransition(t *testing.T) {
+	a, scope := fixtureRun(t)
+	ctx := t.Context()
+	tok, err := a.issueToken(ctx, "local-gpu", scope)
+	requireOK(t, err)
+	began, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+	worker := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		began <- struct{}{}
+		<-r.Context().Done()
+		ended <- struct{}{}
+	}))
+	requireOK(t, worker.Listener.Close())
+	worker.Listener, err = net.Listen("unix", filepath.Join(a.runDir, "previews", "r.sock"))
+	requireOK(t, err)
+	worker.Start()
+	defer worker.Close()
+	client := http.Client{Timeout: 3 * time.Second}
+	fetch := func(token vessel.ScopedToken, id string) int {
+		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+a.previewHTTP.Addr().String(), nil)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		req.Host = id + ".preview.localhost"
+		req.AddCookie(&http.Cookie{Name: "__Host-ayinos-preview", Value: token.JTI})
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	checkCancel := func(token vessel.ScopedToken, change func() error) {
+		t.Helper()
+		done := make(chan int, 1)
+		go func() { done <- fetch(token, token.PreviewID) }()
+		select {
+		case <-began:
+		case <-time.After(time.Second):
+			t.Fatal("worker never entered")
+		}
+		requireOK(t, change())
+		select {
+		case <-ended:
+		case <-time.After(time.Second):
+			t.Fatal("worker context not canceled")
+		}
+		if status := <-done; status < 400 {
+			t.Fatalf("in-flight preview HTTP %d", status)
+		}
+	}
+	checkCancel(tok, func() error { return a.kernel.PromoteRunTaint(ctx, "r", 2) })
+	private, err := a.issueToken(ctx, "local-gpu", scope)
+	requireOK(t, err)
+	if private.PreviewID == tok.PreviewID || private.JTI == tok.JTI || fetch(tok, tok.PreviewID) != 404 || fetch(private, tok.PreviewID) != 404 || fetch(tok, private.PreviewID) != 404 {
+		t.Fatal("public preview origin or credential reused")
+	}
+	checkCancel(private, func() error {
+		return a.kernel.RevokeGrant(ctx, axis.GrantKey{PrincipalID: scope.Subject, SpaceID: "fixture", Role: "read_full"})
+	})
+}
+
+func TestPTYHandoff(t *testing.T) {
+	a, s := fixtureRun(t)
+	ctx := t.Context()
+	lease, err := a.kernel.ReserveLease(ctx, "s", "in_process", time.Minute)
+	requireOK(t, err)
+	requireOK(t, a.kernel.ActivateLease(ctx, lease.ID, nil, nil))
+	s.LeaseID = lease.ID
+	s.WriterEpoch, err = a.kernel.AssignRunWriter(ctx, "r", s.Subject, lease.ID, 1)
+	requireOK(t, err)
+	old, err := a.issueToken(ctx, "local-gpu", s)
+	requireOK(t, err)
+	mint := func(tok vessel.ScopedToken) int {
+		origin := "http://" + a.cockpit.Addr().String()
+		r, err := http.NewRequestWithContext(ctx, "POST", origin+"/api/v1/ws-ticket", strings.NewReader(`{"endpoint":"pty","matter_id":"m","run_id":"r","purpose":"pty.write"}`))
+		requireOK(t, err)
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.AddCookie(&http.Cookie{Name: "__Host-ayinos", Value: tok.JTI})
+		resp, err := http.DefaultClient.Do(r)
+		requireOK(t, err)
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if mint(old) != 200 {
+		t.Fatal("lease holder cannot mint")
+	}
+	s.WriterEpoch, err = a.kernel.AssignRunWriter(ctx, "r", "new-owner", lease.ID, s.WriterEpoch)
+	requireOK(t, err)
+	forged, err := a.issueToken(ctx, "local-gpu", s)
+	if err == nil && mint(forged) != 403 {
+		t.Fatal("old principal minted at new epoch")
+	}
+	if mint(old) != 403 {
+		t.Fatal("old session minted after handoff")
+	}
+	s.Subject = "new-owner"
+	next, err := a.issueToken(ctx, "local-gpu", s)
+	requireOK(t, err)
+	if mint(next) != 200 {
+		t.Fatal("new principal rejected")
+	}
+}
+
+func TestCrashSocketRestart(t *testing.T) {
+	if dir := os.Getenv("AYINOS_TEST_CRASH_DIR"); dir != "" {
+		c, err := parseArgs([]string{"--profile", "prod", "--data-dir", dir, "--egress-policy", "../../registry/providers/egress-policy.yaml", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
+		requireOK(t, err)
+		_, err = start(c)
+		requireOK(t, err)
+		// Exit without running daemon shutdown or listener.Close.
+		os.Exit(37)
+	}
+	c := testConfig(t, "prod")
+	child := exec.Command(os.Args[0], "-test.run=^TestCrashSocketRestart$")
+	child.Env = append(os.Environ(), "AYINOS_TEST_CRASH_DIR="+c.dir)
+	out, err := child.CombinedOutput()
+	var status *exec.ExitError
+	if !errors.As(err, &status) || status.ExitCode() != 37 {
+		t.Fatalf("crash fixture: %v: %s", err, out)
+	}
+	socket := filepath.Join(c.dir, "run", "mcp.sock")
+	info, err := os.Lstat(socket)
+	requireOK(t, err)
+	if info.Mode()&os.ModeSocket == 0 {
+		t.Fatal("missing crashed socket")
+	}
+	a, err := start(c)
+	requireOK(t, err)
+	defer a.close()
+	if err := removeStaleSocket(socket); err == nil {
+		t.Fatal("removed active listener")
+	}
+	conn, err := net.Dial("unix", socket)
+	requireOK(t, err)
+	requireOK(t, conn.Close())
+}
+
+func TestBenchIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	c := testConfig(t, "private-bench")
+	a, err := start(c)
+	requireOK(t, err)
+	ephemeral, err := filepath.Glob(filepath.Join(tmp, "ayinos-private-bench-*"))
+	requireOK(t, err)
+	if len(ephemeral) != 1 {
+		t.Fatal("missing isolated stores")
+	}
+	entries, err := os.ReadDir(c.dir)
+	requireOK(t, err)
+	if a.runDir != filepath.Join(c.dir, "run") {
+		t.Fatal("incorrect MCP socket path")
+	}
+	for _, e := range entries {
+		if e.Name() != "run" && e.Name() != "worktrees" {
+			t.Fatal("bench database in configured instance", e.Name())
+		}
+	}
+	requireOK(t, a.close())
+	if _, err := os.Stat(ephemeral[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("bench state survived")
+	}
+}
+
+func TestRunEgressPromotion(t *testing.T) {
+	probe := exec.Command("/usr/bin/bwrap", "--unshare-user", "--ro-bind", "/", "/", "--", "/usr/bin/true")
+	if out, err := probe.CombinedOutput(); err != nil {
+		if os.Getenv("AYINOS_REQUIRE_BWRAP") != "1" && (strings.Contains(string(out), "No permissions") || strings.Contains(string(out), "Operation not permitted")) {
+			t.Skip("user namespace unavailable")
+		}
+		t.Fatalf("Bubblewrap probe: %s: %v", out, err)
+	}
+	for _, rank := range []int{2, 3} {
+		t.Run(fmt.Sprint(rank), func(t *testing.T) {
+			a, s := fixtureRun(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			token, err := a.issueToken(ctx, "local-gpu", s)
+			requireOK(t, err)
+			requireOK(t, a.user.PutV2(ctx, fixtureEvent(1, rank), "classified-result"))
+			g, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{"strata.search": {Call: a.search}})
+			requireOK(t, err)
+			drained := make(chan struct{})
+			proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(200)
+				// The first response is intentionally left outstanding at promotion.
+				if _, err := w.Write([]byte("active")); err != nil {
+					return
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(a.runDir), "worktrees", "work", "active"), nil, 0600); err != nil {
+					t.Error(err)
+				}
+				<-r.Context().Done()
+				close(drained)
+			})
+			requireOK(t, os.Mkdir(filepath.Join(filepath.Dir(a.runDir), "worktrees", "work"), 0700))
+			lease, err := a.kernel.ReserveLease(ctx, "s", "subprocess", time.Minute)
+			requireOK(t, err)
+			zero := vessel.T2Shareable
+			script := `
+import socket, sys, time
+from pathlib import Path
+sys.stderr=open("/work/stderr","w")
+d=Path("/run/ayinos/steps/s")
+def connect(name):
+    c=socket.socket(socket.AF_UNIX)
+    c.settimeout(4)
+    c.connect(str(d/name))
+    return c
+flow=connect("egress.sock")
+flow.sendall(b"GET / HTTP/1.0\r\n\r\n")
+while not Path("/work/active").exists(): time.sleep(.005)
+mcp=connect("mcp.sock")
+body=sys.argv[2].encode()
+mcp.sendall(b"POST / HTTP/1.0\r\nAuthorization: Bearer "+sys.argv[1].encode()+b"\r\nContent-Length: "+str(len(body)).encode()+b"\r\n\r\n"+body)
+data=mcp.recv(4096)
+assert not (d/"egress.sock").exists()
+while flow.recv(4096): pass
+while True:
+    more=mcp.recv(4096)
+    if not more: break
+    data+=more
+assert b"classified-result" in data
+`
+			h, err := a.sandbox.Start(ctx, vessel.S1Step{ID: "s", RunID: "r", LeaseID: lease.ID, SpaceID: "fixture", GrantEpoch: s.GrantEpoch, Worktree: "work", MountMaxEgressRank: &zero, Argv: []string{"/usr/bin/python3", "-c", script, token.JTI, fixtureSearch}, Egress: proxy, MCP: g})
+			requireOK(t, err)
+			if h.Taint != zero {
+				t.Fatal("worker did not start public")
+			}
+			if err := h.Wait(); err != nil {
+				message, _ := os.ReadFile(filepath.Join(filepath.Dir(a.runDir), "worktrees", "work", "stderr"))
+				t.Fatalf("worker: %v: %s", err, message)
+			}
+			select {
+			case <-drained:
+			default:
+				t.Fatal("upstream flow still active")
+			}
+			run, err := a.kernel.GetRun(ctx, "r")
+			requireOK(t, err)
+			if int(run.TaintEgressRank) != rank {
+				t.Fatal("missing committed high rank")
+			}
+		})
+	}
+}
+
+type stalledResponse struct {
+	*httptest.ResponseRecorder
+	writing  chan struct{}
+	release  chan struct{}
+	deadline time.Time
+}
+
+func (w *stalledResponse) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *stalledResponse) Write(b []byte) (int, error) {
+	close(w.writing)
+	select {
+	case <-w.release:
+		return w.ResponseRecorder.Write(b)
+	case <-time.After(time.Until(w.deadline)):
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+func TestSlowMCPWriter(t *testing.T) {
+	a, s := fixtureRun(t)
+	ctx := t.Context()
+	token, err := a.issueToken(ctx, "local-gpu", s)
+	requireOK(t, err)
+	g, err := vessel.NewMCPGateway(a.tokens, nil)
+	requireOK(t, err)
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer "+token.JTI)
+	w := &stalledResponse{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { g.ServeHTTP(w, req); close(done) }()
+	<-w.writing
+	// An ordinary Axis transaction completes while a delivery is still blocked.
+	_, err = a.kernel.GetRun(ctx, s.RunID)
+	requireOK(t, err)
+	select {
+	case <-done:
+		t.Fatal("slow client occupied the Axis writer")
+	default:
+	}
+	close(w.release)
+	<-done
 }
