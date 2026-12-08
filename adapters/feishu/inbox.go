@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"ayinos/axis"
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 var ErrConflict = errors.New("delivery or message identity conflict")
@@ -75,8 +75,11 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "_txlock=immediate&_busy_timeout=5000&_synchronous=FULL"}
-	db, err := sql.Open("sqlite3", uri.String())
+	uri := url.URL{
+		Scheme: "file", Path: abs,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_txlock=immediate",
+	}
+	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err
 	}

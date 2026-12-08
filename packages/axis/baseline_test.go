@@ -183,7 +183,7 @@ func replay(t *testing.T, c baselineCase) {
 	l, e := Open(filepath.Join(dir, "ledger.db"))
 	must(t, e)
 	defer l.Close()
-	db, e := sql.Open("sqlite3", filepath.Join(dir, "provider.db"))
+	db, e := sql.Open("sqlite", filepath.Join(dir, "provider.db"))
 	must(t, e)
 	defer db.Close()
 	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS calls(kind TEXT,key TEXT,receipt TEXT)`)

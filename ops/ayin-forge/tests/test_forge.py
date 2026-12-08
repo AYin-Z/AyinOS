@@ -304,6 +304,22 @@ class ForgeIntegrationTests(unittest.TestCase):
                 "gate_id": "sh -c arbitrary", "scopes": ["business/a"]}]})
         self.assertEqual(self.store.get_snapshot(include_fs_scan=False)["graph_revision"], revision)
 
+    def test_ring0_paths_require_candidate_approval(self) -> None:
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        for intent_id, path, content in (
+            ("egress", "registry/providers/egress-policy.yaml", 'schema_version: "1.0"\n'),
+            ("axis", "packages/axis/guard.go", "package axis\n"),
+        ):
+            with self.subTest(path=path):
+                self.goal(intent_id, scopes=[path])
+                self.candidate(intent_id, path, content)
+                ok, reason, _, paths = self.integrate(intent_id)
+                self.assertFalse(ok)
+                self.assertEqual(reason, "Candidate awaits protected-path approval")
+                self.assertEqual(paths, [path])
+                self.assertEqual(self.store.get_intent_detail(intent_id)["status"], "awaiting_approval")
+                self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head)
+
     def test_f0_04_squash_conflict_and_reconcile_after_ref_publish(self) -> None:
         self.goal("conflict")
         run, tree = self.start_candidate("conflict")

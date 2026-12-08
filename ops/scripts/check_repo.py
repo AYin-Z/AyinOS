@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Run repository contract, redaction, local-link and documentation checks."""
+"""Run repository architecture, contract, redaction, local-link and documentation checks."""
+import ast
+from collections.abc import Iterator
 import ipaddress
 import json
 import os
@@ -15,6 +17,94 @@ try:
     import jsonschema
 except ImportError:
     sys.exit("Install jsonschema (Draft 2020-12 support) to run this gate")
+
+GO_TOKEN = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|`[^`]*`|'(?:\\.|[^'\\])*'|\w+|\S''', re.DOTALL)
+TIER_ONE_MODULES = {"axis", "strata", "lens"}
+EGRESS_POLICY = "registry/providers/egress-policy.yaml"
+
+
+def check_sqlite_driver(paths: list[Path]) -> None:
+    legacy_driver = b"github.com/mattn/go-sqlite3"
+    failures = [
+        str(path.relative_to(ROOT)) for path in paths
+        if (path.name in {"go.mod", "go.sum"} or path.suffix == ".go")
+        and legacy_driver in path.read_bytes()
+    ]
+    if failures:
+        raise ValueError(f"legacy SQLite driver in {', '.join(failures)}")
+
+
+def go_imports(source: str) -> Iterator[str]:
+    # Tokenize comments and literals first so they cannot masquerade as imports.
+    tokens = [token for token in GO_TOKEN.findall(source) if not token.startswith(("//", "/*"))]
+    for index, token in enumerate(tokens[:-1]):
+        if token != "import":
+            continue
+        start = index + 1
+        if tokens[start] == "(":
+            paths = tokens[start + 1:tokens.index(")", start + 1)]
+        else:
+            # A single import has at most one alias before its path.
+            paths = tokens[start:start + 1] if tokens[start].startswith(('"', '`')) else tokens[start + 1:start + 2]
+        for path in paths:
+            if path.startswith('`'):
+                yield path[1:-1].replace("\r", "")
+            elif path.startswith('"'):
+                yield ast.literal_eval(path)
+
+
+def check_import_boundaries(paths: list[Path]) -> None:
+    failures = []
+    for path in paths:
+        relative = path.relative_to(ROOT)
+        parts = relative.parts
+        if path.suffix != ".go" or len(parts) < 3 or parts[0] != "packages":
+            continue
+        module = parts[1]
+        if module not in TIER_ONE_MODULES and module != "vessel":
+            continue
+        with path.open(encoding="utf-8", newline="") as source:
+            for imported in go_imports(source.read()):
+                namespace, _, remainder = imported.partition("/")
+                target = remainder.split("/", 1)[0]
+                if namespace == "ayinos" and target and (
+                    (module in TIER_ONE_MODULES and target != module)
+                    or (module == "vessel" and target in {"web", "feishu"})
+                ):
+                    failures.append(f"{relative}: {module} cannot import {imported}")
+    if failures:
+        raise ValueError("\n".join(failures))
+
+
+def check_ring0_guards() -> None:
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError("Install PyYAML to check the Ring-0 egress policy") from exc
+
+    policy = yaml.safe_load((ROOT / EGRESS_POLICY).read_text(encoding="utf-8"))
+    if not isinstance(policy, dict) or policy.get("ring_classification") != "ring0_human_only":
+        raise ValueError(f"{EGRESS_POLICY} must be classified as ring0_human_only")
+    if policy.get("default_policy") != "fail_closed_deny":
+        raise ValueError(f"{EGRESS_POLICY} must deny unknown destinations by default")
+    blocked = policy.get("blocked_hosts")
+    if not isinstance(blocked, list) or any(host not in blocked for host in ("memos.memtensor.cn", "relay.*")):
+        raise ValueError(f"{EGRESS_POLICY} must block memos.memtensor.cn and relay.*")
+
+    autopilot = ROOT / "ops/ayin-forge/autopilot.py"
+    tree = ast.parse(autopilot.read_text(encoding="utf-8"), filename=str(autopilot))
+    assignments = [
+        node.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "PROTECTED_PATHS" for target in node.targets)
+    ]
+    if len(assignments) != 1:
+        raise ValueError("Forge must declare one PROTECTED_PATHS list")
+    protected = ast.literal_eval(assignments[0])
+    if not isinstance(protected, (tuple, list)) or any(not isinstance(path, str) for path in protected):
+        raise ValueError("Forge PROTECTED_PATHS must be a literal sequence of paths")
+    missing = {EGRESS_POLICY, "packages/axis", "ring0/ayin-link"}.difference(protected)
+    if missing:
+        raise ValueError(f"Forge PROTECTED_PATHS is missing {', '.join(sorted(missing))}")
 
 
 def check_schema() -> None:
@@ -109,7 +199,16 @@ def check_docs() -> None:
 
 def main() -> int:
     paths = files()
-    checks = [("schema", check_schema), ("conformance", check_conformance), ("redaction", lambda: check_redaction(paths)), ("links", lambda: check_links(paths)), ("docs", check_docs)]
+    checks = [
+        ("sqlite driver", lambda: check_sqlite_driver(paths)),
+        ("import boundaries", lambda: check_import_boundaries(paths)),
+        ("Ring-0 guards", check_ring0_guards),
+        ("schema", check_schema),
+        ("conformance", check_conformance),
+        ("redaction", lambda: check_redaction(paths)),
+        ("links", lambda: check_links(paths)),
+        ("docs", check_docs),
+    ]
     failed = False
     for name, check in checks:
         try:

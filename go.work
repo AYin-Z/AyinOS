@@ -1,0 +1,12 @@
+go 1.25.0
+
+use (
+	./adapters/feishu
+	./packages/axis
+	./packages/lens
+	./packages/strata
+	./packages/vessel
+	./packages/web
+	./tests/conformance
+	./tests/resilience
+)

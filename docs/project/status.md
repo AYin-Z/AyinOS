@@ -2,7 +2,7 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 13:44:19 +08:00
+- **最后更新**：2026-12-08 15:52:46 +08:00
 - **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
@@ -10,6 +10,13 @@
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 1A Foundation
+
+- 八个 Go 模块统一使用 `modernc.org/sqlite v1.52.0`，由根目录 [go.work](../../go.work) 装配。Axis、Strata、Lens 保持独立模块构建。Axis 启动时验证 WAL、FULL 同步、外键和 5 秒忙等待配置，并在 WAL 切换遇到 `SQLITE_BUSY` 时重试。
+- [Ring-0 出境策略](../../registry/providers/egress-policy.yaml) 已登记 4 档清关与 5 个供应商，未知目的地默认拒绝。Forge 已对策略文件、`packages/axis` 和 `ring0/ayin-link` 启用候选审批门禁。运行时 Sentinel 加载与逐次派发校验待后续交付。
+- [仓库检查](../../ops/scripts/check_repo.py) 已覆盖旧 SQLite 驱动、Go 模块导入边界与 Ring-0 守卫。
+- 离线验收通过。八个 Go 模块通过 `go mod tidy`、vet、`-race` 和 `CGO_ENABLED=0` 构建与测试，三个叶模块通过 `GOWORK=off` 构建与测试。仓库检查在普通与 `python3 -O` 模式下各通过 8 项。Forge 共 23 项，22 项通过，现役数据库迁移用例因缺少 `/tmp/ayinos-forge-live-copy.db` 跳过。
 
 ## v0.1 终局收口：Forge v0.4 升级、M6 审计整改与复审闭环（2026-12-07 21:01:00 +08:00）
 

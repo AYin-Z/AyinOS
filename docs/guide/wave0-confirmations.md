@@ -62,23 +62,23 @@
 
 - **本单仅请你批注两件事**：
   1. **近期要不要先修 `ayin-wechat` 停摆与 `MEMORY.md` 触顶**，还是直接让它们保持冻结、改为在 v0.2/v0.3 直接接入 `ayin-strata`？
-     - 你的批注：
+     - 你的批注：**后者（保持冻结，待 v0.2/v0.3 直接接入 `ayin-strata`）**（2026-12-08 已确认）
   2. **50 题私有黄金评测集**准备何时启动收集（你日常随手扔给我 50 个真实想查的回忆问题即可，我来建脱敏盲评框架）？
-     - 你的批注：
+     - 你的批注：**到时候日常收集**（2026-12-08 已确认）
 
 ---
 
-## 附：台账登记的 10 项待确认未知项（`U01–U10`，可挑认识的顺手批注）
+## 附：台账登记的 10 项待确认未知项（`U01–U10`，2026-12-08 已全部批注核销）
 
-| 编号 | 待确认问题 | 实测现状 | 你的简短批注（留空即暂维持现状） |
+| 编号 | 待确认问题 | 实测现状 | 你的简短批注（2026-12-08 锁定） |
 |---|---|---|---|
-| **U01** | `wemux` 12-03 事件与 12-07 节点心跳来自哪台设备/流程？ | worker WSS 死循环，但 PG 仍有 12-07 心跳 | |
-| **U02** | `ayinserver-status-tunnel` 是否还有 OpenAI 侧外部订阅需求？ | active 但持续 401 `expired_secret_key` | |
-| **U03** | `hermes-dashboard` (`:9119`)、`hermes-web-ui` (`:8648`)、`cloudcli` (`:3001`) 是否仍有个人书签在用？ | 7 天日志均极低或为 0 | |
-| **U04** | `ayin-paseo` 是否计划跟进上游 0.17，还是在 AyinOS v0.2 后逐步退役？ | 当前为 0.16 + 本地 monkey-patch | |
-| **U05** | `ayin-magic` 的 `phone_delivery_enabled=true`（runbook 写 disabled）是否刻意开启？ | 存在配置与 runbook 漂移 | |
-| **U06** | 宿主机未挂载的 **885.4 GiB NTFS 分区** 内是什么数据？需要保持不动吗？ | 未挂载、未扫描 | |
-| **U07** | PC1/PC2 微信与 Magic 原始媒体目前无异地副本，近期有无扩容盘/NAS 计划？ | 服务器控制盘余量 62 GiB 装不下全量媒体 | |
-| **U08** | `ayin-autoloop-hub`（99.89% 空心跳，52.3 MiB）在 Paseo 过渡期是否保留？ | 与 `ayin-paseo-host`、`restic` 导出强绑定 | |
-| **U09** | `ayin-control`（`ayin-personal-beta` 已停）是否确认不再恢复运行，仅抽原语后退役？ | 源码与 `current-release.json` 分叉 | |
-| **U10** | `/srv/apps/freevideo`（49 GiB 含 15 GiB 模型）是否移出每日 Restic 备份域？ | 当前每天随备份域扫描 | |
+| **U01** | `wemux` 12-03 事件与 12-07 节点心跳来自哪台设备/流程？ | worker WSS 死循环，但 PG 仍有 12-07 心跳 | **wemux 早就退役了，杀了吧**（纳入独立 Wave 0 运维窗口先清前置依赖再完整退役） |
+| **U02** | `ayinserver-status-tunnel` 是否还有 OpenAI 侧外部订阅需求？ | active 但持续 401 `expired_secret_key` | **这个是当时 Hermesgateway 需要暴露的**（纳入后期 Hermes 退役拆解清单） |
+| **U03** | `hermes-dashboard` (`:9119`)、`hermes-web-ui` (`:8648`)、`cloudcli` (`:3001`) 是否仍有个人书签在用？ | 7 天日志均极低或为 0 | **目前没怎么用，等后期拆解退役现有 Hermes 再说吧**（暂不动，随 Hermes 一起拆解） |
+| **U04** | `ayin-paseo` 是否计划跟进上游 0.17，还是在 AyinOS v0.2 后逐步退役？ | 当前为 0.16 + 本地 monkey-patch | **逐步退役**（保持原样作过渡期陪跑，v0.3+ 退役） |
+| **U05** | `ayin-magic` 的 `phone_delivery_enabled=true`（runbook 写 disabled）是否刻意开启？ | 存在配置与 runbook 漂移 | **我不清楚这里的具体设计**（保持现役配置只读不动，待后续审计核实） |
+| **U06** | 宿主机未挂载的 **885.4 GiB NTFS 分区**（已查明为 `/dev/nvme0n1p3`）内是什么数据？需要保持不动吗？ | 未挂载、未扫描 | **旧 win 区，可以全部格掉用作 AyinServer 空间**（待独立 Wave 0 窗口核对分区后格式化挂 `/srv/vol1`） |
+| **U07** | PC1/PC2 微信与 Magic 原始媒体目前无异地副本，近期有无扩容盘/NAS 计划？ | 服务器控制盘余量 62 GiB 装不下全量媒体 | **扩容后处理**（`/srv/vol1` 落地后经 `AyinLink` R10 渐进回填） |
+| **U08** | `ayin-autoloop-hub`（99.89% 空心跳，52.3 MiB）在 Paseo 过渡期是否保留？ | 与 `ayin-paseo-host`、`restic` 导出强绑定 | **这是旧设计的残留，目前不在实际工作**（随 Paseo 逐步退役，先解绑 Restic 导出依赖） |
+| **U09** | `ayin-control`（`ayin-personal-beta` 已停）是否确认不再恢复运行，仅抽原语后退役？ | 源码与 `current-release.json` 分叉 | **好**（确认不恢复，仅抽原语后退役） |
+| **U10** | `/srv/apps/freevideo`（49 GiB 含 15 GiB 模型）是否移出每日 Restic 备份域？ | 当前每天随备份域扫描 | **好**（纳入 Wave 0 Restic 备份策略修订窗口） |

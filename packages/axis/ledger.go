@@ -8,9 +8,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	_ "github.com/mattn/go-sqlite3"
 	"net/url"
 	"path/filepath"
+	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var ErrConflict = errors.New("IDEMPOTENCY_CONFLICT")
@@ -33,24 +36,72 @@ func Open(path string) (*Ledger, error) {
 	if err != nil {
 		return nil, err
 	}
-	location := url.URL{Scheme: "file", Path: absolute, RawQuery: "_journal_mode=WAL&_foreign_keys=on&_busy_timeout=5000&_txlock=immediate"}
-	db, err := sql.Open("sqlite3", location.String())
+	location := url.URL{
+		Scheme: "file", Path: absolute,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(ON)&_txlock=immediate",
+	}
+	db, err := sql.Open("sqlite", location.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, `CREATE TABLE IF NOT EXISTS gates (task TEXT NOT NULL, stage TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(task,stage))`, `CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, executor TEXT NOT NULL, epoch INTEGER NOT NULL, active INTEGER NOT NULL)`, `CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), old_executor TEXT NOT NULL, new_executor TEXT NOT NULL, old_epoch INTEGER NOT NULL, new_epoch INTEGER NOT NULL, phase TEXT NOT NULL, inventory TEXT NOT NULL DEFAULT '', revocation_receipt TEXT NOT NULL DEFAULT '', takeover_receipt TEXT NOT NULL DEFAULT '')`, `CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, reserved INTEGER NOT NULL)`, `CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), limit_units INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, spent INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, business_key TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, principal TEXT NOT NULL, actor_type TEXT NOT NULL, source TEXT NOT NULL, authorization TEXT NOT NULL, epoch INTEGER NOT NULL, amount INTEGER NOT NULL, policy TEXT NOT NULL, level TEXT NOT NULL, decision TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '')`} {
-		if _, err = db.Exec(q); err != nil {
-			db.Close()
-			return nil, err
-		}
+	if err := configureLedger(db); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
-	if _, err = db.Exec(controlSchema); err != nil {
-		db.Close()
-		return nil, err
+	if _, err := db.Exec(ledgerSchema + controlSchema); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	return &Ledger{db}, nil
 }
+
+func configureLedger(db *sql.DB) error {
+	// SQLite can return BUSY without using the busy handler during a WAL switch.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var mode string
+		err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode)
+		if err == nil {
+			if mode != "wal" {
+				return fmt.Errorf("ledger journal mode is %q, expected WAL", mode)
+			}
+			break
+		}
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline) {
+			return fmt.Errorf("enable ledger WAL: %w", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for _, setting := range []struct {
+		name string
+		want int
+	}{
+		{"busy_timeout", 5000},
+		{"synchronous", 2},  // FULL
+		{"foreign_keys", 1}, // ON
+	} {
+		var got int
+		if err := db.QueryRow("PRAGMA " + setting.name).Scan(&got); err != nil {
+			return fmt.Errorf("read ledger PRAGMA %s: %w", setting.name, err)
+		}
+		if got != setting.want {
+			return fmt.Errorf("ledger PRAGMA %s is %d, expected %d", setting.name, got, setting.want)
+		}
+	}
+	return nil
+}
+
+const ledgerSchema = `
+CREATE TABLE IF NOT EXISTS gates (task TEXT NOT NULL, stage TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(task,stage));
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, executor TEXT NOT NULL, epoch INTEGER NOT NULL, active INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id), old_executor TEXT NOT NULL, new_executor TEXT NOT NULL, old_epoch INTEGER NOT NULL, new_epoch INTEGER NOT NULL, phase TEXT NOT NULL, inventory TEXT NOT NULL DEFAULT '', revocation_receipt TEXT NOT NULL DEFAULT '', takeover_receipt TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), state TEXT NOT NULL, reserved INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), limit_units INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, spent INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, business_key TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, principal TEXT NOT NULL, actor_type TEXT NOT NULL, source TEXT NOT NULL, authorization TEXT NOT NULL, epoch INTEGER NOT NULL, amount INTEGER NOT NULL, policy TEXT NOT NULL, level TEXT NOT NULL, decision TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '');
+`
+
 func (l *Ledger) Close() error { return l.db.Close() }
 func (l *Ledger) InitBudget(ctx context.Context, limit int64) error {
 	if limit < 0 {

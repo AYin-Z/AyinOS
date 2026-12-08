@@ -2,14 +2,13 @@ module ayinos/web
 
 go 1.25.0
 
-require github.com/mattn/go-sqlite3 v1.14.22
-
 require (
 	ayinos/axis v0.0.0
 	ayinos/feishu v0.0.0
 	ayinos/lens v0.0.0
 	ayinos/strata v0.0.0
 	ayinos/vessel v0.0.0
+	modernc.org/sqlite v1.52.0
 )
 
 require (
@@ -22,7 +21,6 @@ require (
 	modernc.org/libc v1.72.3 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
-	modernc.org/sqlite v1.52.0 // indirect
 )
 
 replace ayinos/axis => ../axis

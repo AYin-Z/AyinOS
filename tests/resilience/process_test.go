@@ -44,9 +44,9 @@ func check(t *testing.T, err error) {
 
 func digest(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 
-func openDB(t *testing.T, driver, path string) *sql.DB {
+func openDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db := bind[*sql.DB](t)(sql.Open(driver, path))
+	db := bind[*sql.DB](t)(sql.Open("sqlite", path))
 	t.Cleanup(func() { check(t, db.Close()) })
 	return db
 }

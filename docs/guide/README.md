@@ -4,6 +4,8 @@
 > **状态基线**：`v0.1`（`M0–M6`，`main@e393b3d`，隔离环境验证通过，GPT-6.2-Astra 复审裁决 `GO`；现役生产服务零触碰）。
 > **批注入口**：所有待你裁决的事项集中在三份可直接批注的决策单中，见 [§4 批注决策单导航](#4-可批注决策单导航)。
 
+**v0.2 Sprint 1A** 已在开发工作区统一八个 Go 模块的纯 Go SQLite 驱动，并为 Ring-0 出境策略、Axis 和 AyinLink 仓内路径启用 Forge 人工审批。Sentinel 的运行时出境执行仍待落地。[项目进度](../project/status.md#v02-sprint-1a-foundation)
+
 ---
 
 ## 1. 原初 V3 设计 vs v0.1 实际落盘成熟度矩阵

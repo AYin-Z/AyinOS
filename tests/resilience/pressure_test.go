@@ -26,7 +26,7 @@ func TestPublicationInterruptedAndCorruptOriginal(t *testing.T) {
 	archive := bind[*strata.Store](t)(strata.Open(dbPath, root, "user"))
 	data := []byte(liveText)
 	id := digest(data)
-	db := openDB(t, "sqlite", dbPath)
+	db := openDB(t, dbPath)
 	// Interrupt publication after rename + fsync, at the durable receipt commit.
 	_, err := db.ExecContext(ctx, `CREATE TRIGGER interrupt_receipt BEFORE UPDATE OF receipt ON objects
 		WHEN NEW.receipt='local_durable' BEGIN SELECT RAISE(ABORT,'drill interrupted receipt'); END`)
@@ -60,7 +60,7 @@ func TestPublicationInterruptedAndCorruptOriginal(t *testing.T) {
 
 func beginLongRead(t *testing.T, ctx context.Context, path string) *sql.Tx {
 	t.Helper()
-	db := openDB(t, "sqlite", path)
+	db := openDB(t, path)
 	tx := bind[*sql.Tx](t)(db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}))
 	t.Cleanup(func() { _ = tx.Rollback() })
 	if count := countEvents(t, ctx, tx); count != 1 {

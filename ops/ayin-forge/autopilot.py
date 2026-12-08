@@ -22,8 +22,15 @@ from worker import (DEFAULT_WORKTREE_ROOT, cleanup_worktree, dispatch_worker, is
                     resolve_commit, toolchain_env, worktree_identity)
 
 PROTECTED_PATHS = (
-    "ops/ayin-forge", "docs/specs", "ops/scripts/check_repo.py", "ops/scripts/run_go_tests.py",
-    "CHANGELOG.md", "docs/project/status.md",
+    "registry/providers/egress-policy.yaml",
+    "packages/axis",
+    "ring0/ayin-link",
+    "ops/ayin-forge",
+    "docs/specs",
+    "ops/scripts/check_repo.py",
+    "ops/scripts/run_go_tests.py",
+    "CHANGELOG.md",
+    "docs/project/status.md",
 )
 
 

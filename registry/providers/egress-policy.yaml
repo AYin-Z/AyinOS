@@ -1,0 +1,39 @@
+schema_version: "1.0"
+ring_classification: ring0_human_only
+default_policy: fail_closed_deny
+
+egress_ranks:
+  0: T2_SHAREABLE
+  1: T1_OWNER_CLOUD
+  2: T0_TRUSTED_API
+  3: T0_LOCAL_ONLY
+
+# For remote providers, endpoint pins the base URL and max_egress_rank sets the clearance.
+providers:
+  local-gpu:
+    max_egress_rank: 3
+    kind: local_loopback
+  deepseek-official:
+    endpoint: https://api.deepseek.com
+    tls_sni_pin: api.deepseek.com
+    max_egress_rank: 2
+    kind: official_compliant_direct
+  bailian-official:
+    endpoint: https://dashscope.aliyuncs.com
+    tls_sni_pin: dashscope.aliyuncs.com
+    max_egress_rank: 2
+    kind: official_compliant_direct
+  openai-official:
+    endpoint: https://api.openai.com
+    tls_sni_pin: api.openai.com
+    max_egress_rank: 1
+    kind: owner_cloud
+  anthropic-official:
+    endpoint: https://api.anthropic.com
+    tls_sni_pin: api.anthropic.com
+    max_egress_rank: 1
+    kind: owner_cloud
+
+blocked_hosts:
+  - memos.memtensor.cn
+  - "relay.*"
