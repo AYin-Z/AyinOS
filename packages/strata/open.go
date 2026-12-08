@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,68 @@ import (
 )
 
 var ErrDomainMismatch = errors.New("database domain mismatch")
+
+// OpenDual opens independent user and system archives with dedicated CAS roots.
+// The caller owns both returned stores on success.
+func OpenDual(dir string) (*Store, *Store, error) {
+	if dir == "" {
+		return nil, nil, errors.New("archive directory required")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	userRoot := filepath.Join(dir, "cas-user")
+	systemRoot := filepath.Join(dir, "cas-system")
+	for _, root := range []string{userRoot, systemRoot} {
+		if err := os.MkdirAll(root, 0700); err != nil {
+			return nil, nil, err
+		}
+	}
+	userInfo, err := os.Stat(userRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	systemInfo, err := os.Stat(systemRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	if os.SameFile(userInfo, systemInfo) {
+		return nil, nil, errors.New("archive CAS roots must be distinct")
+	}
+	userPath := filepath.Join(dir, "strata-user.db")
+	systemPath := filepath.Join(dir, "strata-system.db")
+	user, err := Open(userPath, userRoot, "user")
+	if err != nil {
+		return nil, nil, fmt.Errorf("open user archive: %w", err)
+	}
+	if err := checkDistinctDatabases(userPath, systemPath); err != nil {
+		return nil, nil, errors.Join(err, user.Close())
+	}
+	system, err := Open(systemPath, systemRoot, "system")
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("open system archive: %w", err), user.Close())
+	}
+	return user, system, nil
+}
+
+func checkDistinctDatabases(userPath, systemPath string) error {
+	system, err := os.Stat(systemPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	user, err := os.Stat(userPath)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(user, system) {
+		return errors.New("archive database files must be distinct")
+	}
+	return nil
+}
 
 func Open(path, root, domain string) (*Store, error) {
 	if path == "" || path == ":memory:" || root == "" || (domain != "user" && domain != "system") {
@@ -100,7 +163,19 @@ func initialize(db *sql.DB, domain string) error {
 			failure_domain TEXT NOT NULL,
 			verified_at TEXT NOT NULL,
 			independent_from TEXT,
-			PRIMARY KEY(object_id,target_id));`); err != nil {
+			PRIMARY KEY(object_id,target_id));
+		CREATE TABLE IF NOT EXISTS revocations(
+			watermark_seq INTEGER PRIMARY KEY AUTOINCREMENT, space TEXT NOT NULL,
+			target_event_id TEXT NOT NULL, source_instance TEXT NOT NULL DEFAULT '',
+			source_key TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL
+				CHECK(stage IN ('blocked_read','online_purged','key_or_media_disposed','backup_expired')),
+			reason TEXT NOT NULL, created_at TEXT NOT NULL);
+		CREATE UNIQUE INDEX IF NOT EXISTS revocations_target ON revocations(space,target_event_id);
+		CREATE TABLE IF NOT EXISTS event_meta(
+			space TEXT NOT NULL, id TEXT NOT NULL, egress_rank INTEGER NOT NULL
+				CHECK(typeof(egress_rank)='integer' AND egress_rank IN (0,1,2,3)),
+			authority_rank INTEGER NOT NULL, corrects_version TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY(space,id));`); err != nil {
 		return err
 	}
 	if err := migrateReplicas(tx); err != nil {

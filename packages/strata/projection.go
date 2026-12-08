@@ -41,7 +41,8 @@ func (p Projection) Get(ctx context.Context, id string) (Record, error) {
 	if p.store == nil || p.space == "" {
 		return Record{}, ErrProjection
 	}
-	r, err := scan(p.store.db.QueryRowContext(ctx, "SELECT e.body,e.text FROM events e WHERE e.space=? AND e.id=?"+visible, p.space, id, p.tier()))
+	r, err := scan(p.store.db.QueryRowContext(ctx, "SELECT e.body,e.text FROM events e WHERE e.space=? AND e.id=?"+
+		legacyEnvelope+activeEvent+visible, p.space, id, p.tier()))
 	if err != nil {
 		return Record{}, ErrProjection
 	}
@@ -53,7 +54,7 @@ func (p Projection) Search(ctx context.Context, query string) ([]Record, error) 
 		return nil, ErrProjection
 	}
 	rows, err := p.store.db.QueryContext(ctx, `SELECT e.body,e.text FROM search f JOIN events e ON e.space=f.space AND e.id=f.id
- WHERE search MATCH ? AND e.space=?`+visible+" ORDER BY e.id LIMIT 100", query, p.space, p.tier())
+ WHERE search MATCH ? AND e.space=?`+legacyEnvelope+activeEvent+visible+" ORDER BY e.id LIMIT 100", query, p.space, p.tier())
 	if err != nil {
 		return nil, ErrProjection
 	}
