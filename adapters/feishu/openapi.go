@@ -20,6 +20,7 @@ import (
 const defaultBaseURL = "https://open.feishu.cn"
 
 type Config struct {
+	OwnerOpenID                               string
 	AppID, AppSecret, TenantKey, BaseURL      string
 	SurfaceMode, ChatID, SpaceID, ForgeOrigin string
 	AllowLoopbackInsecure                     bool
@@ -68,14 +69,15 @@ func LoadEnvFile(path string) (Config, error) {
 	}
 	c := Config{BaseURL: defaultBaseURL, SurfaceMode: "owner"}
 	fields := map[string]*string{
-		"FEISHU_APP_ID":       &c.AppID,
-		"FEISHU_APP_SECRET":   &c.AppSecret,
-		"FEISHU_TENANT_KEY":   &c.TenantKey,
-		"FEISHU_BASE_URL":     &c.BaseURL,
-		"FEISHU_SURFACE_MODE": &c.SurfaceMode,
-		"FEISHU_CHAT_ID":      &c.ChatID,
-		"FEISHU_SPACE_ID":     &c.SpaceID,
-		"FEISHU_FORGE_ORIGIN": &c.ForgeOrigin,
+		"FEISHU_OWNER_OPEN_ID": &c.OwnerOpenID,
+		"FEISHU_APP_ID":        &c.AppID,
+		"FEISHU_APP_SECRET":    &c.AppSecret,
+		"FEISHU_TENANT_KEY":    &c.TenantKey,
+		"FEISHU_BASE_URL":      &c.BaseURL,
+		"FEISHU_SURFACE_MODE":  &c.SurfaceMode,
+		"FEISHU_CHAT_ID":       &c.ChatID,
+		"FEISHU_SPACE_ID":      &c.SpaceID,
+		"FEISHU_FORGE_ORIGIN":  &c.ForgeOrigin,
 	}
 	s := bufio.NewScanner(f)
 	for s.Scan() {

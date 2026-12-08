@@ -91,6 +91,7 @@ func (s *Store) PutV2(ctx context.Context, e EnvelopeV2, text string) error {
 // egress rank. An empty space list yields no records. An empty Query selects
 // active records without FTS matching.
 type QueryFilter struct {
+	EventID       string
 	SpaceIDs      []string
 	MaxEgressRank int
 	Query         string
@@ -134,6 +135,10 @@ func (s *Reader) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV
 	}
 	statement += ` WHERE e.space IN (SELECT value FROM json_each(?)) AND coalesce(m.egress_rank,?)<=?
 		AND (m.id IS NOT NULL OR json_extract(CAST(e.body AS TEXT),'$.schema_version')='1.0')` + activeEvent
+	if filter.EventID != "" {
+		statement += " AND e.id=?"
+		args = append(args, filter.EventID)
+	}
 	if filter.Query != "" {
 		statement += ` AND search MATCH ?`
 		args = append(args, filter.Query)

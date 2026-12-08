@@ -11,11 +11,14 @@ import (
 	"syscall"
 
 	"ayinos/axis"
+	"ayinos/feishu"
 	"ayinos/vessel"
 	"ayinos/web"
 )
 
 type config struct {
+	feishuEnv, evolutionLogDir         string
+	feishuConfig                       *feishu.Config
 	offlineHarness                     string
 	repositoryFile                     string
 	profile                            axis.InstanceProfile
@@ -38,6 +41,8 @@ func parseArgs(args []string) (config, error) {
 	flags.StringVar(&c.previewListen, "preview-listen", "127.0.0.1:8781", "Preview loopback address")
 	flags.StringVar(&c.snapshotDir, "snapshot-dir", "", "frozen Strata snapshot directory for private-bench")
 	flags.StringVar(&c.cassette, "cassette", "", "offline synthetic response fixture for demo")
+	flags.StringVar(&c.feishuEnv, "feishu-env", "", "private Feishu app configuration")
+	flags.StringVar(&c.evolutionLogDir, "evolution-log-dir", "", "private Ring-2 audit directory (default <data-dir>/evolution-logs)")
 	if err := flags.Parse(args); err != nil {
 		return c, err
 	}
@@ -56,6 +61,9 @@ func parseArgs(args []string) (config, error) {
 		c.policy = filepath.Join(c.registryDir, "providers", "egress-policy.yaml")
 	}
 	c.profile = axis.InstanceProfile(*profile)
+	if c.feishuEnv != "" && (c.profile == axis.ProfileDemo || c.profile == axis.ProfilePrivateBench) {
+		return c, errors.New("Feishu unavailable in offline profile")
+	}
 	return c, nil
 }
 

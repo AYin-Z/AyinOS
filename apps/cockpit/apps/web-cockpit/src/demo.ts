@@ -21,8 +21,8 @@ export const demoNodes: RunNode[] = [
 
 function entry(id: string, kind: string, summary: string, producer = ""): BlackboardEntry {
   return {
-    RefID: id, MatterID: "matter-demo-console", ProducerRunID: producer, Kind: kind, SpaceID: "project:cockpit",
-    EgressRank: 0, Summary: summary, ContentURI: "", ContentSHA256: "", SupersedesRef: "", SourceRefs: null,
+    ref_id: id, matter_id: "matter-demo-console", producer_run_id: producer, kind: kind, space_id: "project:cockpit",
+    egress_rank: 0, summary: summary, content_uri: "", content_sha256: "", supersedes_ref: "", source_refs: null,
   };
 }
 

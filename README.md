@@ -41,6 +41,7 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 
 | 时间 | 阶段 | 真实落地的探索与积木 |
 |---|---|---|
+| **2026.12.08** | **v0.2 Sprint 3C 端到端集成** | 已在隔离实例验证嵌入式 Cockpit 的实时事件与撤权、飞书长连接卡片审批和 Ring-2 策略晋级及回滚。[验收与部署边界](docs/project/status.md#v02-sprint-3c-integration) |
 | **2026.12.08** | **v0.2 Sprint 1C 本地装配** | `ayinosd` 已装配 Axis、Strata 双库、Lens 和 Vessel。Cockpit 与逐 Run 预览分别绑定回环端口 8780、8781，`ayinos` 可检查实例配置与健康。运行边界见[项目进度](docs/project/status.md#v02-sprint-1c-assembly)。 |
 | **2026.05** | **萌芽与个人助手初探** | 在 `ayin-server` 部署 Hermes Agent、飞书/微信/QQ 通道、各类独立技能与早期多端桥接，开始高频用 IM 驱动个人 AI 处理日常琐事。 |
 | **2026.08 – 10** | **记忆、多 Agent 与全机秩序化** | 引入 MemOS 记忆栈与 Wemux 多 Agent 协作；`10.15` 落地 `AyinServer` 全机文件系统拓扑 SOP（`/srv/ops`）及每日 Restic + 夸克异地加密备份；开展记忆腐烂系统性排查（`hermes-memory-rot-test`）。 |

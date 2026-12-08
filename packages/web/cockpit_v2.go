@@ -34,6 +34,7 @@ func (t TicketTarget) valid() bool {
 }
 
 type TicketIdentity struct {
+	ExpiresAt                 time.Time
 	Subject, LeaseID, Session string
 	WriterEpoch, GrantEpoch   int64
 }
@@ -57,6 +58,8 @@ type CockpitConfig struct {
 	Authority       CockpitAuthority
 	PTYInputSink    PTYInputSink
 	Orchestration   http.Handler
+	Stream          *StreamHub
+	DeliverEvent    func(context.Context, PTYTicket, func() error) error
 	VisibleMatters  func(*http.Request) ([]string, error)
 }
 
@@ -84,8 +87,17 @@ func NewCockpit(config CockpitConfig) http.Handler {
 		writeJSON(w, map[string]string{"profile": config.Profile})
 	})
 	mux.HandleFunc("GET /api/v1/matters", func(w http.ResponseWriter, r *http.Request) {
-		if config.VisibleMatters == nil {
+		legacyGET := r.Method == http.MethodGet && len(r.Header.Values("Origin")) == 0 && len(r.Header.Values("Sec-Fetch-Site")) == 0 && c.originHost(r)
+		if !legacyGET && !c.sameOriginGET(r) {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if config.VisibleMatters == nil {
+			if config.Orchestration == nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			config.Orchestration.ServeHTTP(w, r)
 			return
 		}
 		matters, err := config.VisibleMatters(r)
@@ -96,7 +108,7 @@ func NewCockpit(config CockpitConfig) http.Handler {
 		writeJSON(w, map[string][]string{"matters": matters})
 	})
 	registerOrchestration(mux, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !c.sameOrigin(r) || config.Orchestration == nil {
+		if config.Orchestration == nil || !(c.sameOrigin(r) || r.Method == http.MethodGet && c.sameOriginGET(r)) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -112,10 +124,16 @@ func NewCockpit(config CockpitConfig) http.Handler {
 func LocalCockpit(h http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	registerOrchestration(mux, h)
+	mux.Handle("POST /api/v1/runs/{id}/approval-intents", h)
+	mux.Handle("POST /api/v1/matters/{id}/evaluate-ring2", h)
 	return mux
 }
 func registerOrchestration(mux *http.ServeMux, h http.Handler) {
-	for _, pattern := range []string{"GET /api/v1/envoys", "GET /api/v1/matters/{id}/blackboard", "POST /api/v1/runs", "POST /api/v1/matters/adopt", "POST /api/v1/runs/{id}/attach", "POST /api/v1/runs/{id}/handoff", "POST /api/v1/runs/{id}/cancel"} {
+	for _, pattern := range []string{"GET /api/v1/matters/{id}/tree", "GET /api/v1/approvals", "POST /api/v1/approvals/{id}/decide",
+		"GET /api/v1/evolutions/daily-digest", "POST /api/v1/evolutions/{id}/rollback",
+		"GET /api/v1/previews", "POST /api/v1/runs/{id}/preview/decide", "GET /api/v1/lens/summary",
+		"GET /api/v1/assets/nodes", "GET /api/v1/runs/{id}/trace", "GET /api/v1/strata/provenance/{id}",
+		"GET /api/v1/envoys", "GET /api/v1/matters/{id}/blackboard", "POST /api/v1/runs", "POST /api/v1/matters/adopt", "POST /api/v1/runs/{id}/attach", "POST /api/v1/runs/{id}/handoff", "POST /api/v1/runs/{id}/cancel"} {
 		mux.Handle(pattern, h)
 	}
 }
@@ -133,10 +151,18 @@ func exactHeader(h http.Header, key, value string) bool {
 	return len(values) == 1 && values[0] == value
 }
 
-func (c *cockpit) sameOrigin(r *http.Request) bool {
+func (c *cockpit) originHost(r *http.Request) bool {
 	origin, err := url.Parse(c.config.Origin)
-	return err == nil && origin.Host != "" && r.Host == origin.Host &&
-		exactHeader(r.Header, "Origin", c.config.Origin) && exactHeader(r.Header, "Sec-Fetch-Site", "same-origin")
+	return err == nil && origin.Host != "" && r.Host == origin.Host
+}
+
+func (c *cockpit) sameOriginGET(r *http.Request) bool {
+	return r.Method == http.MethodGet && c.originHost(r) && exactHeader(r.Header, "Sec-Fetch-Site", "same-origin") &&
+		(len(r.Header.Values("Origin")) == 0 || exactHeader(r.Header, "Origin", c.config.Origin))
+}
+
+func (c *cockpit) sameOrigin(r *http.Request) bool {
+	return c.originHost(r) && exactHeader(r.Header, "Origin", c.config.Origin) && exactHeader(r.Header, "Sec-Fetch-Site", "same-origin")
 }
 
 func (c *cockpit) issue(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +219,10 @@ func websocketKey(r *http.Request) (string, bool) {
 }
 
 func (c *cockpit) handshake(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("id") == "" && len(r.Header.Values("Upgrade")) == 0 && strings.Contains(strings.Join(r.Header.Values("Accept"), ","), "text/event-stream") {
+		c.serveSSE(w, r)
+		return
+	}
 	if r.Method != http.MethodGet || !c.sameOrigin(r) || c.config.Authorize == nil {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -237,6 +267,12 @@ func (c *cockpit) handshake(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	var events <-chan StreamEvent
+	if endpoint == "stream" && c.config.Stream != nil {
+		ch, stop := c.config.Stream.Subscribe(t.TicketTarget)
+		defer stop()
+		events = ch
+	}
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -257,7 +293,67 @@ func (c *cockpit) handshake(w http.ResponseWriter, r *http.Request) {
 		c.servePTY(r.Context(), conn, rw.Reader, PTYTicket{t.TicketTarget, t.TicketIdentity})
 		return
 	}
-	sendControl(conn, wsClose, closeCode(1000))
+	if c.config.Stream == nil {
+		sendControl(conn, wsClose, closeCode(1000))
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	// A disconnected peer must release an idle subscription too.
+	controls := make(chan streamControl)
+	go func() {
+		defer cancel()
+		for {
+			op, p, _, failure, e := readPTYFrame(rw.Reader)
+			if e != nil {
+				return
+			}
+			if failure != 0 {
+				op, p = wsClose, closeCode(failure)
+			} else {
+				switch op {
+				case wsPong:
+					continue
+				case wsPing:
+					op = wsPong
+				case wsClose:
+					p = closeReply(p)
+				default:
+					op, p = wsClose, closeCode(1008)
+				}
+			}
+			select {
+			case controls <- streamControl{op, p}:
+			case <-ctx.Done():
+				return
+			}
+			if op == wsClose {
+				return
+			}
+		}
+	}()
+	err = c.stream(r.WithContext(ctx), PTYTicket{t.TicketTarget, t.TicketIdentity}, events, controls, func(op byte, p []byte) error {
+		if op != wsText {
+			return sendControl(conn, op, p)
+		}
+		if err := conn.SetWriteDeadline(t.writeDeadline()); err != nil {
+			return err
+		}
+		header := []byte{0x81}
+		switch {
+		case len(p) < 126:
+			header = append(header, byte(len(p)))
+		case len(p) <= 65535:
+			header = binary.BigEndian.AppendUint16(append(header, 126), uint16(len(p)))
+		default:
+			header = binary.BigEndian.AppendUint64(append(header, 127), uint64(len(p)))
+		}
+		_, err := conn.Write(append(header, p...))
+		return err
+	}, nil)
+	if err != nil {
+		sendControl(conn, wsClose, closeCode(1008))
+	}
 }
 
 func singleParam(q url.Values, key, expected string) bool {
@@ -429,4 +525,147 @@ func (c *cockpit) servePTY(ctx context.Context, conn net.Conn, r io.Reader, t PT
 			fragment, pending = 0, nil
 		}
 	}
+}
+
+type StreamEvent struct {
+	Type     string `json:"type"`
+	MatterID string `json:"matter_id"`
+	RunID    string `json:"run_id"`
+	StepID   string `json:"step_id,omitempty"`
+	Delta    string `json:"delta,omitempty"`
+	State    string `json:"state,omitempty"`
+}
+
+// Slow consumers reconnect and refresh their projections. Never block a kernel
+// transition on a browser or silently deliver an incomplete delta sequence.
+type StreamHub struct {
+	mu   sync.Mutex
+	subs map[chan StreamEvent]TicketTarget
+}
+
+func (h *StreamHub) Subscribe(t TicketTarget) (<-chan StreamEvent, func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.subs == nil {
+		h.subs = make(map[chan StreamEvent]TicketTarget)
+	}
+	ch := make(chan StreamEvent, 32)
+	h.subs[ch] = t
+	return ch, func() { h.mu.Lock(); defer h.mu.Unlock(); delete(h.subs, ch) }
+}
+func (h *StreamHub) Publish(e StreamEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch, t := range h.subs {
+		if t.MatterID != e.MatterID || t.RunID != e.RunID {
+			continue
+		}
+		select {
+		case ch <- e:
+		default:
+			delete(h.subs, ch)
+			close(ch)
+		}
+	}
+}
+
+type streamControl struct {
+	op      byte
+	payload []byte
+}
+
+func (c *cockpit) stream(r *http.Request, t PTYTicket, events <-chan StreamEvent, controls <-chan streamControl, send func(byte, []byte) error, open func() error) error {
+	visit := func(write func() error) error {
+		if c.config.DeliverEvent != nil {
+			return c.config.DeliverEvent(r.Context(), t, write)
+		}
+		id, err := c.config.Authorize(r, t.TicketTarget)
+		if err != nil || id != t.TicketIdentity {
+			return fmt.Errorf("stream authorization changed")
+		}
+		return write()
+	}
+	if open != nil {
+		if err := visit(open); err != nil {
+			return err
+		}
+	}
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return nil
+		case ctrl := <-controls:
+			if err := send(ctrl.op, ctrl.payload); err != nil || ctrl.op == wsClose {
+				return err
+			}
+		case <-tick.C:
+			if err := visit(func() error { return nil }); err != nil {
+				return err
+			}
+		case event, ok := <-events:
+			if !ok {
+				return fmt.Errorf("stream overflow")
+			}
+			p, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			if err := visit(func() error { return send(wsText, p) }); err != nil {
+				return err
+			}
+		}
+	}
+}
+func (c *cockpit) serveSSE(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	t := TicketTarget{"stream", q.Get("matter_id"), q.Get("run_id"), "events"}
+	if c.config.Stream == nil || c.config.Authorize == nil || !c.sameOriginGET(r) || !t.valid() || !singleParam(q, "matter_id", t.MatterID) || !singleParam(q, "run_id", t.RunID) {
+		w.WriteHeader(403)
+		return
+	}
+	id, err := c.config.Authorize(r, t)
+	if err != nil || id.Subject == "" || id.WriterEpoch < 1 {
+		w.WriteHeader(403)
+		return
+	}
+	rc := http.NewResponseController(w)
+	opened := false
+	events, stop := c.config.Stream.Subscribe(t)
+	defer stop()
+	err = c.stream(r, PTYTicket{t, id}, events, nil, func(_ byte, p []byte) error {
+		if err := rc.SetWriteDeadline(id.writeDeadline()); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", p); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		return rc.SetWriteDeadline(time.Time{})
+	}, func() error {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := rc.SetWriteDeadline(id.writeDeadline()); err != nil {
+			return err
+		}
+		opened = true
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		return rc.SetWriteDeadline(time.Time{})
+	})
+	if err != nil && !opened {
+		w.WriteHeader(403)
+	}
+}
+
+func (id TicketIdentity) writeDeadline() time.Time {
+	deadline := time.Now().Add(time.Second)
+	if !id.ExpiresAt.IsZero() && id.ExpiresAt.Before(deadline) {
+		return id.ExpiresAt
+	}
+	return deadline
 }

@@ -2,14 +2,21 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 18:41:39 +08:00
-- **当前阶段**：v0.2 Sprint 2C 本地装配完成。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 19:39:10 +08:00
+- **当前阶段**：v0.2 Sprint 3C 本地集成完成。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 3C Integration
+
+- 浏览器可直接在回环 Cockpit 读取事项树、黑板、L2 审批、进化日报、预览、Lens、节点、运行轨迹和 Strata 来源。WS 与 SSE 在每帧刷新前检查会话、当前输入空间和授权代次，空闲连接每 100 ms 复核。撤权时 WS 以 1008 关闭。普通页面 GET 可省略 Origin。生产会话签发及独立 HTTPS 预览域仍需宿主装配。[接口与构建](../../packages/web/README.md)
+- 飞书长连接按租户、App、群、空间与 thread 绑定事项。显式主人身份可使用已登记的 owner 授权，其他发件人需独立 SpaceACL。回环 WS 和 OpenAPI 实验验证 500 ms 内 ACK、CardKit 分段更新、绑定实际卡片的 L2 决策及负反馈入 Lens。真实租户接入待部署验证。[守护进程装配](../../cmd/ayinosd/feishu_bridge.go)
+- Ring-2 试点使用真实策略路由、冻结契约及模型样本。策略指针和可重放收据在 cockpit.db 同事务提交，按序投影至 Axis 黑板、Lens 和六段 Markdown。晋级后手动回滚保留两份审计，同一假设连续回滚会延长冷却期。Ring-0 候选仅公开已清关摘要与 HTTPS Forge 链接。[控制器](../../cmd/ayinosd/rsi.go)
+- 本轮验证覆盖九模块 vet/race、真实 Bubblewrap、三个叶模块独立 race、嵌入构建、Chromium 读取实时审批、三种静态二进制、仓库双模式检查及 Forge 全套测试。测试进程及数据库位于隔离目录。资产视图当前仅报告本机 daemon。[端到端用例](../../cmd/ayinosd/sprint3_e2e_test.go)
 
 ## v0.2 Sprint 2C Assembly
 

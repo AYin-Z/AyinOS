@@ -100,6 +100,9 @@ func (a *application) issueToken(ctx context.Context, provider string, scope ves
 			scope.PreviewRank = vessel.EgressRank(run.TaintEgressRank)
 		}
 		token, err = a.tokens.Issue(scope)
+		if err == nil && token.PreviewID != "" {
+			a.previews.register(token)
+		}
 		return err
 	})
 	return token, err
@@ -195,18 +198,6 @@ func (a *application) session(r *http.Request, cookie, permission string) (vesse
 	return scope, err
 }
 
-func (a *application) visibleMatters(r *http.Request) ([]string, error) {
-	s, err := a.session(r, "__Host-ayinos", "cockpit.matters")
-	if err != nil {
-		return nil, err
-	}
-	run, err := a.kernel.GetRun(r.Context(), s.RunID)
-	if err != nil || run.MatterID != s.MatterID {
-		return nil, axis.ErrAccessDenied
-	}
-	return []string{run.MatterID}, nil
-}
-
 func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.TicketIdentity, error) {
 	cookie, err := r.Cookie("__Host-ayinos")
 	if err != nil {
@@ -226,10 +217,16 @@ func (a *application) withTicket(ctx context.Context, session string, target web
 			return axis.ErrAccessDenied
 		}
 		run, err := a.kernel.GetRun(ctx, s.RunID)
-		if err != nil || run.MatterID != s.MatterID || run.State != "running" || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
+		observingWait := target.Endpoint == "stream" && (run.State == "waiting_gate" || run.State == "waiting_children")
+		if err != nil || run.MatterID != s.MatterID || (run.State != "running" && !observingWait) || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
 			return axis.ErrAccessDenied
 		}
-		id := web.TicketIdentity{Subject: s.Subject, WriterEpoch: run.WriterEpoch, GrantEpoch: s.GrantEpoch, Session: session}
+		if target.Endpoint == "stream" {
+			if err := a.readInputs(ctx, caller{s.Subject, &s}, run.ID, run.TaintEgressRank); err != nil {
+				return err
+			}
+		}
+		id := web.TicketIdentity{ExpiresAt: s.ExpiresAt, Subject: s.Subject, WriterEpoch: run.WriterEpoch, GrantEpoch: s.GrantEpoch, Session: session}
 		if target.Purpose == "pty.write" {
 			id.WriterEpoch, id.LeaseID = s.WriterEpoch, s.LeaseID
 			return a.kernel.WithRunWriter(ctx, s.RunID, s.StepID, s.Subject, s.LeaseID, s.WriterEpoch, func() error { return visit(id) })
@@ -265,7 +262,10 @@ func (a *application) preview(r *http.Request, id string) (web.PreviewRun, error
 			if err != nil || run.State != "running" || run.MatterID != s.MatterID || vessel.EgressRank(run.TaintEgressRank) != s.PreviewRank || s.PreviewRank > s.DestClearance {
 				return axis.ErrAccessDenied
 			}
-			return visit(s)
+			if err := a.readInputs(ctx, caller{s.Subject, &s}, run.ID, run.TaintEgressRank); err != nil {
+				return err
+			}
+			return a.previews.withRegistration(s.PreviewID, func() error { return visit(s) })
 		})
 	}
 	err = check(r.Context(), func(s vessel.TokenScope) error {
@@ -289,8 +289,10 @@ type previewRequest struct {
 	cancel context.CancelFunc
 }
 type previewRequests struct {
-	mu     sync.Mutex
-	active map[*previewRequest]bool
+	mu             sync.Mutex
+	registrations  map[string]vessel.ScopedToken
+	registrationMu sync.RWMutex
+	active         map[*previewRequest]bool
 }
 
 func (p *previewRequests) track(s vessel.TokenScope, cancel context.CancelFunc) func() {
@@ -305,6 +307,16 @@ func (p *previewRequests) track(s vessel.TokenScope, cancel context.CancelFunc) 
 }
 
 func (p *previewRequests) invalidate(run string, rank axis.EgressRank) {
+	p.registrationMu.Lock()
+	defer p.registrationMu.Unlock()
+	for id, s := range p.registrations {
+		if run == "" || (s.RunID == run && axis.EgressRank(s.PreviewRank) < rank) {
+			delete(p.registrations, id)
+		}
+	}
+	p.closeActive(run, rank)
+}
+func (p *previewRequests) closeActive(run string, rank axis.EgressRank) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for entry := range p.active {
@@ -313,4 +325,24 @@ func (p *previewRequests) invalidate(run string, rank axis.EgressRank) {
 			delete(p.active, entry)
 		}
 	}
+}
+
+func (a *application) readInputs(ctx context.Context, c caller, run string, rank axis.EgressRank) error {
+	spaces, err := a.kernel.RunInputSpaces(ctx, run)
+	if err != nil {
+		return err
+	}
+	if len(spaces) == 0 {
+		return axis.ErrAccessDenied
+	}
+	for _, space := range spaces {
+		cap, err := a.readCap(ctx, c, space)
+		if err != nil {
+			return err
+		}
+		if cap < rank {
+			return axis.ErrAccessDenied
+		}
+	}
+	return nil
 }

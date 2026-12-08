@@ -12,6 +12,7 @@ type InboundMessage struct {
 	ReplyReserved                                                          bool
 }
 type ReworkFeedback struct {
+	EventID                                    string
 	Tenant, MessageID, SenderOpenID, EmojiType string
 	RecordedAt                                 time.Time
 }
@@ -201,7 +202,7 @@ func (b *Bridge) ingest(ctx context.Context, kind string, raw []byte) ([]byte, b
 		if err != nil || f == nil {
 			return nil, nil, err
 		}
-		feedback := ReworkFeedback{f.Thread.Tenant, f.MessageID, f.Actor, "THUMBSDOWN", time.Now().UTC()}
+		feedback := ReworkFeedback{f.EventID, f.Thread.Tenant, f.MessageID, f.Actor, "THUMBSDOWN", time.Now().UTC()}
 		return nil, func(ctx context.Context) { b.FeedbackHandler(ctx, feedback) }, nil
 	case callbackType:
 		if b.inbox.group != (GroupBinding{}) || b.ApprovalHandler == nil {

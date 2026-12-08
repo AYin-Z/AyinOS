@@ -14,12 +14,12 @@ Web Cockpit 采用同源 `/api/v1`，按哈希切换四个视图。Vite 从 Web 
 
 | 能力 | 当前对接 |
 | --- | --- |
-| 事项、参谋、黑板与直操 | 请求和响应对齐当前 Go handler，包括事项 ID 数组、带 `persona` 和 `iam_projection` 的 Envoy，以及 Go 导出的黑板字段名。常规 Run 从选中的 Envoy 取默认模型路由；工作树纳入将 `target_envoy` 传给服务端。 |
-| 浏览器授权 | 当前 `GET /envoys` 和 `GET /matters/{id}/blackboard` 也要求 `Origin`，浏览器通常不为普通同源 GET 附带该头。这两个读接口需要服务端按 RFC 调整读路径的校验。会话签发由 Cockpit 宿主负责。 |
-| Run 事件、PTY | 客户端按用途申请单次票据，事件连接失败时尝试同源 SSE，继而轮询事项树与黑板。当前事件 WS 在握手后关闭。PTY handler 可校验输入，终端输出和默认输入 sink 尚待接入。 |
-| 事项树、审批、进化日报、Lens、资产及 Trace | 客户端按 RFC 路径请求并处理 404。响应投影集中在 `packages/ui-shared/src/models.ts`，待相应路由上线时联调。事项树缺失时可从创建回执、黑板生产者或手工输入选择 Run。 |
-| 预览决策 | 等待候选接口 `GET /api/v1/previews` 和父框架决策接口 `POST /api/v1/runs/{id}/preview/decide` 落地。候选提供已授权的 `navigation_url`，主机名与 Run ID 或后端分配的 `preview_id` 匹配。浏览器使用独立 HTTPS 预览源。 |
-| Forge Board | 进化日报或 IDE 宿主提供清关后的 `forge_board` 投影，含摘要、完整候选 SHA 和独立 HTTPS 链接。审批在 Forge 页面完成。 |
+| 事项、参谋、黑板与直操 | 请求和响应对齐当前 Go handler，包括事项 ID 数组、带 `persona` 和 `iam_projection` 的 Envoy，以及 snake_case 黑板字段。常规 Run 从选中的 Envoy 取默认模型路由；工作树纳入将 `target_envoy` 传给服务端。 |
+| 浏览器授权 | 普通同源 GET 可省略 Origin。写请求和 WS 握手需要精确 Origin。宿主负责签发会话。 |
+| Run 事件、PTY | WS 按用途申请单次票据，事件连接失败时尝试同源 SSE，继而轮询事项树与黑板。撤权关闭连接。PTY 写入支持宿主注入 sink。 |
+| 事项树、审批、进化日报、Lens、资产及 Trace | daemon 提供 RFC 路由，按 SpaceACL、目的地和运行输入来源清关。资产页当前报告本机 daemon。 |
+| 预览决策 | 父页面可采纳或丢弃活跃注册。采纳在黑板留下人工记录，丢弃会取消对应 Run 的预览。导航使用独立 HTTPS 预览源。 |
+| Forge Board | 进化日报提供已清关摘要及独立 HTTPS 链接。IDE 宿主提供完整候选 SHA。审批在 Forge 页面完成。 |
 
 ## IDE MCP App
 

@@ -4,6 +4,7 @@ package lens
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -135,6 +136,10 @@ func validateTrace(t Trace) error {
 		return fmt.Errorf("%w: invalid timestamp", ErrInvalidTrace)
 	}
 	switch t.Domain {
+	case "run.rework", "run.dispatch":
+		if t.Detail != t.Domain {
+			return ErrInvalidTrace
+		}
 	case "public-reference-v1":
 		if t.Detail != "" {
 			return fmt.Errorf("%w: public reference requires empty detail", ErrInvalidTrace)
@@ -169,4 +174,108 @@ func (s *Store) Get(ctx context.Context, id string) (Trace, error) {
 	}
 	t.RecordedAt, err = time.Parse(time.RFC3339Nano, at)
 	return t, err
+}
+
+// Run telemetry deliberately projects only the bounded events with a proven
+// run reference. Other trace domains use unrelated reference namespaces.
+func (s *Store) RunTrace(ctx context.Context, run string) ([]map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,domain,recorded_at,detail FROM traces WHERE ref=? AND domain IN ('run.rework','run.dispatch')
+ UNION ALL SELECT signal_id,'step.signal',recorded_at,CASE WHEN step_signal_id IS NULL THEN 'step observation' ELSE 'delayed rework' END FROM step_signals WHERE run_id=? ORDER BY 3,1`, run, run)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]string{}
+	for rows.Next() {
+		var id, kind, at, detail string
+		if err := rows.Scan(&id, &kind, &at, &detail); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]string{"id": id, "type": kind, "at": at, "summary": detail})
+	}
+	return out, rows.Err()
+}
+
+// RecordRunRework commits the feedback trace and any matching delayed step
+// observation together. A repeated receipt cannot double count either signal.
+func (s *Store) RecordRunRework(ctx context.Context, trace Trace, step string) error {
+	if err := validateTrace(trace); err != nil {
+		return err
+	}
+	if trace.Domain != "run.rework" || step == "" {
+		return ErrInvalidTrace
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "INSERT INTO traces VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING", trace.ID, trace.Domain, trace.Reference, trace.RecordedAt.UTC().Format(time.RFC3339Nano), trace.Detail)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var same bool
+		err = tx.QueryRowContext(ctx, "SELECT domain=? AND ref=? AND detail=? FROM traces WHERE id=?", trace.Domain, trace.Reference, trace.Detail, trace.ID).Scan(&same)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return ErrInvalidTrace
+		}
+		return tx.Commit()
+	}
+	var id, stamp string
+	err = tx.QueryRowContext(ctx, "SELECT signal_id,recorded_at FROM step_signals WHERE run_id=? AND step_id=? AND step_signal_id IS NULL AND recorded_at<=? ORDER BY recorded_at DESC,signal_id LIMIT 1", trace.Reference, step, trace.RecordedAt.UTC().Format(evolutionTimestamp)).Scan(&id, &stamp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+	original, err := time.Parse(evolutionTimestamp, stamp)
+	if err != nil {
+		return err
+	}
+	if err := recordRework(ctx, tx, ReworkSignal{SignalID: trace.ID, StepSignalID: id, ReworkDelaySec: int64(trace.RecordedAt.Sub(original) / time.Second), ReworkKind: "thumbs_down", RecordedAt: trace.RecordedAt}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type PassRate struct {
+	Name string  `json:"name"`
+	Rate float64 `json:"pass_rate"`
+}
+
+// Filter runs before aggregation so a global route's private samples cannot
+// affect the counts a scoped reader sees.
+func (s *Store) RunPassRates(ctx context.Context, runs []string, since time.Time) ([]PassRate, error) {
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(runs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT model_route,avg(CASE WHEN security_veto=0 AND json_extract(proxy_signals_json,'$.first_pass')=1 THEN 1.0 ELSE 0.0 END)
+ FROM step_signals WHERE run_id IN(SELECT value FROM json_each(?)) AND step_signal_id IS NULL AND recorded_at>=?
+ AND json_type(proxy_signals_json,'$.first_pass') IN('true','false') GROUP BY model_route ORDER BY model_route`, string(raw), since.UTC().Format(evolutionTimestamp))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PassRate
+	for rows.Next() {
+		var v PassRate
+		if err := rows.Scan(&v.Name, &v.Rate); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }

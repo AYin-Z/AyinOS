@@ -78,18 +78,18 @@ export function BlackboardFeed({ entries }: { entries: readonly BlackboardEntry[
   return (
     <ol className="blackboard" aria-label="黑板条目">
       {entries.map((entry) => {
-        const human = entry.Kind === "human_override" || entry.Kind === "human_worktree_delta";
+        const human = entry.kind === "human_override" || entry.kind === "human_worktree_delta";
         return (
-          <li key={entry.RefID} className={human ? "blackboard-human" : ""}>
+          <li key={entry.ref_id} className={human ? "blackboard-human" : ""}>
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone={human ? "warning" : "neutral"}>
-                {human ? `Tier-1 · ${entry.Kind === "human_override" ? "人工接管" : "工作树变更"}` : entry.Kind}
+                {human ? `Tier-1 · ${entry.kind === "human_override" ? "人工接管" : "工作树变更"}` : entry.kind}
               </Badge>
-              <span className="mono muted">{entry.RefID}</span>
+              <span className="mono muted">{entry.ref_id}</span>
             </div>
-            <p className="whitespace-pre-wrap">{entry.Summary}</p>
-            {entry.ProducerRunID && <span className="mono muted">{entry.ProducerRunID}</span>}
-            {entry.SupersedesRef && <small className="muted">替代 {entry.SupersedesRef}</small>}
+            <p className="whitespace-pre-wrap">{entry.summary}</p>
+            {entry.producer_run_id && <span className="mono muted">{entry.producer_run_id}</span>}
+            {entry.supersedes_ref && <small className="muted">替代 {entry.supersedes_ref}</small>}
           </li>
         );
       })}
@@ -125,9 +125,9 @@ export function ApprovalCard({
 }
 
 export function ForgeCard({
-  candidate, onOpen,
-}: { candidate?: ForgeCandidate; onOpen?: (url: string) => void }) {
-  const href = candidate && /^[a-f0-9]{40}$/i.test(candidate.candidate_sha) ? forgeURL(candidate.approval_url) : undefined;
+  candidate, onOpen, clearedLink = false,
+}: { candidate?: ForgeCandidate; clearedLink?: boolean; onOpen?: (url: string) => void }) {
+  const href = candidate && (clearedLink || /^[a-f0-9]{40}$/i.test(candidate.candidate_sha ?? "")) ? forgeURL(candidate.approval_url) : undefined;
   return (
     <Card className="detail-card forge-card">
       <div className="flex items-center gap-3">
@@ -138,9 +138,9 @@ export function ForgeCard({
       {candidate ? (
         <>
           <p>{candidate.cleared_summary}</p>
-          <p className="flex items-center gap-2 muted"><GitCommitHorizontal size={16} aria-hidden="true" />
+          {candidate.candidate_sha && <p className="flex items-center gap-2 muted"><GitCommitHorizontal size={16} aria-hidden="true" />
             <code>{candidate.candidate_sha}</code>
-          </p>
+          </p>}
           {href && (onOpen
             ? <Button className="w-fit" onClick={() => onOpen(href)}>打开 Forge <ArrowUpRight size={15} /></Button>
             : <a className="button button-secondary w-fit" href={href} target="_blank" rel="noopener noreferrer">

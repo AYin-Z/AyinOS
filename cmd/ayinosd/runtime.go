@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,10 @@ import (
 )
 
 type application struct {
+	cockpitDB            *sql.DB
+	stream               web.StreamHub
+	rsi                  *rsiController
+	evolutionLogDir      string
 	kernel               *axis.Kernel
 	offlineHarness       string
 	registry             registry
@@ -108,6 +113,9 @@ func start(c config) (_ *application, err error) {
 	// repeats this check while claiming its own data directory.
 	if err = c.profile.ValidateDataDir(c.dir); err != nil {
 		return nil, err
+	}
+	if (c.feishuConfig != nil || c.feishuEnv != "") && (c.profile == axis.ProfileDemo || c.profile == axis.ProfilePrivateBench) {
+		return nil, errors.New("Feishu unavailable in offline profile")
 	}
 	catalog, err := loadRegistry(c.registryDir)
 	if err != nil {
@@ -211,6 +219,9 @@ func start(c config) (_ *application, err error) {
 			return nil, fmt.Errorf("expected private directory: %s", dir)
 		}
 	}
+	if err := a.initCockpit(c, policy); err != nil {
+		return nil, err
+	}
 	c.sandboxOptions.RetainCgroupUntilRelease = true
 	c.sandboxOptions.CgroupPrepared = a.kernel.MarkCgroupPrepared
 	a.sandbox, err = vessel.NewS1SandboxWithOptions(root, mountRecorder{a.kernel}, c.sandboxOptions)
@@ -262,12 +273,15 @@ func start(c config) (_ *application, err error) {
 
 	origin := "http://" + a.cockpit.Addr().String()
 	handlers := []http.Handler{
-		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink, VisibleMatters: a.visibleMatters}),
+		web.NewCockpit(web.CockpitConfig{Stream: &a.stream, DeliverEvent: a.deliverEvent, Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink}),
 		web.NewPreview(web.PreviewConfig{Domain: "localhost", CockpitOrigin: origin, Resolve: a.preview}),
 		mcp, web.LocalCockpit(http.HandlerFunc(a.orchestration)),
 	}
 	httpCtx, stopHTTP := context.WithCancel(context.Background())
 	a.stopHTTP = stopHTTP
+	if err := a.startFeishu(httpCtx, c); err != nil {
+		return nil, err
+	}
 	for i, h := range handlers {
 		srv := &http.Server{BaseContext: func(net.Listener) context.Context { return httpCtx }, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 		a.servers = append(a.servers, srv)

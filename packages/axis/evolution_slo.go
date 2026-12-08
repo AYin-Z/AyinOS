@@ -147,7 +147,7 @@ func (DefaultSLOEvaluator) Evaluate(clock DomainClock, raw json.RawMessage, even
 		seen[s.RunID] = true
 		samples = append(samples, s)
 	}
-	metrics := aggregateSamples(samples)
+	metrics := ObservedMetrics(samples)
 	if c.BaselineMetrics.AvgTokenCost > 0 {
 		metrics["avg_token_cost_ratio_vs_baseline"] = metrics["avg_token_cost"] / c.BaselineMetrics.AvgTokenCost
 	}
@@ -174,8 +174,9 @@ func (DefaultSLOEvaluator) Evaluate(clock DomainClock, raw json.RawMessage, even
 	return SLORolledBack, nil
 }
 
-func aggregateSamples(samples []SLOSample) map[string]float64 {
+func ObservedMetrics(samples []SLOSample) map[string]float64 {
 	// Fix reduction order for bit-identical replay of reordered events.
+	samples = slices.Clone(samples)
 	slices.SortFunc(samples, func(a, b SLOSample) int { return strings.Compare(a.RunID, b.RunID) })
 	metrics := map[string]float64{}
 	latency := make([]float64, 0, len(samples))

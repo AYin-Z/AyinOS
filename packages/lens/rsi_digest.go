@@ -40,7 +40,7 @@ type EvolutionAudit struct {
 
 var safeEvolutionID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`)
 
-func (a EvolutionAudit) validate() error {
+func (a EvolutionAudit) Validate() error {
 	if !safeEvolutionID.MatchString(a.EvolutionID) || strings.TrimSpace(a.MatterID) == "" || strings.TrimSpace(a.SpaceID) == "" || !validEvolutionTime(a.CreatedAt) {
 		return errors.New("invalid audit identity or timestamp")
 	}
@@ -84,8 +84,43 @@ func (a EvolutionAudit) validate() error {
 const auditColumns = `evolution_id,matter_id,space_id,ring,verdict,hypothesis,hypothesis_hash,diff_summary,rollback_target_rev,gate_summary,
  baseline_json,observed_json,target_json,audit_path,forge_url,created_at,evidence_json,verdict_reason,rollback_command,cleared_summary`
 
+// ClaimPilotID binds the global audit ID before Axis freezes a Ring-2 contract.
+// A retry for the same matter can resume after an interrupted freeze. An existing
+// audit published through any other surface owns its ID permanently.
+func (s *Store) ClaimPilotID(ctx context.Context, id, matter, space string, freeze func() error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var claimed string
+	err = tx.QueryRowContext(ctx, `INSERT INTO pilot_audit_claims(evolution_id,matter_id,space_id)
+		SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM evolution_audits WHERE evolution_id=?1)
+		  OR EXISTS(SELECT 1 FROM pilot_audit_claims WHERE evolution_id=?1 AND matter_id=?2 AND space_id=?3)
+		ON CONFLICT(evolution_id) DO UPDATE SET matter_id=excluded.matter_id
+		WHERE pilot_audit_claims.matter_id=excluded.matter_id AND pilot_audit_claims.space_id=excluded.space_id
+		RETURNING evolution_id`, id, matter, space).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("evolution ID is already assigned")
+	}
+	if err != nil {
+		return err
+	}
+	// Release this claim if the authoritative kernel rejects the binding.
+	if freeze != nil {
+		if err := freeze(); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) RecordEvolutionAudit(ctx context.Context, a EvolutionAudit) error {
-	if err := a.validate(); err != nil {
+	return s.recordEvolutionAudit(ctx, a, false)
+}
+
+func (s *Store) recordEvolutionAudit(ctx context.Context, a EvolutionAudit, pilot bool) error {
+	if err := a.Validate(); err != nil {
 		return err
 	}
 	if a.Ring == AuditRing0 {
@@ -99,7 +134,9 @@ func (s *Store) RecordEvolutionAudit(ctx context.Context, a EvolutionAudit) erro
 	}
 	// A trusted terminal Forge receipt resolves the matching pending request.
 	// Keep all terminal audit records immutable, including on stale delivery.
-	result, err := s.db.ExecContext(ctx, `INSERT INTO evolution_audits(`+auditColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	result, err := s.db.ExecContext(ctx, `INSERT INTO evolution_audits(`+auditColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+	WHERE NOT EXISTS(SELECT 1 FROM pilot_audit_claims WHERE evolution_id=?1)
+	   OR (?21 AND EXISTS(SELECT 1 FROM pilot_audit_claims WHERE evolution_id=?1 AND matter_id=?2 AND space_id=?3))
 	ON CONFLICT(evolution_id) DO UPDATE SET verdict=excluded.verdict,cleared_summary=excluded.cleared_summary,
 	forge_url=excluded.forge_url,created_at=excluded.created_at,audit_path=coalesce(nullif(excluded.audit_path,''),evolution_audits.audit_path)
 	WHERE evolution_audits.ring='ring0_kernel' AND excluded.ring=evolution_audits.ring
@@ -107,7 +144,7 @@ func (s *Store) RecordEvolutionAudit(ctx context.Context, a EvolutionAudit) erro
 	AND evolution_audits.matter_id=excluded.matter_id AND evolution_audits.space_id=excluded.space_id
 	AND evolution_audits.created_at<=excluded.created_at`,
 		a.EvolutionID, a.MatterID, a.SpaceID, a.Ring, a.Verdict, a.Hypothesis, a.HypothesisHash, a.DiffSummary, a.RollbackTargetRev, a.GateSummary, string(a.BaselineJSON), string(a.ObservedJSON), string(a.TargetJSON),
-		a.AuditPath, a.ForgeURL, a.CreatedAt.UTC().Format(evolutionTimestamp), string(evidence), a.VerdictReason, a.RollbackCommand, a.ClearedSummary)
+		a.AuditPath, a.ForgeURL, a.CreatedAt.UTC().Format(evolutionTimestamp), string(evidence), a.VerdictReason, a.RollbackCommand, a.ClearedSummary, pilot)
 	if err != nil {
 		return err
 	}
@@ -129,7 +166,15 @@ func (s *Store) queryAudits(ctx context.Context, space, start, end string, limit
 	if strings.TrimSpace(space) == "" {
 		return nil, errors.New("space required")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+auditColumns+` FROM evolution_audits WHERE space_id=? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC,evolution_id LIMIT ?`, space, start, end, limit)
+	// Use the time of the latest receipt for the digest while keeping both audit records.
+	rows, err := s.db.QueryContext(ctx, `SELECT a.evolution_id,a.matter_id,a.space_id,a.ring,
+ CASE WHEN r.evolution_id IS NULL THEN a.verdict ELSE 'ROLLED_BACK' END,
+ a.hypothesis,a.hypothesis_hash,a.diff_summary,a.rollback_target_rev,a.gate_summary,a.baseline_json,a.observed_json,a.target_json,
+ coalesce(r.audit_path,a.audit_path),a.forge_url,coalesce(r.created_at,a.created_at),a.evidence_json,
+ coalesce(r.verdict_reason,a.verdict_reason),a.rollback_command,a.cleared_summary
+ FROM evolution_audits a LEFT JOIN pilot_rollbacks r USING(evolution_id)
+ WHERE a.space_id=? AND coalesce(r.created_at,a.created_at) BETWEEN ? AND ?
+ ORDER BY coalesce(r.created_at,a.created_at) DESC,a.evolution_id LIMIT ?`, space, start, end, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +348,7 @@ func renderAudit(a EvolutionAudit) (string, error) {
 }
 
 func WriteEvolutionAuditMarkdown(dir string, a EvolutionAudit) (string, error) {
-	if err := a.validate(); err != nil {
+	if err := a.Validate(); err != nil {
 		return "", err
 	}
 	body, err := renderAudit(a)
@@ -418,12 +463,51 @@ func (s *Store) Summary(ctx context.Context, now time.Time) (LensSummary, error)
  (SELECT count(*) FROM step_signals WHERE recorded_at BETWEEN ?1 AND ?2),
  (SELECT count(*) FROM evolution_lessons WHERE created_at<=?2 AND (cooldown_until IS NULL OR cooldown_until<=?2)),
  (SELECT count(*) FROM evolution_lessons WHERE created_at<=?2 AND cooldown_until>?2),
- (SELECT count(*) FROM evolution_audits WHERE created_at<=?2 AND verdict='PROMOTED'),
- (SELECT count(*) FROM evolution_audits WHERE created_at<=?2 AND verdict='ROLLED_BACK')`, since.UTC().Format(evolutionTimestamp), at).
+ (SELECT count(*) FROM evolution_audits WHERE created_at<=?2 AND verdict='PROMOTED' AND evolution_id NOT IN (SELECT evolution_id FROM pilot_rollbacks WHERE created_at<=?2)),
+ (SELECT count(*) FROM evolution_audits WHERE created_at<=?2 AND verdict='ROLLED_BACK')+(SELECT count(*) FROM pilot_rollbacks WHERE created_at<=?2)`, since.UTC().Format(evolutionTimestamp), at).
 		Scan(&out.TotalTraces, &out.RecentSignals24h, &out.ActiveLessons, &out.CoolingDownLessons, &out.AuditsPromoted, &out.AuditsRolledBack)
 	if err != nil {
 		return LensSummary{}, err
 	}
 	out.RouteBuckets, err = s.mineEvidence(ctx, since, now, 10)
 	return out, err
+}
+
+// A human rollback is a later receipt for an already promoted pilot. The
+// original Markdown and the controller's immutable promotion journal survive.
+func (s *Store) ProjectPilotAudit(ctx context.Context, a EvolutionAudit) error {
+	if a.Ring != AuditRing2 {
+		return errors.New("expected Ring-2 audit")
+	}
+	if err := a.Validate(); err != nil {
+		return err
+	}
+	var previous LessonVerdict
+	var matter, space, hash, path string
+	err := s.db.QueryRowContext(ctx, "SELECT verdict,matter_id,space_id,hypothesis_hash,audit_path FROM evolution_audits WHERE evolution_id=? AND ring=?", a.EvolutionID, a.Ring).Scan(&previous, &matter, &space, &hash, &path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.recordEvolutionAudit(ctx, a, true)
+	}
+	if err != nil {
+		return err
+	}
+	if a.MatterID != matter || a.SpaceID != space || a.HypothesisHash != hash {
+		return errors.New("pilot audit identity conflict")
+	}
+	if previous == a.Verdict && path == a.AuditPath {
+		return nil
+	}
+	if previous != LessonPromoted || a.Verdict != LessonRolledBack {
+		return errors.New("conflicting pilot outcome")
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO pilot_rollbacks(evolution_id,verdict_reason,audit_path,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, a.EvolutionID, a.VerdictReason, a.AuditPath, a.CreatedAt.UTC().Format(evolutionTimestamp))
+	if err != nil {
+		return err
+	}
+	var matches bool
+	err = s.db.QueryRowContext(ctx, "SELECT verdict_reason=? AND audit_path=? AND created_at=? FROM pilot_rollbacks WHERE evolution_id=?", a.VerdictReason, a.AuditPath, a.CreatedAt.UTC().Format(evolutionTimestamp), a.EvolutionID).Scan(&matches)
+	if err == nil && !matches {
+		return errors.New("conflicting rollback receipt")
+	}
+	return err
 }

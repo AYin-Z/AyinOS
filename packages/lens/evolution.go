@@ -33,7 +33,12 @@ const evolutionSchema = `
 		baseline_json TEXT NOT NULL, observed_json TEXT NOT NULL, target_json TEXT NOT NULL, audit_path TEXT NOT NULL,
 		forge_url TEXT NOT NULL, created_at TEXT NOT NULL, evidence_json TEXT NOT NULL, verdict_reason TEXT NOT NULL,
 		rollback_command TEXT NOT NULL, cleared_summary TEXT NOT NULL);
-	CREATE INDEX IF NOT EXISTS audits_space_time ON evolution_audits(space_id,created_at,evolution_id);`
+	CREATE TABLE IF NOT EXISTS pilot_audit_claims(
+        evolution_id TEXT PRIMARY KEY, matter_id TEXT NOT NULL, space_id TEXT NOT NULL);
+	CREATE TABLE IF NOT EXISTS pilot_rollbacks(
+        evolution_id TEXT PRIMARY KEY REFERENCES evolution_audits(evolution_id),
+        verdict_reason TEXT NOT NULL, audit_path TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS audits_space_time ON evolution_audits(space_id,created_at,evolution_id);`
 
 // Fixed-width UTC timestamps keep SQLite range scans correct at subsecond precision.
 const evolutionTimestamp = "2006-01-02T15:04:05.000000000Z"
@@ -84,13 +89,21 @@ func (s *Store) RecordStepSignal(ctx context.Context, signal StepSignal) error {
 // RecordReworkSignal appends a delayed observation using the bucket and route
 // recorded on the original step. Multiple rework observations can reference it.
 func (s *Store) RecordReworkSignal(ctx context.Context, signal ReworkSignal) error {
+	return recordRework(ctx, s.db, signal)
+}
+
+type signalWriter interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func recordRework(ctx context.Context, db signalWriter, signal ReworkSignal) error {
 	if signal.SignalID == "" || signal.StepSignalID == "" || signal.ReworkDelaySec < 0 ||
 		signal.ReworkKind == "" || !validEvolutionTime(signal.RecordedAt) {
 		return errors.New("invalid rework signal")
 	}
 	at := signal.RecordedAt.UTC().Format(evolutionTimestamp)
 	var id string
-	return s.db.QueryRowContext(ctx, `INSERT INTO step_signals
+	return db.QueryRowContext(ctx, `INSERT INTO step_signals
 		(signal_id,run_id,step_id,context_bucket,model_route,rework_delay_sec,rework_kind,security_veto,recorded_at,step_signal_id)
 		SELECT ?,run_id,step_id,context_bucket,model_route,?,?,0,?,signal_id FROM step_signals
 		WHERE signal_id=? AND step_signal_id IS NULL AND recorded_at<=? RETURNING signal_id`,
@@ -164,6 +177,27 @@ type EvolutionLesson struct {
 // idempotent. A later verdict can replace the row after its cooldown expires.
 // Rejections and rollbacks default to a 14-day cooldown from CreatedAt.
 func (s *Store) RecordLesson(ctx context.Context, lesson EvolutionLesson) error {
+	return recordLesson(ctx, s.db, lesson, false)
+}
+
+// ProjectPilotLesson allows successive rollbacks of a promoted policy chain
+// to extend the same hypothesis cooldown. Validate-only uses the identical
+// SQLite constraints before the coordinator commits its new policy pointer.
+func (s *Store) ProjectPilotLesson(ctx context.Context, lesson EvolutionLesson, validateOnly bool) error {
+	if !validateOnly {
+		return recordLesson(ctx, s.db, lesson, true)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return recordLesson(ctx, tx, lesson, true)
+}
+
+func recordLesson(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, lesson EvolutionLesson, pilot bool) error {
 	if lesson.LessonID == "" || lesson.HypothesisHash == "" || lesson.Ring < 0 || lesson.Ring > 2 || !validEvolutionTime(lesson.CreatedAt) {
 		return errors.New("invalid evolution lesson")
 	}
@@ -184,17 +218,19 @@ func (s *Store) RecordLesson(ctx context.Context, lesson EvolutionLesson) error 
 		until = sql.NullString{String: lesson.CooldownUntil.UTC().Format(evolutionTimestamp), Valid: true}
 	}
 	var id string
-	err := s.db.QueryRowContext(ctx, `INSERT INTO evolution_lessons(lesson_id,hypothesis_hash,ring,verdict,summary,cooldown_until,created_at)
+	err := db.QueryRowContext(ctx, `INSERT INTO evolution_lessons(lesson_id,hypothesis_hash,ring,verdict,summary,cooldown_until,created_at)
 		VALUES (?,?,?,?,?,?,?) ON CONFLICT(hypothesis_hash) DO UPDATE SET
 		lesson_id=excluded.lesson_id, ring=excluded.ring, verdict=excluded.verdict, summary=excluded.summary,
 		cooldown_until=excluded.cooldown_until, created_at=excluded.created_at
 		WHERE (evolution_lessons.created_at<excluded.created_at AND
-			(evolution_lessons.cooldown_until IS NULL OR evolution_lessons.cooldown_until<=excluded.created_at))
+			(evolution_lessons.cooldown_until IS NULL OR evolution_lessons.cooldown_until<=excluded.created_at
+			OR (? AND evolution_lessons.verdict='ROLLED_BACK' AND excluded.verdict='ROLLED_BACK'
+				AND evolution_lessons.ring=2 AND excluded.ring=2 AND evolution_lessons.cooldown_until<=excluded.cooldown_until)))
 		OR (evolution_lessons.lesson_id=excluded.lesson_id AND evolution_lessons.created_at=excluded.created_at
 			AND evolution_lessons.ring=excluded.ring AND evolution_lessons.verdict=excluded.verdict
 			AND evolution_lessons.summary=excluded.summary AND evolution_lessons.cooldown_until IS excluded.cooldown_until)
 		RETURNING lesson_id`, lesson.LessonID, lesson.HypothesisHash, lesson.Ring, lesson.Verdict, lesson.Summary, until,
-		lesson.CreatedAt.UTC().Format(evolutionTimestamp)).Scan(&id)
+		lesson.CreatedAt.UTC().Format(evolutionTimestamp), pilot).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrLessonConflict
 	}

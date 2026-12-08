@@ -147,7 +147,7 @@ function MatterWorkspace({ matter, demo, envoy, records, onStarted, onRunChange 
     if (demo) return showcase ? demoNodes : [];
     const map = new Map<string, RunNode>();
     for (const entry of boardData ?? []) {
-      if (entry.ProducerRunID) map.set(entry.ProducerRunID, { id: entry.ProducerRunID, kind: "run" });
+      if (entry.producer_run_id) map.set(entry.producer_run_id, { id: entry.producer_run_id, kind: "run" });
     }
     for (const node of treeData?.nodes ?? []) map.set(node.id, node);
     for (const { node } of records) {

@@ -95,7 +95,7 @@ export function Approvals({ connected, demo }: { connected: boolean; demo: boole
             </QueryState>
           </Card>
           {digest.isSuccess && digest.data.forge_board?.length
-            ? digest.data.forge_board.map((candidate) => <ForgeCard key={candidate.candidate_sha} candidate={candidate} />)
+            ? digest.data.forge_board.map((candidate) => <ForgeCard clearedLink key={candidate.approval_url} candidate={candidate} />)
             : <ForgeCard />}
         </div>
       </div>

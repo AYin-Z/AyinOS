@@ -123,6 +123,8 @@ type CardUpdate struct {
 type CardPublisher func(ctx context.Context, update CardUpdate) error
 
 type CardOptions struct {
+	// Bind actions only after IM has confirmed the created card receipt.
+	PrepareFinal      func(context.Context, *CardFinal) error
 	Ring0             bool // Immutable projection chosen before the initial frame.
 	Tenant, App, Chat string
 	BlackboardURL     string // Optional cleared link. Omission uses a text placeholder.
@@ -181,6 +183,11 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 				return err
 			}
 			compact = used >= i.compactThreshold()
+		}
+		if r.created && o.PrepareFinal != nil {
+			if err := o.PrepareFinal(ctx, &f); err != nil {
+				return err
+			}
 		}
 		return r.finish(ctx, f, compact, clipped)
 	}

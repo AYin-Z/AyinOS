@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 19:39:10 +08:00`** 装配 Cockpit 同源读接口、实时 WS/SSE、持久 L2 审批、飞书卡片与 Ring-2 策略路由、冷却及回滚。新增隔离端到端验收与三个 Forge 保护路径。[交接记录](docs/project/status.md#v02-sprint-3c-integration)
+
 - **`2026-12-08 18:41:39 +08:00`** adopt 登记表新增必填的 `git_dir`，重启时核对 Git 元数据目录。策略步骤在租约激活前失败时也可原子释放预留租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
 
 - **`2026-12-08 18:37:57 +08:00`** 修正 `30c853d` 复审余项。adopt 绑定 Git 元数据目录，S1 在建组前崩溃后可恢复，idle 超时后原子提交失败事件并释放租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)

@@ -214,3 +214,17 @@ func (k *Kernel) WithRunWriter(ctx context.Context, run, step, principal, lease 
 	}
 	return deliver()
 }
+
+// WithWriterEpoch holds the writer-version fence for a read-only subscriber.
+func (k *Kernel) WithWriterEpoch(ctx context.Context, run string, epoch int64, send func() error) error {
+	k.writers.RLock()
+	defer k.writers.RUnlock()
+	current, err := k.GetRun(ctx, run)
+	if err != nil {
+		return err
+	}
+	if current.WriterEpoch != epoch {
+		return ErrAccessDenied
+	}
+	return send()
+}

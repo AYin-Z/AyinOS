@@ -243,6 +243,13 @@ func (k *Kernel) RecordEvolutionOutcome(ctx context.Context, matterID string, ve
 		if err := tx.QueryRowContext(ctx, `SELECT space_id,max_egress_rank FROM matters WHERE id=? AND domain='system.evolution' AND evolution_json IS NOT NULL`, matterID).Scan(&b.SpaceID, &b.EgressRank); err != nil {
 			return err
 		}
+		// Replaying a committed controller journal entry must not append a second verdict.
+		if artifactURI != "" {
+			err := tx.QueryRowContext(ctx, "SELECT ref_id FROM blackboard_entries WHERE matter_id=? AND kind='evolution_log' AND evolution_verdict=? AND content_uri=? AND content_sha256=? AND summary=?", matterID, verdict, artifactURI, artifactSHA256, summary).Scan(&b.RefID)
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		key, err := id()
 		if err != nil {
 			return err
@@ -257,4 +264,15 @@ func (k *Kernel) RecordEvolutionOutcome(ctx context.Context, matterID string, ve
 		return BlackboardEntry{}, err
 	}
 	return b, nil
+}
+
+func (k *Kernel) EvolutionMatter(ctx context.Context, evolution string) (Matter, error) {
+	var id string
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT id FROM matters WHERE json_extract(evolution_json,'$.evolution_id')=?`, evolution).Scan(&id)
+	})
+	if err != nil {
+		return Matter{}, err
+	}
+	return k.GetMatter(ctx, id)
 }

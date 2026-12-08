@@ -8,9 +8,9 @@ import (
 )
 
 type Matter struct {
-	ID, Title, Domain, AssetDomain, SpaceID string
-	BudgetLimitMicrousd, TokenLimit         int64
-	MaxEgressRank                           EgressRank
+	ID, Title, Domain, AssetDomain, SpaceID                     string
+	BudgetLimitMicrousd, TokenLimit, TokensSpent, SpentMicrousd int64
+	MaxEgressRank                                               EgressRank
 }
 
 type RunInput struct {

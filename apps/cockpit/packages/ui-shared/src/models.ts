@@ -24,19 +24,19 @@ export interface EnvoyProfile {
   skipped_skills?: { id: string; reason: string }[];
 }
 
-// axis.BlackboardEntry is encoded by Go without JSON field tags.
+// Axis clears blackboard summaries and content references independently.
 export interface BlackboardEntry {
-  RefID: string;
-  MatterID: string;
-  ProducerRunID: string;
-  Kind: string;
-  SpaceID: string;
-  EgressRank: number;
-  Summary: string;
-  ContentURI: string;
-  ContentSHA256: string;
-  SupersedesRef: string;
-  SourceRefs: string[] | null;
+  ref_id: string;
+  matter_id: string;
+  producer_run_id?: string;
+  kind: string;
+  space_id: string;
+  egress_rank: number;
+  summary: string;
+  content_uri?: string;
+  content_sha256?: string;
+  supersedes_ref?: string;
+  source_refs?: string[] | null;
 }
 
 export interface RunNode {
@@ -150,7 +150,7 @@ export interface ApprovalItem {
 
 export interface ForgeCandidate {
   cleared_summary: string;
-  candidate_sha: string;
+  candidate_sha?: string;
   approval_url: string;
 }
 

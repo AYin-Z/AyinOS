@@ -1,5 +1,21 @@
 # Cockpit、预览与离线状态页
 
+## Sprint 3C 实时投影与控制
+
+浏览器读请求须提供精确 Host 和 `Sec-Fetch-Site: same-origin`，可省略 Origin。若携带 Origin，服务端要求唯一且精确匹配。既有非浏览器 `GET /api/v1/matters` 可在匹配 Host 时省略两个头。写操作与 WS 握手同时验证 Origin 和 Fetch Metadata。WS 兑换一次性票据，SSE 以 `Accept: text/event-stream` 请求 `/api/v1/stream?matter_id=…&run_id=…`。每帧交付期间持有会话与授权代次围栏，空闲期间每 100 ms 复核。
+
+| 路径（统一前缀 `/api/v1`） | 行为 |
+| --- | --- |
+| `GET /matters/{id}/tree`、`GET /runs/{id}/trace` | 读取可见的编排节点、黑板消息和运行事件。 |
+| `GET /approvals?state=pending`、`POST /approvals/{id}/decide` | 读取 L2 意图，提交 `approval_id`、`action_digest`、`decision`。决定须在 TTL 内，并复核当前运行输入及事项写权。 |
+| `GET /evolutions/daily-digest`、`POST /evolutions/{id}/rollback` | 按 UTC 日和可见空间投影。对当前晋级修订提交空对象即可恢复前序快照。 |
+| `GET /previews`、`POST /runs/{id}/preview/decide` | 列举活跃候选，父页面提交 `{"decision":"adopt"}` 或 `{"decision":"discard"}`。 |
+| `GET /lens/summary`、`GET /assets/nodes`、`GET /strata/provenance/{id}` | 返回可见的预算、Run 与指标，本机节点，以及按当前版本和出口等级清关的来源。 |
+
+同 UID 的私有 UDS 另接受两种生产者请求。`POST /runs/{id}/approval-intents` 登记精确意图、SHA-256 摘要和过期时间，默认 30 分钟。`POST /matters/{id}/evaluate-ring2` 接受已有 `system.evolution` 事项的 `contract`、带 `model_id` 的 `samples`、`diff_summary` 与 `gate_summary`。成功的当前修订用于后续未指定模型的 single_agent Run。策略收据持久化至 `cockpit.db`，可在重启后重放。
+
+`--evolution-log-dir` 默认为实例目录的 `evolution-logs/`，创建权限 0700。首次裁决写入 `EVO-*.md`，后续人工回滚写入 `rollbacks/EVO-*.md`。隔离配置使用实例内的审计目录。`--feishu-env` 读取私有凭据文件，demo 与 private-bench 配置拒绝该选项。显式 `FEISHU_OWNER_OPEN_ID` 将主人面的指定发件人绑定至 owner，外派群绑定单一 `external:<slug>` 空间。收件箱位于实例的 `feishu-inbox.db`。飞书测试使用本机模拟 WS/OpenAPI；宿主接入登录和 TLS 后方可使用生产浏览器会话及独立 HTTPS 预览源。
+
 ## Sprint 2C 编排与接管
 
 从仓库根目录启动时默认读取 `registry/`，也可用 `ayinosd --registry-dir <目录>` 指向安装副本。浏览器接口核验 Host、Origin、同源 Fetch Metadata、`__Host-ayinos` 人工会话及对应的 `cockpit.<操作>` 权限。本地直操使用 Linux 同 UID 的 Unix 连接，默认套接字为 `/srv/data/ayinos/run/cockpit.sock`。自定义实例使用 `--socket <路径>` 或 `--addr unix://<绝对路径>`。
@@ -39,7 +55,7 @@ ayinos cancel <run-id> --reason '结束本轮'
 {"endpoint":"stream","matter_id":"m","run_id":"r","purpose":"events"}
 ```
 
-签发与握手都需要匹配配置的 `Origin` 和 `Sec-Fetch-Site: same-origin`。返回的 `ticket` 可在 30 秒内用于一次 `GET /api/v1/stream?ticket=...` 或对应的 `GET /api/v1/runs/{id}/pty?ticket=...` WebSocket 升级。事件流端点返回 101 后正常关闭。PTY 端点接受带掩码的文本、二进制及控制帧，帧与完整消息上限均为 16 KiB，读取期限为 30 秒。完整消息在授权围栏内交给可注入的 `PTYInputSink`；默认装配尚无终端后端，已授权的写入返回关闭码 1011。装配层使用受信调度器签发的内存能力，Cockpit 读取 `__Host-ayinos`，预览读取 `__Host-ayinos-preview`；生产登录和会话签发 UI 待接入。
+签发与握手都需要匹配配置的 `Origin` 和 `Sec-Fetch-Site: same-origin`。返回的 `ticket` 可在 30 秒内用于一次 `GET /api/v1/stream?ticket=...` 或对应的 `GET /api/v1/runs/{id}/pty?ticket=...` WebSocket 升级。事件连接在 101 后持续推送订阅的 Run 更新。PTY 端点接受带掩码的文本、二进制及控制帧，帧与完整消息上限均为 16 KiB，读取期限为 30 秒。完整消息在授权围栏内交给可注入的 `PTYInputSink`；默认装配尚无终端后端，已授权的写入返回关闭码 1011。装配层使用受信调度器签发的内存能力，Cockpit 读取 `__Host-ayinos`，预览读取 `__Host-ayinos-preview`；生产登录和会话签发 UI 待接入。
 
 每次签发预览能力时分配独立的 `<preview_id>.preview.localhost`，监听 `127.0.0.1:8781`。经会话及 Run 校验后，GET/HEAD 资源请求通过 `<data-dir>/run/previews/<run_id>.sock` 发往对应 Worker。升秩或撤权取消在途请求，后续私有预览需重新签发源与凭据。发送每块响应前复核 grant epoch 与 Run 秩。代理仅转发资源所需的 Accept 头，响应按白名单重建。私有响应及其错误页附带逐 Run CSP、no-referrer 和 same-origin CORP，Worker 正文按纯文本返回。
 

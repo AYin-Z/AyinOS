@@ -151,3 +151,25 @@ func (r *TokenRegistry) WithScope(ctx context.Context, jti string, visit func(To
 		return visit(e.scope.clone())
 	})
 }
+
+// Active inspects registry membership without re-entering the grant fence.
+// A caller using this for a projection must already hold the live grant epoch.
+func (r *TokenRegistry) Active(id string) bool {
+	e := r.entry(id)
+	return e != nil && time.Now().Before(e.scope.ExpiresAt)
+}
+
+// WithActivePreview holds the registration through a parent-frame decision.
+// Called inside the grant fence. Refuse a draining token immediately because
+// an existing preview delivery may already be waiting for the decision lock.
+func (r *TokenRegistry) WithActivePreview(id, preview string, decide func() error) error {
+	entry := r.entry(id)
+	if entry == nil || !entry.delivery.TryRLock() {
+		return errUnauthorized
+	}
+	defer entry.delivery.RUnlock()
+	if entry.revoked || entry.scope.PreviewID != preview || !time.Now().Before(entry.scope.ExpiresAt) {
+		return errUnauthorized
+	}
+	return decide()
+}

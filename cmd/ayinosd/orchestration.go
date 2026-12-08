@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -19,7 +20,9 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/strata"
 	"ayinos/vessel"
+	"ayinos/web"
 )
 
 // A channel semaphore lets terminal event delivery abandon a queued CAS when
@@ -68,7 +71,7 @@ func (a *application) operator(r *http.Request, op string) (caller, error) {
 		return caller{subject: "owner"}, nil
 	}
 	s, err := a.session(r, "__Host-ayinos", "cockpit."+op)
-	if err != nil || !s.HumanSession {
+	if err != nil || (!s.HumanSession && op != "matters") {
 		return caller{}, axis.ErrAccessDenied
 	}
 	return caller{s.Subject, &s}, nil
@@ -115,6 +118,12 @@ func body(r *http.Request, v any) error {
 
 func (a *application) orchestration(w http.ResponseWriter, r *http.Request) {
 	op := filepath.Base(r.Pattern)
+	if r.Pattern == "GET /api/v1/strata/provenance/{id}" {
+		op = "provenance"
+	}
+	if r.Pattern == "POST /api/v1/runs/{id}/preview/decide" {
+		op = "preview.decide"
+	}
 	if op == "runs" {
 		op = "run"
 	}
@@ -135,11 +144,21 @@ func (a *application) orchestration(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
+	// Buffer bounded bodies before holding the delivery fence for mutations.
+	if err == nil && extendedMutation(op) {
+		var raw []byte
+		raw, err = io.ReadAll(r.Body)
+		if err != nil {
+			err = badRequest
+		} else {
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+	}
 	var data any
-	if err == nil && r.Method != http.MethodGet {
+	if err == nil && r.Method != http.MethodGet && !extendedMutation(op) {
 		data, err = a.operation(r, c, op)
 	}
-	if err == nil && (r.Method == http.MethodGet || op == "handoff") {
+	if err == nil && (r.Method == http.MethodGet || op == "handoff" || extendedMutation(op)) {
 		err = a.deliverOrchestration(w, r, c, op, data)
 		if err == nil {
 			return
@@ -177,7 +196,7 @@ func sendOrchestrationJSON(w http.ResponseWriter, data any) {
 func (a *application) deliverOrchestration(w http.ResponseWriter, r *http.Request, c caller, op string, data any) error {
 	controller := http.NewResponseController(w)
 	deliver := func(epoch int64) error {
-		if r.Method == http.MethodGet {
+		if r.Method == http.MethodGet || extendedMutation(op) {
 			var e error
 			data, e = a.operation(r, c, op)
 			if e != nil {
@@ -212,11 +231,22 @@ func (a *application) deliverOrchestration(w http.ResponseWriter, r *http.Reques
 		if e := controller.SetWriteDeadline(deadline); e != nil {
 			return e
 		}
-		sendOrchestrationJSON(w, data)
-		if e := controller.Flush(); e != nil {
-			panic(http.ErrAbortHandler)
+		flush := func() error {
+			if extendedMutation(op) {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				sendOrchestrationJSON(w, data)
+			}
+			if e := controller.Flush(); e != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return nil
 		}
-		return nil
+		if projection, ok := data.(provenanceDelivery); ok {
+			data = projection.body
+			return a.user.WithActiveVersions(r.Context(), []strata.VersionRef{projection.ref}, projection.cap, flush)
+		}
+		return flush()
 	}
 	if c.scope == nil {
 		return a.kernel.WithGrantEpoch(r.Context(), deliver)
@@ -228,7 +258,7 @@ func (a *application) deliverOrchestration(w http.ResponseWriter, r *http.Reques
 	visited := false
 	err = a.tokens.WithScope(r.Context(), cookie.Value, func(live vessel.TokenScope) error {
 		_, permitted := live.AllowedTools["cockpit."+op]
-		if !permitted || !live.HumanSession || live.Subject != c.subject || live.GrantEpoch != c.scope.GrantEpoch {
+		if !permitted || (!live.HumanSession && op != "matters") || live.Subject != c.subject || live.GrantEpoch != c.scope.GrantEpoch {
 			return axis.ErrAccessDenied
 		}
 		visited = true
@@ -244,6 +274,20 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 	ctx := r.Context()
 	id := r.PathValue("id")
 	switch op {
+	case "approval-intents", "evaluate-ring2", "tree", "approvals", "decide", "daily-digest", "rollback", "previews", "preview.decide", "summary", "nodes", "trace", "provenance":
+		return a.cockpitExtension(r, c, op)
+	case "matters":
+		if c.scope == nil {
+			return nil, axis.ErrAccessDenied
+		}
+		run, err := a.kernel.GetRun(ctx, c.scope.RunID)
+		if err != nil || run.MatterID != c.scope.MatterID {
+			return nil, axis.ErrAccessDenied
+		}
+		if err := a.readInputs(ctx, c, run.ID, run.TaintEgressRank); err != nil {
+			return nil, err
+		}
+		return map[string][]string{"matters": {run.MatterID}}, nil
 	case "envoys":
 		return a.registry, nil
 	case "run", "adopt":
@@ -450,6 +494,20 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		return nil, badRequest
 	}
 	in := axis.StartRunInput{RunInput: axis.RunInput{ID: q.ID, MatterID: m.ID, Strategy: q.Strategy, TaintEgressRank: rank}, Plan: q.Plan}
+	if in.Strategy == "single_agent" && in.Plan.Single.Model == "" {
+		routing := in.RunInput
+		if in.Plan.MaxEgressRank != nil {
+			routing.MaxEgressRank = *in.Plan.MaxEgressRank
+		}
+		model, err := a.rsi.selectModel(ctx, routing, m.SpaceID)
+		if err != nil {
+			return nil, err
+		}
+		if model != "" {
+			in.Plan.Single.Model = model
+			in.ContextBucket = m.SpaceID
+		}
+	}
 	if adopt {
 		var known bool
 		for _, e := range a.registry.Envoys {
@@ -508,6 +566,7 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 			children = append(children, child.ID)
 		}
 	}
+	a.stream.Publish(web.StreamEvent{MatterID: m.ID, RunID: q.ID, Type: "dag.node_state", State: "running"})
 	result := map[string]any{"run_id": q.ID, "matter_id": m.ID, "writer_epoch": 1, "children": children}
 	if a.offlineHarness != "" {
 		// The run is already committed even if fixture execution fails. Return
@@ -738,6 +797,8 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 	runner.Sandbox = a.sandbox
 	return runner.Run(ctx, env, vessel.EventStream{Write: func(ctx context.Context, e vessel.ExecutionEvent) error {
 		switch e.Kind {
+		case vessel.Progress:
+			a.stream.Publish(web.StreamEvent{Type: "step.delta", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, Delta: e.DeltaText})
 		case vessel.Started:
 			if e.Process == nil {
 				return axis.ErrTransition
@@ -763,6 +824,7 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 			if err := a.kernel.SettleStrategyStep(ctx, e.RunID, e.StepID, e.LeaseID, e.WriterEpoch, kind); err != nil {
 				return err
 			}
+			a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, State: string(kind)})
 			err := a.sandbox.RetireEmptyCgroup(vessel.LeaseCgroupPath(e.StepID, e.LeaseID))
 			if !errors.Is(err, os.ErrNotExist) {
 				return err

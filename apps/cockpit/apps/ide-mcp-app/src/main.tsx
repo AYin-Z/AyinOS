@@ -134,7 +134,7 @@ function Sidebar() {
         ) : <EmptyState title={loading ? "正在读取事项" : "暂无事项摘要"} />}
       </Card>
       {summary?.forge?.length
-        ? summary.forge.map((candidate) => <ForgeCard key={candidate.candidate_sha} candidate={candidate}
+        ? summary.forge.map((candidate) => <ForgeCard key={candidate.approval_url} candidate={candidate}
           onOpen={embedded ? (url) => { void openForge(url); } : undefined} />)
         : <ForgeCard />}
     </main>

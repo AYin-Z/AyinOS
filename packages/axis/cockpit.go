@@ -28,7 +28,7 @@ func (k *Kernel) EnsureOwnerSpace(ctx context.Context) error {
 func (k *Kernel) GetMatter(ctx context.Context, id string) (Matter, error) {
 	m := Matter{ID: id}
 	err := k.submit(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, "SELECT title,domain,asset_domain,space_id,max_egress_rank,budget_limit_microusd,token_limit FROM matters WHERE id=? AND space_id!='system:legacy'", id).Scan(&m.Title, &m.Domain, &m.AssetDomain, &m.SpaceID, &m.MaxEgressRank, &m.BudgetLimitMicrousd, &m.TokenLimit)
+		return tx.QueryRowContext(ctx, "SELECT title,domain,asset_domain,space_id,max_egress_rank,budget_limit_microusd,token_limit,token_spent,budget_spent_microusd FROM matters WHERE id=? AND space_id!='system:legacy'", id).Scan(&m.Title, &m.Domain, &m.AssetDomain, &m.SpaceID, &m.MaxEgressRank, &m.BudgetLimitMicrousd, &m.TokenLimit, &m.TokensSpent, &m.SpentMicrousd)
 	})
 	return m, err
 }
@@ -239,4 +239,113 @@ func (k *Kernel) CheckpointLease(ctx context.Context, run, requested string) (Le
 		return nil
 	})
 	return l, err
+}
+
+// CockpitSpaces enumerates space identities for the trusted host's ACL projection.
+func (k *Kernel) CockpitSpaces(ctx context.Context) ([]string, error) {
+	var spaces []string
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT id FROM spaces WHERE id!='system:legacy' ORDER BY id")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			spaces = append(spaces, id)
+		}
+		return rows.Err()
+	})
+	return spaces, err
+}
+
+type RunNode struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	State       string `json:"state"`
+	RunID       string `json:"run_id"`
+	ParentID    string `json:"parent_id,omitempty"`
+	WriterEpoch int64  `json:"writer_epoch,omitempty"`
+	LeaseID     string `json:"lease_id,omitempty"`
+}
+
+func (k *Kernel) MatterNodes(ctx context.Context, matter string, cap EgressRank) ([]RunNode, error) {
+	nodes := []RunNode{}
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id,'run',state,id,coalesce(parent_run_id,''),writer_epoch,'' FROM v2_runs WHERE matter_id=?1 AND taint_egress_rank<=?2
+ UNION ALL SELECT s.id,'step',s.status,r.id,r.id,0,coalesce(l.id,'') FROM steps s JOIN v2_runs r ON r.id=s.run_id LEFT JOIN leases l ON l.step_id=s.id AND l.state!='released' WHERE r.matter_id=?1 AND max(s.egress_rank,r.taint_egress_rank)<=?2 ORDER BY 2,1`, matter, cap)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var n RunNode
+			if err := rows.Scan(&n.ID, &n.Kind, &n.State, &n.RunID, &n.ParentID, &n.WriterEpoch, &n.LeaseID); err != nil {
+				return err
+			}
+			nodes = append(nodes, n)
+		}
+		return rows.Err()
+	})
+	return nodes, err
+}
+
+func (k *Kernel) SpaceMatters(ctx context.Context, space string, cap EgressRank) ([]string, error) {
+	var ids []string
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT id FROM matters WHERE space_id=? AND max_egress_rank<=? ORDER BY id", space, cap)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	})
+	return ids, err
+}
+
+// Under a caller-held delivery fence, append the adoption receipt without
+// promoting taint or changing any writer. Bind to the current run and rank.
+func (k *Kernel) AdoptPreview(ctx context.Context, actor Identity, run, preview string, rank EgressRank) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		g, ok := ctx.Value(humanGrantKey{}).(HumanGrant)
+		if !ok || g.Actor != actor {
+			return ErrAccessDenied
+		}
+		if err := g.check(ctx, tx); err != nil {
+			return err
+		}
+		return changed(tx.ExecContext(ctx, `INSERT INTO blackboard_entries(ref_id,matter_id,kind,space_id,egress_rank,summary,created_at)
+ SELECT ?,m.id,'human_override',m.space_id,r.taint_egress_rank,?,? FROM v2_runs r JOIN matters m ON m.id=r.matter_id
+ WHERE r.id=? AND m.space_id=? AND r.taint_egress_rank=? AND r.state='running'`, "preview-"+preview, "Adopted preview "+preview, k.timestamp(), run, g.SpaceID, rank))
+	})
+}
+
+func (k *Kernel) RunInputSpaces(ctx context.Context, run string) ([]string, error) {
+	var out []string
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT space_id FROM run_input_spaces WHERE run_id=? ORDER BY space_id", run)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out = append(out, id)
+		}
+		return rows.Err()
+	})
+	return out, err
 }

@@ -35,7 +35,7 @@ export function useRunStream(matter: string, run: string, enabled: boolean) {
     const seen = new Set<string>();
 
     function refresh(event: StreamEvent) {
-      if (event.type === "approval.pending") void client.invalidateQueries({ queryKey: ["approvals"] });
+      if (event.type === "approval.pending" || event.type === "approval.decided") void client.invalidateQueries({ queryKey: ["approvals"] });
       if (event.type === "lens.metrics") void client.invalidateQueries({ queryKey: ["lens"] });
       if (refreshTimer !== undefined) return;
       refreshTimer = window.setTimeout(() => {

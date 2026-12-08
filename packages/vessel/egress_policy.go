@@ -233,3 +233,12 @@ func parseProvider(f map[string]string) (providerPolicy, error) {
 	}
 	return p, nil
 }
+
+// ProviderClearances returns just the configured routing identities and ceilings.
+func (p *EgressPolicy) ProviderClearances() map[string]EgressRank {
+	out := make(map[string]EgressRank, len(p.providers))
+	for id, policy := range p.providers {
+		out[id] = policy.MaxEgressRank
+	}
+	return out
+}
