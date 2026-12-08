@@ -1,6 +1,6 @@
 # RFC-0003：五层正交解耦、分层沙箱、双向热切与外部 Agent 纳新
 
-- **状态**：`Revised Draft (v2)`（已吸收首轮批注：新增分层沙箱架构 S0–S3、双向接管解耦 `ayinos run/attach/adopt`、修正 `AyinLink` 全能智能路由定位、锁定 MCP Gateway 与热切对账规则）
+- **状态**：`Revised Draft (v3)`（已吸收二轮批注：Tier S1 支持「读全局×写精准」多项目/运维视野、原生经 MCP Gateway 操控跨机浏览器/桌面/CUA + 默认经 `AyinLink` 顺畅出网[仅封内网管理端口与密钥]，仅 Tier S2 陌生代码强断网）
 - **日期**：2026-12-08
 - **关联共识**：`Q4`（双物理执行形态）、`Q7`（五层解耦 + 统一本机 MCP Gateway + 单源声明式 Skill）、`Q8`（双轨热切 + Token 吊销）、`Q9`（纵向 MCP × 横向 A2A）、ARTEX 实战压测（双向桥接 + 供应链纳新管线）
 - **前置依赖**：[RFC-0001 (v2)](RFC-0001-control-plane-scheduler-and-dispatch.md) · [RFC-0002 (v2)](RFC-0002-multi-orchestration-and-self-evolution.md)
@@ -72,22 +72,24 @@ type HarnessAdapter interface {
 **双向接管协议（Human ↔ Envoy 完全双向解耦，不再割裂为两套世界）**：
 1. **人接管参谋起的 Run（Downstream Takeover）**：参谋派出的 `Run#42` 跑到一半你想亲自上手，执行 `ayinos attach Run#42`（或在 Web 驾驶舱点「我来接管」）→ 走标准检查点交接吊销旧 AI Token，把同一个 Worktree、黑板上下文与你的个人交互式终端/Codex 直接交到你手里，结束后写回 `human_override`；
 2. **参谋接管人手起的工作（Upstream Adoption）**：你自己直接拉起的工作——无论是通过轻量包装 `ayinos run codex` 启动（原生享受 Sentinel 计费 + MCP Gateway + 留痕），还是在任意本地目录临时执行 `ayinos adopt . --to architect`——干到一半不想自己盯时，一键把当前脏树基线、近期命令/对话摘要登记为 `Matter/Run` 交接给架构师或项目经理继续收尾；
-3. **带外逃生保留**：当 `ayinosd` 自身宕机维护时，你随时仍可在终端直接裸跑原生 `codex` / `claude` 救火，绝不被控制面锁死。
+3. **带外逃生保留（应急手动开关）**：当 `ayinosd` 自身出 Bug 崩溃、死循环或升级停机时，你随时仍可在终端直接敲原生 `codex` / `claude` 照常干活与救火，绝不被控制面锁死。
 
 ---
 
-## 3. 分层沙箱架构（Sandbox Architecture · 批注新增核心章节）
+## 3. 分层沙箱架构（Sandbox Architecture · v3 校准版：读全局 × 写精准 × 原生跨机 CUA）
 
-Agent 工程里“一刀切全上 Docker”会拖慢高频编码并吃爆 45 GiB 宿主机，“完全不隔离”又会把 `~/.ssh`、`.env`、微信归档和核心库裸露给失控代码或恶意依赖。AyinOS 在 `ayin-server` 采用**四档按风险分级的沙箱矩阵**：
+Agent 工程里不能为了安全把个人助手关进“断网盲盒”：日常需要**统观全局（多项目协同、系统运维排查）**，更需要**从服务器直接原生操控手里电脑的浏览器、桌面与 CUA**。核心原则是 **「视野与跨机能力放开，写破坏半径与密钥面锁死，陌生代码才强断网」**：
 
-| 沙箱档位 | 适用场景 | 底层 Linux 隔离机制 | 文件系统可见性 | 网络与资源护栏 | 启动开销 |
+| 沙箱档位 | 适用场景 | 底层 Linux 隔离机制 | 文件系统与全局视野边界 | 网络、跨机 CUA 与资源护栏 | 启动开销 |
 |---|---|---|---|---|---|
-| **Tier S0 · 进程内只读** | `InProcessThinRunner`（参谋日常对话、智囊团发言、摘要） | 同进程受限 Go 协程（无 Shell 执行原语） | 零本地文件系统写权限；仅经 MCP Gateway 只读受权数据 | 仅直连本机 Sentinel + 内存 MCP Gateway；受活性超时与预算限制 | `< 1ms` |
-| **Tier S1 · 轻量工作树沙箱**（日常编码主力） | Codex / DSH / Claude 在隔离 Git Worktree 写代码、跑单测 | **`bubblewrap (bwrap)`（User + Mount + PID Namespace）+ `cgroups v2` 切片 + 独立 `PGID`** | 系统只读（`/usr`, `/lib`, 工具链）；**仅读写挂载本次 Worktree + `/tmp/ayinos-run/<step_id>` + 构建缓存**；**物理隐藏** `~/.ssh`、`/srv/data/ayinos/secrets`、`~/.hermes/.env`、`/srv/data/ayin-wechat`、`axis.db`、`strata.db` | 受控回环代理：默认仅通 `127.0.0.1` Sentinel 与 MCP Gateway（需拉依赖时按策略显式授权出口）；`cgroups v2` 设 `MemoryHigh / MemoryMax`（如 `6 GiB`）与 `PidsMax` 防编译打爆宿主机 OOM | **`< 15ms`**，零镜像膨胀 |
-| **Tier S2 · 强隔离无网/受限容器** | 陌生外部仓库体检（如 ARTEX）、未知 `npm/pip` 构建、外部 Agent Conformance 实测、不可信脚本执行 | **Rootless Docker / Podman 容器**（`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only` 根文件系统） | 仅挂临时可丢弃卷，宿主机目录零可见 | 体检阶段强制 **`--network=none`**；实测阶段仅开放最小白名单；强制 `--memory` / `--cpus` / `--pids-limit` 硬限，跑完即 `--rm` 销毁 | `~0.5–2s` |
-| **Tier S3 · 宿主机受控操作面** | 启停 systemd、清理磁盘、执行备份校验、切换 release（Wave 0 / 灰度发布） | **严禁给任何 Agent 沙箱开 `sudo` 或挂 `docker.sock`** | 仅由无 LLM 确定性 **`Ops Surface`**（继承 `/srv/dsh-bridge` 白名单原语 + `shell=False` + `realpath` 校验 + 强制脱敏）执行 | 固定动作白名单 + L2/Ring-0 审批回执 + 自动回滚保险丝 | 按操作 |
+| **Tier S0 · 进程内只读** | `InProcessThinRunner`（参谋日常对话、智囊团、摘要） | 同进程受限 Go 协程（无 Shell） | 零本地写权限；可经 MCP Gateway 读全机受权记忆与 `ops.read.*` 全局诊断视图 | 仅通本机 Sentinel + 内存 MCP Gateway（**可直接经 MCP Gateway 调跨机只读查询与轻 CUA 动作**）；活性超时 + 预算硬顶 | `< 1ms` |
+| **Tier S1 · 日常工作树与多项目沙箱**（主力编码 / 多项目协同 / 运维排查） | Codex / DSH / Claude 改代码、跨多仓联调、系统运维只读排查、跨机浏览器与桌面 CUA 任务 | **`bubblewrap (bwrap)`（User + Mount + PID NS）+ `cgroups v2` 切片 + 独立 `PGID`** | **读全局 × 写精准**：<br>• 系统库只读；<br>• **支持按 `Matter.scopes` 挂载多个只读参考仓库**（如同时读 `AyinOS` + `AyinLink` + `ayin-magic` + `/srv/ops`）与全机只读 `ops.read.*` MCP；<br>• **仅对获准的 `1..N` 个目标 Worktree 与 `/tmp/ayinos-run/<step_id>` 开放写权**；<br>• **OS 级物理隐藏** `~/.ssh`、`/srv/data/ayinos/secrets`、`~/.hermes/.env`、`/srv/data/ayin-wechat`、`axis.db`、`strata.db` | • **原生跨机协同（核心需求）**：通过 `127.0.0.1` 统一本机 MCP Gateway（`desktop.win1.*` / `browser.win1.*` / `cua.win1.*` / `node.*`）**直接原生操控 `ayin-win1` / `ayin-win2` 浏览器、桌面与 CUA**（通道与鉴权由主核 + `AyinLink` 托管，沙箱不裸持 SSH 私钥）；<br>• **默认顺畅出网**：允许经本机 `AyinLink` 智能代理访问外网（国内直连/海外智能/校网 aTrust/AI 走 SG 池），**仅阻断直连宿主机敏感内网管理端口**（如 `9090`、`7474`、`8000`、`6333`）；<br>• `cgroups v2` 限 `MemoryMax`（如 `6 GiB`）与 `PidsMax` 防 OOM | **`< 15ms`**，零镜像膨胀 |
+| **Tier S2 · 强隔离无网容器** | 陌生外部仓库体检（如 ARTEX）、未知 `npm/pip` 依赖构建、外部 Agent Conformance 实测、不可信脚本 | **Rootless Docker / Podman 容器**（`--cap-drop=ALL`, `no-new-privileges`, `--read-only` 根） | 仅挂临时可丢弃卷，宿主机目录零可见 | 体检强制 **`--network=none`（真断网）**；实测阶段仅开放最小白名单；强制 `--memory`/`--cpus`/`--pids-limit` 硬限，跑完 `--rm` 销毁 | `~0.5–2s` |
+| **Tier S3 · 宿主机受控操作面** | 运维排查出根因后执行真实写操作：启停 systemd、改宿主机配置、清磁盘、切 release | **严禁给任何 Agent 沙箱开 `sudo` 或挂 `docker.sock`** | 仅由无 LLM 确定性 **`Ops Surface`**（`/srv/dsh-bridge` 同款白名单原语 + `shell=False` + `realpath` + 脱敏）执行 | 固定动作白名单 + L1/L2/Ring-0 审批回执 + 自动回滚保险丝 | 按操作 |
 
-> **关键不变量**：`Tier S1` 与 `Tier S2` 沙箱均从**操作系统命名空间层面**让 Agent 看不到真实 API Key、SSH 私钥、微信原文与 `axis.db`/`strata.db` 文件——即便模型遭遇最恶劣的间接 Prompt 注入尝试 `cat ~/.hermes/.env` 或 `sqlite3 axis.db`，在 OS 层直接返回 `ENOENT`。
+> **如何支持“系统运维”与“多项目协同”闭环？**
+> - **系统运维**：Agent 在 Tier S0/S1 内通过 `ops.read.*` MCP（systemd/journal/ss/df/docker/inventory 全机只读 + 自动脱敏）与只读挂载 `/srv/ops` **完整统观全机状态并定位根因** → 生成结构化变更单 → 获批后交由 **Tier S3 无 LLM `Ops Surface`** 确定性落地并留回滚点；
+> - **多项目协同**：单个 `Matter` 可声明多个只读依赖仓与多个可写 Worktree（每个 Worktree 各自持锁、各跑对应门禁），统一由 `supervisor_dag` 编排跨仓联调。
 
 ---
 
@@ -125,12 +127,8 @@ Agent 工程里“一刀切全上 Docker”会拖慢高频编码并吃爆 45 GiB
 
 ---
 
-## 6. v0.2 必建边界 & 待你批注确认的 3 个新增细节点
+## 6. v0.2 必建边界 & 收敛状态
 
-- **v0.2 必建**：Sentinel 本地代理 + 统一本机 MCP Gateway（Streamable HTTP）+ **Tier S0 & Tier S1（`bwrap` + `cgroups v2`）沙箱** + 单源 `registry/skills/` & 4 个个人常驻 `registry/envoys/` + `InProcessThinRunner` / `codex` / `dsh` 适配器 + 双向接管 CLI（`ayinos run/attach/adopt`）与双轨热切。
+- **v0.2 必建**：Sentinel 本地代理 + 统一本机 MCP Gateway（Streamable HTTP）+ **Tier S0 & Tier S1（`bwrap` + `cgroups v2`，读全局×写精准 + 原生跨机 CUA MCP 通道 + 默认经 `AyinLink` 出网）** + 单源 `registry/skills/` & 4 个个人常驻 `registry/envoys/` + `InProcessThinRunner` / `codex` / `dsh` 适配器 + 双向接管 CLI（`ayinos run/attach/adopt`）与双轨热切。
 - **v0.3+ 预留**：Tier S2 自动化外部仓库纳新管线、横向 A2A 实接（Hermes / ARTEX 等）、外派硬隔离 Envoy。
-
-### 请针对本轮新增内容批注确认：
-1. **Tier S1 编码沙箱底座选型**：在 `ayin-server`（Linux 7.0）上日常高频编码采用 **`bubblewrap (bwrap)` + `cgroups v2`**（`<15ms` 启动、物理隐藏 `~/.ssh`/密钥/微信库/核心 DB、防编译 OOM），陌生外部仓库体检与构建才启 **Tier S2 Rootless 容器**；这个分层是否符合你对性能与安全的平衡？
-2. **Tier S1 网络默认策略**：日常编码沙箱默认**仅通 `127.0.0.1`（Sentinel + MCP Gateway，离线 `GOPROXY=off` / 本地缓存）**，只有明确声明 `need_package_fetch` 的安装步骤才临时放行经 `AyinLink` 代理拉依赖（防恶意包静默外传代码），是否认可？
-3. **双向接管入口**：通过极轻命令 `ayinos run <harness>` / `ayinos attach <run_id>` / `ayinos adopt . --to <envoy>` 实现“你接管参谋 Run”与“参谋接管你直起的工作”双向打通，同时保留原生 `codex`/`claude` 裸跑逃生口，是否符合你的工作流？
+- **请确认**：校准后的 **§3 分层沙箱（读全局 × 写精准 + 原生跨机浏览器/桌面/CUA + 默认经 `AyinLink` 顺畅出网、仅 Tier S2 强断网）** 是否已完全贴合你的多机与运维诉求？
