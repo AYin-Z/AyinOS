@@ -15,3 +15,13 @@
 交接以业务键核对会话的 pending、dispatched 和 unknown 动作。进程按引用、文件按路径核对，来源记录为执行方观测。三类清单按键排序并拒绝重复项。动作在接管前结算时，可以重新调用 `InventoryHandoff` 刷新动作清单，进程和文件证据仍须匹配原盘点。
 
 引用动作使用 `PrepareWithReference`，传入 `ReferenceBinding{QueryActionID, Digest}`。摘要须与动作的 `Hash` 一致，查询动作须是同一运行内已确认的 L1 本地查询。引用、动作和预算一起提交，可按准备后的动作 ID 调用 `GetReferenceBinding` 读回。需要展示引用的调用方仍负责在读取数据时复核可见性。
+
+### v0.2 单写者内核
+
+Linux 装配层用 `OpenKernel(KernelOptions{Profile: ..., DataDir: ...})` 打开目录下的 `axis.db`，退出时调用 `Close`。同一目录只允许一个 Kernel 持有派发权。旧版 `Open(path)` 与新版入口共用事务化迁移。历史 Run 在 `v2_runs` 沿用原 ID，投影至隔离空间 `system:legacy`，污点为 3，无授权。旧运行、预算与未决回执仍通过原账本接口对账。
+
+Eval、Demo 和 PrivateBench 要求启动器提供私有空目录。部署自定义生产路径时，将其列入 `ProductionRoots`。装配层按 `Profile().Capabilities()` 配置适配器并落实网络、凭据及挂载隔离。PrivateBench 内核库仅驻内存。
+
+`EvaluateSpaceACL` 返回指定角色、空间、等级的当前授权和全局 epoch。交付方在共用围栏内复验授权与目的地清关，先调用 `RecordRunInput` 持久化实际来源，再交付字节。`WriteBlackboard` 按已登记来源、显式版本引用和 Run 污点裁决。人工降密由可信传输层验证绑定本次输出与来源版本的 L2 回执，再调用 `PublishDeclassified`。
+
+`ReserveLease` 提交 attempt 和独占 cgroup 路径，`ActivateLease` 接收宿主已验证的启动回调。`ScanStaleLeases` 只读返回待对账清单，含启动回调丢失的预留记录。宿主按 `PreviousBoot` 区分已重启的机器与同一 boot 内的遗留进程，确认退出和清理后调用 `ReleaseLease`。S1 宿主通过 `RevocationFence` 在 IAM 提交前同步完成相关 cgroup 和挂载清理。

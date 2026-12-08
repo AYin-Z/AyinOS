@@ -1,0 +1,167 @@
+package axis
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+)
+
+type Matter struct {
+	ID, Title, Domain, AssetDomain, SpaceID string
+	BudgetLimitMicrousd, TokenLimit         int64
+	MaxEgressRank                           EgressRank
+}
+
+type RunInput struct {
+	ID, MatterID, ParentRunID, Strategy string
+	TaintEgressRank                     EgressRank
+	ExperimentID, TreatmentArm          string
+	Seed, EpochIdx                      *int64
+}
+
+type Step struct {
+	ID, RunID, Kind, AdapterKind string
+	EgressRank                   EgressRank
+	Metadata                     json.RawMessage
+}
+
+func (k *Kernel) CreateMatter(ctx context.Context, m Matter) error {
+	if strings.HasPrefix(m.ID, "legacy:") || m.SpaceID == "system:legacy" {
+		return ErrAccessDenied
+	}
+	if m.AssetDomain == "" {
+		m.AssetDomain = "personal"
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		now := k.timestamp()
+		return changed(tx.ExecContext(ctx, `INSERT INTO matters
+		 (id,title,domain,asset_domain,space_id,budget_limit_microusd,token_limit,max_egress_rank,created_at,updated_at)
+		 SELECT ?,?,?,?,id,?,?,?,?,? FROM spaces WHERE id=? AND max_egress_rank>=?`,
+			m.ID, m.Title, m.Domain, m.AssetDomain, m.BudgetLimitMicrousd, m.TokenLimit, m.MaxEgressRank, now, now, m.SpaceID, m.MaxEgressRank))
+	})
+}
+
+func (k *Kernel) FinishMatter(ctx context.Context, id, outcome string) error {
+	if outcome != "done" && outcome != "failed" {
+		return ErrTransition
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		return changed(tx.ExecContext(ctx, `UPDATE matters SET state=?,updated_at=? WHERE id=? AND state='open'
+		 AND NOT EXISTS(SELECT 1 FROM v2_runs WHERE matter_id=matters.id AND state NOT IN ('succeeded','failed','canceled'))`, outcome, k.timestamp(), id))
+	})
+}
+
+func (k *Kernel) CreateRun(ctx context.Context, r RunInput) error {
+	if !r.TaintEgressRank.valid() {
+		return ErrTransition
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		now := k.timestamp()
+		if r.ParentRunID != "" {
+			var depth int
+			var parentRank EgressRank
+			err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id,parent,rank,depth) AS (
+			 SELECT id,parent_run_id,taint_egress_rank,1 FROM v2_runs WHERE id=? AND matter_id=? AND state='running'
+			 UNION ALL SELECT r.id,r.parent_run_id,r.taint_egress_rank,a.depth+1 FROM ancestors a JOIN v2_runs r ON r.id=a.parent)
+			 SELECT coalesce(max(depth),0),coalesce(max(rank),0) FROM ancestors`, r.ParentRunID, r.MatterID).Scan(&depth, &parentRank)
+			if err != nil {
+				return err
+			}
+			if depth == 0 || depth >= 4 {
+				return ErrTransition
+			}
+			r.TaintEgressRank = max(r.TaintEgressRank, parentRank)
+		}
+		err := changed(tx.ExecContext(ctx, `INSERT INTO v2_runs
+		 (id,matter_id,parent_run_id,strategy,taint_egress_rank,experiment_id,treatment_arm,seed,epoch_idx,created_at,updated_at)
+		 SELECT ?,id,nullif(?,''),?,?,nullif(?,''),nullif(?,''),?,?,?,? FROM matters
+		 WHERE id=? AND state='open' AND max_egress_rank>=?`,
+			r.ID, r.ParentRunID, r.Strategy, r.TaintEgressRank, r.ExperimentID, r.TreatmentArm, r.Seed, r.EpochIdx, now, now, r.MatterID, r.TaintEgressRank))
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO run_input_spaces(run_id,space_id)
+		 SELECT ?,space_id FROM matters WHERE id=? UNION SELECT ?,space_id FROM run_input_spaces WHERE run_id=?`, r.ID, r.MatterID, r.ID, r.ParentRunID)
+		return err
+	})
+}
+
+// RunSnapshot carries the committed strategy checkpoint and numeric taint floor.
+type RunSnapshot struct {
+	RunInput
+	State                      string
+	WriterEpoch, CheckpointSeq int64
+	StateBlob                  json.RawMessage
+}
+
+func (k *Kernel) GetRun(ctx context.Context, id string) (RunSnapshot, error) {
+	var run RunSnapshot
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		var state string
+		err := tx.QueryRowContext(ctx, `SELECT id,matter_id,coalesce(parent_run_id,''),strategy,taint_egress_rank,
+		 coalesce(experiment_id,''),coalesce(treatment_arm,''),seed,epoch_idx,state,writer_epoch,checkpoint_seq,state_blob
+		 FROM v2_runs WHERE id=?`, id).Scan(&run.ID, &run.MatterID, &run.ParentRunID, &run.Strategy, &run.TaintEgressRank,
+			&run.ExperimentID, &run.TreatmentArm, &run.Seed, &run.EpochIdx, &run.State, &run.WriterEpoch, &run.CheckpointSeq, &state)
+		run.StateBlob = json.RawMessage(state)
+		return err
+	})
+	if err != nil {
+		return RunSnapshot{}, err
+	}
+	return run, nil
+}
+
+func (k *Kernel) FinishRun(ctx context.Context, id, outcome string) error {
+	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
+		return ErrTransition
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		return changed(tx.ExecContext(ctx, `UPDATE v2_runs SET state=?,updated_at=? WHERE id=? AND state='running'
+		 AND NOT EXISTS(SELECT 1 FROM steps WHERE run_id=v2_runs.id AND status IN ('pending','leased','running'))
+		 AND NOT EXISTS(SELECT 1 FROM v2_runs child WHERE child.parent_run_id=v2_runs.id AND child.state NOT IN ('succeeded','failed','canceled'))`, outcome, k.timestamp(), id))
+	})
+}
+
+// PromoteRunTaint raises the floor for inputs already bound to the run's space.
+// Use RecordRunInput before delivering bytes from another space.
+func (k *Kernel) PromoteRunTaint(ctx context.Context, run string, rank EgressRank) error {
+	return k.submit(ctx, func(tx *sql.Tx) error { return k.promote(ctx, tx, run, rank) })
+}
+
+func (k *Kernel) promote(ctx context.Context, tx *sql.Tx, run string, rank EgressRank) error {
+	if !rank.valid() {
+		return ErrTransition
+	}
+	return changed(tx.ExecContext(ctx, `UPDATE v2_runs SET taint_egress_rank=max(taint_egress_rank,?),updated_at=?
+	 WHERE id=? AND state='running' AND ?<=(SELECT max_egress_rank FROM matters WHERE id=matter_id)`, rank, k.timestamp(), run, rank))
+}
+
+// RecordRunInput is called by the trusted delivery layer under its delivery
+// fence before exposing any input. Space provenance survives caller restarts.
+func (k *Kernel) RecordRunInput(ctx context.Context, run, space string, rank EgressRank) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		if err := requireGrant(ctx, tx, GrantKey{"run:" + run, space, "read_full"}, rank); err != nil {
+			return err
+		}
+		if err := k.promote(ctx, tx, run, rank); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO run_input_spaces VALUES(?,?) ON CONFLICT DO NOTHING`, run, space)
+		return err
+	})
+}
+
+func (k *Kernel) CreateStep(ctx context.Context, s Step) error {
+	if len(s.Metadata) == 0 {
+		s.Metadata = json.RawMessage("{}")
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		if err := k.promote(ctx, tx, s.RunID, s.EgressRank); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO steps(id,run_id,kind,adapter_kind,egress_rank,metadata_json)
+		 SELECT ?,id,?,?,taint_egress_rank,? FROM v2_runs WHERE id=?`, s.ID, s.Kind, s.AdapterKind, string(s.Metadata), s.RunID)
+		return err
+	})
+}
