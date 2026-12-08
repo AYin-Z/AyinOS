@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  esbuild: true
+
+overrides:
+  use-sync-external-store: "^1.6.0"
