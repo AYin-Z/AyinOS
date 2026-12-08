@@ -54,7 +54,8 @@
 - **双时钟正交契约（防虚拟快进误杀子进程）**：
   - **`DomainClock`**（依赖注入，领域逻辑严禁裸调 `time.Now()`）：驱动 `ayin-chronos` 节律、RSI 灰度观察窗、`evolution_lessons` 冷却期、Bandit 聚合、记忆衰减及评测模式下的 UUIDv7 生成；
   - **`RuntimeMonotonicClock`**（真实 OS 单调时钟）：专用于真实子进程 `leases` 心跳超时、`SIGTERM → 5s SIGKILL` 宽限、HTTP/SQLite I/O 超时，确保快进 `DomainClock` 永不误杀活跃子进程。
-- **实例启动契约**：在打开任何数据库、加载密钥或连接服务之前解析并锁定 `prod|eval|demo` profile，拒绝冲突参数。Eval/Demo 启动器以独立 OS 身份/命名空间创建私有空目录（0700），分配私有 runtime、UDS 和独立端口，清空继承环境凭据，只挂只读合成夹具。通过挂载与网络命名空间屏蔽生产 DB、密钥、Forge、Ops、生产 UDS 和服务发现；拒绝目录别名、旧目录、生产资源引用及端点冲突。离线 Demo 锁定 Cassette 回放并断网，缺录制或未命中即失败。验收含 prod 与 eval 同时启动。
+- **实例启动契约**：在打开任何数据库、加载密钥或连接服务之前解析并锁定 `prod|eval|demo|private-bench` profile，拒绝冲突参数。Eval/Demo 启动器以独立 OS 身份/命名空间创建私有空目录（0700），分配私有 runtime、UDS 和独立端口，清空继承环境凭据，只挂只读合成夹具。通过挂载与网络命名空间屏蔽生产 DB、密钥、Forge、Ops、生产 UDS 和服务发现；拒绝目录别名、旧目录、生产资源引用及端点冲突。离线 Demo 锁定 Cassette 回放并断网，缺录制或未命中即失败。验收含 prod 与 eval 同时启动。
+- **`private-bench`（仅限 MemOS 切流 S2 盲评）**：用独立只读进程挂载经授权、已定级的冻结私有快照与只读 50 题黄金集，核对两者版本及摘要。沿用非生产实例的身份、凭据和命名空间隔离。只在内存计算，经本地只读结果通道返回指标。生产库、Forge、Ops 均无写入路径，禁用外部动作、录制及遥测外发。唯一推理出口为本机 GPU 或 ADR-0008 签审的 `official_compliant_direct` 直连 API。逐题按题目与实际召回材料的最高 `egress_rank` 校验目的地，rank 3 仅本机 GPU，缺许可或可用合规端点即停。
 
 ### 2.2 与 v0.1 既有 `packages/axis` 的继承映射（不推翻已验证底座）
 
@@ -82,7 +83,7 @@
 
 下列为目标结构。v0.1 已有 `runs(id,task,state,reserved)`，以及引用原 Run ID 的门禁、动作和预算。升级先做一致备份并关闭派发，在单个版本化迁移事务中建立新表与 `runs_new`，保留原四列和原 ID，按原 task 映射 Matter；无确证的历史空间使用隔离空间、无 grant、污点 3。保留每笔预留和终态回执，未终结的旧状态须先恢复对账，禁止自动重派。按 SQLite 重建表流程在独占连接临时停用外键检查，复制、换名、恢复索引和触发器，提交前核对行数、预算合计、门禁与回执，运行 `foreign_key_check` 并原子推进 `user_version`，失败回滚，重新启用外键。迁移器识别已完成版本；携历史 Run、审批及 unknown 动作的旧库须两次启动结果一致。旧入口统一经新版账本写入，事务同时维护原四列、预算和新版 Run。未知旧状态保持封锁，升级失败从一致备份恢复。
 
-IAM 变更与撤权在同一事务递增全局 `grant_epoch`，每次交付按 ADR-0008 §2.1 复核。角色按操作显式匹配：read_summary 仅读已清关摘要，read_full 可读正文，write、curate、admin 分别授权写入、纠错和管理，不隐含跨空间读取。external 空间仅接收 rank 0 且显式获写授权的已发布内容或本空间输入。父→子 `includes_readonly` 仅允许显式包含范围的读取，无反向授权，不传写/管理，取各上限交集；strict 子空间需显式授权。`kind='eval'` 仅隔离 eval profile 可创建/打开；Demo 使用专属合成空间。未知入口默认 cap 0 且无 grant，拒绝交付（rank 0 本身不授予读取权）。
+撤权先按 ADR-0008 §2.1 在挂载围栏内同步终止受影响的 S1 Step 并拆除挂载命名空间，再在 IAM 变更事务中递增全局 `grant_epoch`，每次交付按 ADR-0008 §2.1 复核。角色按操作显式匹配：read_summary 仅读已清关摘要，read_full 可读正文，write、curate、admin 分别授权写入、纠错和管理，不隐含跨空间读取。external 空间仅接收 rank 0 且显式获写授权的已发布内容或本空间输入。父→子 `includes_readonly` 仅允许显式包含范围的读取，无反向授权，不传写/管理，取各上限交集；strict 子空间需显式授权。`kind='eval'` 仅隔离 eval profile 可创建/打开；Demo 使用专属合成空间。未知入口默认 cap 0 且无 grant，拒绝交付（rank 0 本身不授予读取权）。
 
 ```sql
 -- 0. 权威 IAM / SpaceACL（ADR-0008：axis.db 为唯一真源，不设多余 allow_cross_egress 字段）
@@ -96,8 +97,8 @@ CREATE TABLE spaces (
     space_id            TEXT PRIMARY KEY,          -- 'owner:personal' | 'social:friend:<slug>' | 'project:<slug>' | 'research:<slug>' | 'external:<slug>' | 'system:<slug>'
     kind                TEXT NOT NULL CHECK(kind IN ('owner','social_friend','project','research','external','system','eval')),
     display_name        TEXT NOT NULL,
-    default_egress      INTEGER NOT NULL CHECK(default_egress BETWEEN 0 AND 3),
-    max_allowed_egress  INTEGER NOT NULL CHECK(max_allowed_egress BETWEEN 0 AND 3),
+    default_egress      INTEGER NOT NULL CHECK(typeof(default_egress)='integer' AND default_egress IN (0,1,2,3)),
+    max_allowed_egress  INTEGER NOT NULL CHECK(typeof(max_allowed_egress)='integer' AND max_allowed_egress IN (0,1,2,3)),
     isolation_mode      TEXT NOT NULL DEFAULT 'strict' CHECK(isolation_mode IN ('strict','inherit_parent')),
     created_at          TEXT NOT NULL,
     archived_at         TEXT,
@@ -110,7 +111,7 @@ CREATE TABLE space_edges (
     parent_space_id     TEXT NOT NULL REFERENCES spaces(space_id),
     child_space_id      TEXT NOT NULL REFERENCES spaces(space_id),
     edge_kind           TEXT NOT NULL CHECK(edge_kind IN ('subspace_of','includes_readonly')),
-    max_egress_cap      INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
+    max_egress_cap      INTEGER NOT NULL CHECK(typeof(max_egress_cap)='integer' AND max_egress_cap IN (0,1,2,3)),
     PRIMARY KEY (parent_space_id, child_space_id),
     CHECK (parent_space_id != child_space_id)
 );
@@ -121,7 +122,7 @@ CREATE TABLE space_grants (
     principal_id        TEXT NOT NULL,             -- 'owner:ayin' | 'envoy:<id>' | 'run:<id>' | 'group:<surface_id>'
     space_id            TEXT NOT NULL REFERENCES spaces(space_id),
     role                TEXT NOT NULL CHECK(role IN ('read_summary','read_full','write','curate','admin')),
-    max_egress_cap      INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
+    max_egress_cap      INTEGER NOT NULL CHECK(typeof(max_egress_cap)='integer' AND max_egress_cap IN (0,1,2,3)),
     granted_by          TEXT NOT NULL,
     granted_at          TEXT NOT NULL,
     expires_at          TEXT,
@@ -135,7 +136,7 @@ CREATE TABLE threads (
     channel         TEXT NOT NULL,                 -- 'feishu' | 'web' | 'cli' | 'eval' (仅隔离评测实例)
     external_chat   TEXT NOT NULL DEFAULT '',      -- e.g. feishu chat_id
     external_thread TEXT NOT NULL DEFAULT '',      -- 飞书统一键: thread_id || root_message_id || message_id
-    surface_cap     INTEGER NOT NULL DEFAULT 0 CHECK(surface_cap BETWEEN 0 AND 3),
+    surface_cap     INTEGER NOT NULL DEFAULT 0 CHECK(typeof(surface_cap)='integer' AND surface_cap IN (0,1,2,3)),
     default_envoy   TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
@@ -149,7 +150,7 @@ CREATE TABLE matters (
     title                 TEXT NOT NULL,
     status                TEXT NOT NULL,           -- 'open' | 'waiting_human' | 'paused' | 'done' | 'failed' | 'archived'
     space_id              TEXT NOT NULL REFERENCES spaces(space_id),
-    max_egress_cap        INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
+    max_egress_cap        INTEGER NOT NULL CHECK(typeof(max_egress_cap)='integer' AND max_egress_cap IN (0,1,2,3)),
     asset_domain          TEXT NOT NULL DEFAULT 'personal' CHECK(asset_domain IN ('personal','local_host','external_prod')),
     priority              INTEGER NOT NULL DEFAULT 10, -- 数值越小优先级越高 (P0=0..P4=40)
     budget_limit_microusd INTEGER NOT NULL DEFAULT 0,  -- 费用上限（微美元，1 USD = 1_000_000）
@@ -186,7 +187,7 @@ CREATE TABLE runs (
     checkpoint_seq         INTEGER NOT NULL DEFAULT 0,
     scopes_json            TEXT NOT NULL DEFAULT '[]', -- 路径/资源作用域白名单
     space_grants_json      TEXT NOT NULL DEFAULT '[]', -- 窄化后的空间授权快照
-    taint_egress_rank      INTEGER NOT NULL DEFAULT 0 CHECK(taint_egress_rank BETWEEN 0 AND 3), -- 单调高水位污点，热切/升格严禁降级外泄
+    taint_egress_rank      INTEGER NOT NULL DEFAULT 0 CHECK(typeof(taint_egress_rank)='integer' AND taint_egress_rank IN (0,1,2,3)), -- 单调高水位污点，热切/升格严禁降级外泄
     budget_subcap_microusd INTEGER NOT NULL DEFAULT 0,
     token_subcap           INTEGER NOT NULL DEFAULT 0,
     writer_epoch           INTEGER NOT NULL DEFAULT 1, -- 每次热切严格递增，防旧执行器幽灵写入
@@ -215,19 +216,29 @@ CREATE TABLE steps (
     finished_at       TEXT NOT NULL DEFAULT ''
 );
 
--- 5. 执行租约与心跳（崩溃/孤儿进程回收依据）
+-- 5. DispatchStep 先提交 state='reserved'。subprocess 以 step_id/attempt 确定性预分配 cgroup_path，
+--    started 前 PID/start ticks 为空。in_process 以 boot_id + owner_instance_id 标识 S0 宿主。
 CREATE TABLE leases (
     step_id           TEXT PRIMARY KEY REFERENCES steps(id),
     owner_node        TEXT NOT NULL DEFAULT 'ayin-server',
     boot_id           TEXT NOT NULL,
-    runner_pid        INTEGER NOT NULL,
-    process_start_ticks INTEGER NOT NULL,           -- 同步记录 OS 进程启动身份
+    kind              TEXT NOT NULL CHECK(kind IN ('subprocess','in_process')),
+    state             TEXT NOT NULL CHECK(state IN ('reserved','running','released')),
+    owner_instance_id TEXT NOT NULL,                -- ayinosd 每次进程启动分配的新身份
+    runner_pid        INTEGER,
+    process_start_ticks INTEGER,
     attempt           INTEGER NOT NULL,             -- 与 steps.attempt 同代
-    step_cgroup       TEXT NOT NULL,                -- Step/attempt 独占，不复用
-    heartbeat_mono_ns INTEGER NOT NULL,
-    deadline_mono_ns  INTEGER NOT NULL,             -- 仅限同一 boot_id
+    cgroup_path       TEXT UNIQUE,                  -- subprocess 在派发事务预留，S0 为 NULL
+    heartbeat_mono_ns INTEGER NOT NULL,             -- reserved 时初始化为预留时刻
+    deadline_mono_ns  INTEGER NOT NULL,             -- 同 boot 内先约束启动时间，running 后按心跳续期
     acquired_at       TEXT NOT NULL,                -- 墙钟仅供审计
-    revoked           INTEGER NOT NULL DEFAULT 0
+    revoked           INTEGER NOT NULL DEFAULT 0,   -- 吊销执行权可早于清理完成
+    CHECK((kind='in_process' AND cgroup_path IS NULL
+                             AND runner_pid IS NULL AND process_start_ticks IS NULL)
+       OR (kind='subprocess' AND cgroup_path IS NOT NULL
+           AND (runner_pid IS NULL) = (process_start_ticks IS NULL)
+           AND (state!='reserved' OR runner_pid IS NULL)
+           AND (state!='running' OR runner_pid IS NOT NULL)))
 );
 
 -- 6. 排他资源锁与配额桶
@@ -341,8 +352,11 @@ type PolicyFloor struct {
 
 ### 5.3 崩溃恢复与孤儿回收（`ayinosd` 启动自愈）
 
-`ayinosd` 每次按不可变 profile 打开自身 DB 后，**在开放外部 Ingress 之前**执行确定性恢复四步曲（租约/进程心跳过期判定统一使用 OS **`RuntimeMonotonicClock`**，与领域 **`DomainClock`** 严格解耦）：
-1. **逐步核验租约**：先比较 host boot_id。同一 boot 内以单调时钟判断过期，核对 PID 的启动 ticks、Step/attempt 的 cgroup 与成员身份后才可终止该组（TERM，5 秒后复核再 KILL）。跨 reboot 吊销旧租约并重新认领，重新签发身份；归属不明时撤 Token、断流、隔离等待对账，禁止按裸 PGID 发信号。
+运行调度器的实例每次打开自身 DB 后，**在开放外部 Ingress 之前**执行确定性恢复四步曲（租约/进程心跳过期判定统一使用 OS **`RuntimeMonotonicClock`**，与领域 **`DomainClock`** 严格解耦）：
+1. **先收回旧执行权，再对账**。恢复者取得本实例数据目录的独占派发权，封锁旧 attempt 的启动、回调与续租，扫描全部 `reserved` 和 `running` 租约。
+   - **subprocess**：同一 boot 内按内核预留的本节点 Step/attempt 专属 `cgroup_path` 检查整个子树，即使 `started` 未落库、PID 为空也必须扫描。若已登记的 PID 仍在组内，同时核对启动 ticks。确认组的归属后，对该组残留孤儿同步写 `cgroup.freeze=1`，等到 `frozen 1` 再写 `cgroup.kill=1`，等到 `populated 0` 并拆除挂载命名空间。禁止按裸 PID/PGID 杀进程。归属或清理结果不明时撤 Token、断流并保持围栏。组尚未创建或已空且确认无迟到启动时可进入对账。跨 boot 的旧进程已消亡，禁止用旧 PID 或路径终止新 boot 的进程。
+   - **in_process**：S0 goroutine 的租约绑定 `(boot_id, owner_instance_id)`，宿主进程退出即失效。同一 boot 重启也分配新实例 ID。失效租约不得续期或借新进程身份接管，无需扫描 cgroup。
+   - 证明持有者已退出后吊销旧身份并置 `released`。完成下述回执和资源锁对账后才允许新 attempt。
 2. **逐笔核对未完动作**：扫描已准备未派发、已认领/已派发未收回执及 unknown。可证明从未派发的动作重验当前权限后才可派发。可能已产生外部效果的动作按业务幂等键向目标对账；无确定回执保留 unknown、预算与围栏。
 3. **扫 `runs WHERE status='handoff'`**：按既有 `axis.Handoff` 状态机检查是否停在撤销旧写权或接管前，幂等续完或回滚；
 4. **复核资源锁**：执行器占用的锁随本步租约核验 boot_id、进程身份与单调期限；跨 reboot 先对账并重新认领。墙钟上的配额窗口不得触发进程回收。确认无活跃持有者后才清理过期互斥锁（`gpu:vram0` 须额外探测进程退出与显存回落后才释放）。
@@ -386,13 +400,13 @@ type DispatchEnvelope struct {
 
 | `event_type` | 方向 / 含义 | 关键载荷字段 | 内核处理动作 |
 |---|---|---|---|
-| `started` | Runner 已启动并绑定租约 | `runner_pid`, `boot_id`, `process_start_ticks`, `step_cgroup` | 写入 `leases` 表，激活心跳倒计时 |
-| `heartbeat` | 存活续租（每 10s） | `rss_kib`, `elapsed_ms` | 顺延 `leases.deadline_mono_ns`（默认 +30s） |
+| `started` | 已预留的执行器就绪 | 两类均绑定 step_id、attempt、boot_id、owner_instance_id。subprocess 另报 runner_pid、process_start_ticks 与预留的 cgroup_path | 核验身份与组归属后，有条件地将当前 attempt 从 reserved 更新为 running，同事务填入子进程身份并激活心跳。拒绝旧代或已释放租约的回调。 |
+| `heartbeat` | 存活续租（每 10s） | `rss_kib`, `elapsed_ms` | 仅当前 running 租约可顺延 `leases.deadline_mono_ns`（默认 +30s） |
 | `progress` | 阶段性文本或流式增量 | `stage`, `delta_text`, `pct` | 飞书/Web 逐批执行 ADR-0008 末端裁决，获准正文按 250–500ms 合并推送。 |
 | `tool_call` | 记录工具调用起止与脱敏摘要 | `tool_name`, `duration_ms`, `ok`, `trace_ref`, `metadata_json`(可选不透明扩展) | 写入 `lens.db` 遥测留痕（不提前固化因果图 Schema） |
 | `artifact` | 产出新黑板数据实体 | `kind`, `uri`, `sha256`, `summary` | 落盘 `blackboard_entries` 返回不可变 `RefID` |
 | `approval_needed` | 命中 L2 / Ring-0 门禁请求人工确认 | `action_key`, `risk_level`, `preview`, `candidate_sha` | 暂停 `Run` 至 `waiting_gate`，L2 推送审批卡，Ring-0 仅发 Forge 深链 |
-| `terminal` | 执行结束（成功 / 失败 / 超时 / 取消） | `outcome`, `summary(<=800字)`, `usage_tokens`, `exit_code`, `error_code` | **立即吊销 `ScopedToken`**，回收进程组，写入 `scheduler_events` 唤醒 `Strategy.OnEvent` |
+| `terminal` | 执行结束（成功 / 失败 / 超时 / 取消） | `outcome`, `summary(<=800字)`, `usage_tokens`, `exit_code`, `error_code` | **立即吊销 `ScopedToken`**，确认子进程组已空或 S0 协程已退出，将本代租约置 released，写入 `scheduler_events` 唤醒 `Strategy.OnEvent` |
 
 ### 6.3 双物理执行器实现边界
 
@@ -400,7 +414,7 @@ type DispatchEnvelope struct {
    - 运行在 `ayinosd` 同进程 goroutine 内，直接以 `ScopedToken` 调用本机 Sentinel（OpenAI/Anthropic 兼容 HTTP）与本机 MCP Gateway（内存直调，零网络开销）；
    - **三段式活性超时（取代静态 60s 一刀切）**：① **空闲/卡死超时**：连续 `120s` 无任何 token 输出或工具回执才判卡死（只要在推进就不杀）；② **单次工具调用超时**：常规读工具 `30s`、慢查询/外网检索 `90s`；③ **软提醒与硬预算顶**：累计达 `15` 轮工具或 `5` 分钟仍未收敛时向人类提示“继续 / 升级拆子 Run”，硬顶受 `budget_subcap` 与绝对上限 `15` 分钟约束。**严禁执行任意本机 Shell 命令**。
 2. **`SubprocessHarnessRunner`（重活，1–30 分钟）**：
-   - 使用 `SysProcAttr{Setpgid: true}` 在独立进程组拉起 `codex` / `dsh` / `claude` / 确定性验证脚本；
+   - 派发事务提交后，在预留的本步 cgroup 内创建子进程（首次执行即受该组约束，禁止先启动再迁入），使用 `SysProcAttr{Setpgid: true}` 在独立进程组拉起 `codex` / `dsh` / `claude` / 确定性验证脚本；
    - 运行目录挂载于隔离临时沙箱或已持锁的 Git Worktree，动态生成只包含本机 `SentinelURL + MCPGatewayURL + ScopedToken` 与选中 `SkillRefs` 的隔离配置；
    - 取消、热切或超时发生时：① 先在服务端吊销 `ScopedToken`（毫秒级断权），② 核验 §5.3 进程启动身份后向该 Step cgroup 发 `SIGTERM` → 5 秒兜底 `SIGKILL`，③ 扫描工作树脏文件生成交接哈希。
 

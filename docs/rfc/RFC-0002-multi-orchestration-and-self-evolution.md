@@ -43,11 +43,13 @@ type OrchestrationStrategy interface {
 | # | 原语（`Command`） | 参数与语义 | 内核强制守卫（不可绕过） |
 |---|---|---|---|
 | **1** | **`SpawnRun`** | 指定 `strategy`、`goal`、`scopes`、`space_grants`、`budget_subcap`、`governance_mode`、`context_refs` 派生子 `Run` | 单调防降级校验：`child.Policy >= parent.PolicyFloor`、`child.AllowedTools ⊆ Matter.PolicyFloor.AllowedMCPTools`、`child.SpaceGrants ⊆ parent.SpaceGrants`、`child.MaxEgressCap <= parent.MaxEgressCap`、按历史、挂载与句柄实际输入继承污点、冻结双轨子预算、最大嵌套深度 `≤ 4` |
-| **2** | **`DispatchStep`** | 构造 `DispatchEnvelope` 派发给 `in_process` / `codex` / `dsh` / `claude` / `a2a` / `deterministic_gate` / `hermes-acp` | 检查资源租约（`worktree` / `gpu` / `quota`）、校验 `DestClearance >= run.taint_egress_rank`、服务端签发绑定 `DestClearance + SpaceCeilings` 的短期 `ScopedToken`、写入 `leases` |
+| **2** | **`DispatchStep`** | 构造 `DispatchEnvelope` 派发给 `in_process` / `codex` / `dsh` / `claude` / `a2a` / `deterministic_gate` / `hermes-acp` | 检查资源租约（`worktree` / `gpu` / `quota`）、校验 `DestClearance >= run.taint_egress_rank`、服务端签发绑定 `DestClearance + SpaceCeilings` 的短期 `ScopedToken`，同事务写入本次 attempt 的租约（见下文） |
 | **3** | **`JoinRuns`** | 声明等待一组子 `Run`（`mode: all \| any \| quorum(k)` + `timeout_sec`） | 将当前 `Run` 置 `waiting_children` 休眠（0 CPU），任一条件满足或超时即发 `join.resolved` 事件唤醒 |
 | **4** | **`WriteBlackboard`** | 向所属 `Matter` 黑板写入结构化摘要（`≤ 800` 字符）+ 不可变内容句柄、`space_id` 与单调 `egress_rank` | 强制执行字数硬上限、脱敏扫描与单调污点继承（$\text{egress\_rank} = \max_i(\text{input}_i.\text{egress\_rank})$）；写后不可覆写，仅可追加新版本并标记 `supersedes_ref` |
 | **5** | **`RouteMessage`** | 向关联 `Thread`（人类可见卡片）、指定 `Envoy` 身份或同 `Matter` 兄弟 `Run` 发送强类型消息 | 先按每个接收面的当前授权与出口清关筛选，再经过飞书月配额账本与节流合并器；外部群严禁泄露 `owner` 域句柄 |
 | **6** | **`RequestGate` / `RequestHandoff`** | ① 唤起确定性验证器或人类 L2/Ring-0 一键审批；② 触发检查点级 `axis.Handoff` 切换执行器 | 门禁未决前挂起 `Run`（`waiting_gate`）；热切时先吊销旧 `ScopedToken` 并递增 `writer_epoch` |
+
+`DispatchStep` 在启动执行器前提交 `state='reserved'`。对于 `kind='subprocess'`，内核用受控根目录与 `step_id/attempt` 生成独占的 `cgroup_path`，PID 与启动 ticks 留空。对于 `kind='in_process'`，S0 绑定 `boot_id + owner_instance_id`，进程退出即失效。两类租约在 `started` 时核验并转为 `running`，退出清理后转为 `released`。同一步仅在旧代已释放且回执对账完成后才能替换为新 attempt。验收须在子进程已启动、`started` 未落盘时强制中断调度器，验证恢复先按预留路径冻结、杀净孤儿再对账。另在同一 boot 内重启，验证旧 S0 不能续租。[租约 DDL 与恢复顺序见 RFC-0001 §3.2、§5.3](RFC-0001-control-plane-scheduler-and-dispatch.md)。
 
 ---
 
@@ -105,7 +107,7 @@ CREATE TABLE blackboard_entries (
     producer_run_id TEXT REFERENCES runs(id),      -- 可空：支持活跃 Run 之外的 Matter 级 human_override / human_worktree_delta 写入
     producer_step   TEXT NOT NULL DEFAULT '',
     space_id        TEXT NOT NULL REFERENCES spaces(space_id), -- ADR-0008 SpaceACL 归属
-    egress_rank     INTEGER NOT NULL CHECK(egress_rank BETWEEN 0 AND 3),
+    egress_rank     INTEGER NOT NULL CHECK(typeof(egress_rank)='integer' AND egress_rank IN (0,1,2,3)),
     kind            TEXT NOT NULL,                 -- 'human_override' | 'human_worktree_delta' | 'summary' | 'artifact' | 'diff' | 'gate_receipt' | 'audit_finding' | 'evolution_log'
     summary         TEXT NOT NULL,                 -- 硬约束 <= 800 字符（UTF-8 rune），写入前过脱敏扫描
     content_uri     TEXT NOT NULL DEFAULT '',      -- 'strata://...' | 'cas://sha256/...' | 'git://<repo>@<sha>' | 'file://...'

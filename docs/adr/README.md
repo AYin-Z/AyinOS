@@ -18,7 +18,7 @@
 | [ADR-0004](0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) | 本地 GPU 按需调度策略与 V1 主从节点拓扑 | Accepted | 2026-12-07 |
 | [ADR-0005](0005-memory-strangler-and-lightweight-lens.md) | 记忆底座混合绞杀演进与 `ayin-lens` 轻量溯源方案（含超大规模 `D→A` 演进与 8 条不变量） | Accepted | 2026-12-07 |
 | [ADR-0006](0006-personal-asset-graph-and-topology-governance.md) | 全域个人资产图（Personal Asset Graph）与三源分治治理（登记 ≠ 授权） | Accepted | 2026-12-07 |
-| [ADR-0007](0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) | 微内核栈、物理密钥 × Authelia 心流鉴权、飞书混合多身份与 L2 混合治理 | Accepted | 2026-12-07 |
+| [ADR-0007](0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) | 微内核栈、Forge 独立一键审批、飞书混合多身份与 L2 混合治理 | Accepted | 2026-12-07（12-08 修订） |
 | [ADR-0008](0008-tier0-egress-split-and-space-acl.md) | Tier-0 隐私分级二维正交拆分（`EgressClass ⊥ SpaceACL`）、数值秩与撤权交付围栏、Forge 独立人类审批页、取证/备份与 `/srv/vol1` 边界（修正 `ADR-0005`） | Accepted | 2026-12-08 |
 | [ADR-0009](0009-modular-monorepo-and-product-extraction.md) | 模块化统一工作区、倒置四层 DAG、纯 Go SQLite 三项 CI 与八项产品净室往返验收（修正 `ADR-0001`） | Accepted | 2026-12-08 |
 

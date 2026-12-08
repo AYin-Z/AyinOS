@@ -53,7 +53,7 @@
   - `T0_TRUSTED_API` 仅允许本机回环模型及经认证的 `official_compliant_direct` 官方直连端点（**DeepSeek Official**、**Alibaba Bailian Official**）；**硬封禁**第三方中转站及历史 `memos.memtensor.cn`；
   - 每次发往上游模型前，Sentinel 强制核验 `runs.taint_egress_rank <= provider.egress_clearance`，否则 fail-closed 拒发（绝不静默降级或偷送至更低清关等级模型）；
 - **AyinLink 降级**：生产实例仅在已批准的目的地和路由允许时使用 local_direct；要求 sg_strict 时拒绝降级。离线 Demo 仅回放本地 Cassette。
-- **生产禁用 `SentinelMiddleware` 钩子**：Sentinel 暴露有序中间件接口，用于 `adapters/eval/` 的 Cassette 录放与 Chaos 故障注入；**`profile == "prod"` 启动时若检测到任何 Cassette/Chaos 中间件处于启用态，内核必须拒绝启动**；录制前强制剥离 `ScopedToken` 及任何凭据头，且严禁在生产 `ayinosd` 进程内运行基准评测（必须另起物理隔离的 `ayinosd --data-dir <ephemeral>` 实例）。
+- **生产禁用 `SentinelMiddleware` 钩子**：Sentinel 暴露有序中间件接口，用于 `adapters/eval/` 的 Cassette 录放与 Chaos 故障注入；**`profile == "prod"` 启动时若检测到任何 Cassette/Chaos 中间件处于启用态，内核必须拒绝启动**；录制前强制剥离 `ScopedToken` 及任何凭据头，且严禁在生产 `ayinosd` 进程内运行基准评测。合成基准另起隔离 eval 实例。MemOS S2 的 50 题盲评仅在第四种不可变 profile `private-bench` 中运行，独立只读进程仅挂冻结私有快照与只读黄金集，禁用 Cassette/Chaos、生产库写入、Forge/Ops 和外部动作。Sentinel 按每题及召回材料的最高 `egress_rank` 将推理限于本机 GPU 或 ADR-0008 签审直连 API，rank 3 只准本机 GPU。[实例启动契约](RFC-0001-control-plane-scheduler-and-dispatch.md)
 
 ### 2.2 Layer 2：统一本机 MCP Gateway（服务端绑定权限 + `external_prod` 无 LLM Broker）
 - **传输协议**：全宿主机内部能力统一注册到 `ayinosd` 内嵌的 **MCP Gateway**（MCP Streamable HTTP over 每步独立 UDS `/run/ayinos/steps/<step_id>/mcp.sock`；S1 沙箱内通过极轻 `ayinos _s1-bridge` 映射到沙箱私网 `127.0.0.1`，老旧仅支持 stdio 客户端配 20 行 stdio-to-HTTP 转发器）；
@@ -100,14 +100,14 @@ type HarnessAdapter interface {
 
 ### 3.1 五档物理沙箱矩阵（`S0 / S1 / S2 / S2-VM / S3`）
 
-S1 启动前，调度器逐挂载核对来源空间/版本及其最高 `egress_rank`（定级不明按 3，来源空间不明拒挂），把整棵挂载连同历史输入计入 Run 污点并提交，然后才能启动进程。任何私有工作树一律禁挂通用 `egress.sock`。可变挂载的内容变更须重新定级再开放；无法冻结内容或截住更新则按最高秩处理。子 Run、重试与交接执行相同步骤。
+S1 启动前，调度器逐挂载核对来源空间/版本及其最高 `egress_rank`（定级不明按 3，来源空间不明拒挂），把整棵挂载连同历史输入计入 Run 污点并提交，然后才能启动进程。任何私有工作树一律禁挂通用 `egress.sock`。可变挂载的内容变更须重新定级再开放；无法冻结内容或截住更新则按最高秩处理。子 Run、重试与交接执行相同步骤。挂载登记与撤权共用围栏，覆盖从预留到退出的每个 attempt。撤销涉及该空间的 grant 时，内核必须在提交前同步冻结并杀净每个受影响的 S1 cgroup，拆除其 mount namespace，使已打开文件的 FD 随持有进程关闭。顺序、失败处理与验收见 [ADR-0008 §2.1](../adr/0008-tier0-egress-split-and-space-acl.md)。
 
 | 每步 UDS（按需挂入，默认无能力） | 用途与唯一允许的对端 |
 |---|---|
 | `sentinel.sock` | 模型推理，只能到本步批准的模型端点，比较实际目的地清关与当前 Run 高水位。 |
 | `mcp.sock` | 仅本步已授的 Gateway 动词/目标；读写和返回字节分别复核授权。 |
 | `egress.sock` | 仅全公开输入且显式授权的 Step 可访问登记的公网目的地。后续读取更高秩数据前先撤销此能力并关流。 |
-| `preview.sock` | 仅向本 Run 已认证、清关通过的预览代理反向供给页面、资源及 HMR。 |
+| `preview.sock` | 仅向本 Run 已认证、清关通过的预览代理反向供给页面、资源及 HMR。私有挂载或敏感输入触发 [RFC-0005 §2.3 的浏览器响应策略](RFC-0005-surfaces-cockpit-and-permission-flow.md)。 |
 
 各 socket 绑定 step_id、jti、租约、grant_epoch、writer_epoch 与服务端目的地白名单。网络代理在最终连接时验证解析到的地址、主机、端口、TLS 身份和路由，逐跳重验重定向；通用代理拒绝回环、私网、链路本地及宿主机。租约到期、撤权、热切或 Step 退出时使能力失效并关闭存量连接、隧道和流。验收覆盖私有挂载无法外送，以及本地敏感进度经飞书投影时无正文。
 

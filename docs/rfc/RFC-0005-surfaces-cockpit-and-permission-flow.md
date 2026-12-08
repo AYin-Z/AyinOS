@@ -61,7 +61,17 @@
 1. 预览代理在自身边界验证已认证主体，只向 Worker 转发清关后的请求。Nginx 按已登记的 `<run_id>.preview.<domain>` 路由到独立回环 `:8781`，该监听不挂 Cockpit API。Cockpit 使用 host-only Cookie。代理剥离 Cookie、Authorization、转发身份头和上游 Set-Cookie，仅按白名单传递资源/HMR 所需头。Cookie 跨端口共享，本地部署也须提供逐 Run 主机名与相同隔离，否则关闭预览。[RFC 6265 §8.5](https://datatracker.ietf.org/doc/html/rfc6265#section-8.5)
 2. 首次导航（含顶层与 iframe）使用 §2.1 的专用票据，核验 Run 源、目的、主体与清关后原子兑换短期 host-only、Secure、HttpOnly 的预览会话。票据从地址清除；页面、子资源与 HMR 升级均逐请求校验会话/对象，HMR 仅接受精确匹配当前 Run 预览源的 Origin 与 same-origin Fetch Metadata，并另消费其专用票据。仅反代仍有效的本步 preview.sock（最长 2h）。撤权、交接或到期立即关闭 HMR 并拒绝后续资源。
 3. 2-up/3-up 页面在 Cockpit 父帧呈现决策条。逐 Run iframe 仅授 `sandbox="allow-scripts allow-same-origin"`，禁止顶层导航、表单和弹窗；预览源与父帧隔离。父帧经自身 API 提交采纳决策。
-4. 验收须证明并发握手至多一次成功，只读事件票据打不开 PTY，旧写锁不能输入，A 的预览凭据打不开 B（含顶层与 HMR），预览 Worker 收不到 Cockpit Cookie，低清关预览收不到私密挂载正文。
+4. 若本 Run 含私有挂载或已接触敏感输入，`:8781` 必须对该 Run 的所有代理响应统一写入以下强制头（含文档、资源和错误页）。代理从受信路由配置展开精确的 Run 主机与 Cockpit 源，覆盖上游头，禁止 Worker 放宽策略。首次加载前即确定策略，公开预览升级为私有前关闭旧会话并重新加载。
+
+   ```http
+   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss://<run_id>.preview.<domain>; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; form-action 'none'; frame-ancestors https://<cockpit-origin>; base-uri 'none'
+   Referrer-Policy: no-referrer
+   Cross-Origin-Resource-Policy: same-origin
+   ```
+
+   验收用同一私有预览校验本 Run 资源和已授权 HMR 可用，外源 fetch、WebSocket、图片、字体和表单的测试接收端均收到零请求。私有脚本还可能导航当前文档，故可执行私有预览须在能将浏览器出网（含导航）限定到该 Run 的上下文运行。无法施加该限制时只提供代理生成的转义纯文本预览。验收含外源导航与重定向。[CSP 导航指令](https://www.w3.org/TR/CSP3/#directives-navigation)
+
+5. 验收须证明并发握手至多一次成功，只读事件票据打不开 PTY，旧写锁不能输入，A 的预览凭据打不开 B（含顶层与 HMR），预览 Worker 收不到 Cockpit Cookie，低清关预览收不到私密挂载正文。
 
 ---
 
@@ -90,7 +100,7 @@
 | **L2 · 执行前一键确认** | `Ops Surface` 宿主机真实写运维、对外发信/外部群外发、陌生外部仓库正式部署 `/srv/apps`、**`external_prod_write` 外部受托生产环境写操作（见 §5）** | `Run` 挂起为 `waiting_gate`；在**飞书卡片 + IDE 侧边栏 + Web 驾驶舱**同步弹出结构化审批卡（点击「批准 / 驳回」一步生效） | 强绑定 `approval_id + action_digest + target_host/path + rollback_plan`；默认 TTL `30m` 过期失效；服务端单写事务幂等去重 |
 | **Ring-0 · 独立人工确认** | 修改内核、策略、IAM 或发布验证器 | IDE Forge Board 与飞书仅显示已清关摘要及深链；在 Forge 独立页桌面/手机一键确认，也可经带外本地交互 CLI | `ayin-forge` 直接服务审批端点，验证 Authelia 认证主体与一次性挑战，禁止经 `ayinosd` 代理。 |
 
-深链 GET 仅展示候选摘要、完整 40 位 candidate_sha、目标基线与最终树，预取/预览无副作用。Forge 从受信 Authelia 边界取得并验证获准的人类主体，签发短期、会话绑定的挑战，签名覆盖 `(human_subject, purpose='ring0_approve', candidate_sha, final_tree_sha, base_sha, nonce)`。人类点击一次后同源抗 CSRF 的 POST 显式确认。Forge 只信任来自认证边界的身份断言，忽略客户端身份头。Forge 核验签名、身份、用途、过期及全元组，在 forge.db 原子消费 nonce 并记回执；发布前复算单父候选最终树、保护路径及基线，按 base_sha 做 ref CAS。树/基线漂移、错人、重放均拒绝，重启先对账发布回执。CLI 在本地 TTY 显式确认同一候选/树/基线，独立识别人类主体。保留现有 [test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 对共享 MCP 批准的拒绝回归，`APP_ONLY_META` 仅控制 UI 可见性。完整保护清单见 ADR-0008 §2.2。
+依 [ADR-0007 修订的 Ring-0 决策](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md)，Forge 独立页的一次确认即可批准该候选，硬件二因素仅由 Authelia 登录策略选用。深链 GET 仅展示候选摘要、完整 40 位 candidate_sha、目标基线与最终树，预取/预览无副作用。Forge 从受信 Authelia 边界取得并验证获准的人类主体，签发短期、会话绑定的挑战，签名覆盖 `(human_subject, purpose='ring0_approve', candidate_sha, final_tree_sha, base_sha, nonce)`。人类点击一次后同源抗 CSRF 的 POST 显式确认。Forge 只信任来自认证边界的身份断言，忽略客户端身份头。Forge 核验签名、身份、用途、过期及全元组，在 forge.db 原子消费 nonce 并记回执；发布前复算单父候选最终树、保护路径及基线，按 base_sha 做 ref CAS。树/基线漂移、错人、重放均拒绝，重启先对账发布回执。CLI 在本地 TTY 显式确认同一候选/树/基线，独立识别人类主体。保留现有 [test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 对共享 MCP 批准的拒绝回归，`APP_ONLY_META` 仅控制 UI 可见性。完整保护清单见 ADR-0008 §2.2。
 
 ---
 

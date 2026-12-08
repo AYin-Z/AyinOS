@@ -2,8 +2,9 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 13:35:44 +08:00
+- **最后更新**：2026-12-08 13:44:19 +08:00
 - **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
@@ -86,7 +87,7 @@
 | **OD-02** | 记忆层（`MemOS` vs 新底座）与 `Langfuse` / `ayin-lens` 取舍 | **已冻结（含超大规模演进）**：采纳 **Option C 绞杀 + `D 起步 → A 演进`**（分库 SQLite WAL + CAS 对象仓起步，零新增常驻 DB；历史按范围封存 Parquet + DuckDB 读；Qdrant 首选热窗向量，LanceDB/PG 留演进位；M2 冻结 8 条不可逆不变量；50 题私有黄金集考赢 + 越权/复活/纠错失效一票否决）；核销备份依赖后退役未投产 Langfuse，独立分库极轻 `ayin-lens`。 | `已冻结` → [ADR-0005](../adr/0005-memory-strangler-and-lightweight-lens.md) |
 | **OD-03** | 本地模型与 16 GB VRAM 策略 | **已核销现状**：当前无任何长期服务依赖本地 LLM，`Qwen4-35B-A3B` 仅为 12-07 上午临时实验品；未来本地推理/多模态统一走**按需拉起 + 显存独占租约**（过期须确认旧进程退出且显存回落）。 | `已冻结` → [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) |
 | **OD-04** | V1 节点拓扑与 Personal Asset Graph | **已冻结**：个人 5 节点核心与非个人/代维资产边界核销，三源分治零双写，确立**登记 ≠ 授权**（取登记能力 ∩ 实时健康 ∩ 任务授权交集），并纳入现役 `authelia 4.39.28-touch3`（~23 MiB）。 | `已冻结` → [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md) |
-| **OD-05** | 微内核栈、轻量个人鉴权、飞书与 L2 混合治理 | **已冻结**：Go 权威写者 + SQLite 物理分 4 库（`axis/strata/lens/forge`）+ Python/DuckDB 按需计算 + TS 前端；**V1 个人模式轻量鉴权**（复用现役 Authelia 物理密钥登录 + 手机飞书正常审批验收 + 统一现有成熟多级自动审批，物理密钥仅管核按钮；Astra 重型逐项签章退为远期多服务对象可选插件）；飞书混合多身份 + 持久月配额账本；L2 演进分诊台 + 重大变更红队对抗复审；双视图文档拓扑。 | `已冻结` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
+| **OD-05** | 微内核栈、轻量个人鉴权、飞书与 L2 混合治理 | **已冻结**：Go 权威写者 + SQLite 物理分 4 库（`axis/strata/lens/forge`）+ Python/DuckDB 按需计算 + TS 前端；**V1 个人模式轻量鉴权**（复用现役 Authelia 物理密钥登录 + 手机飞书正常审批验收 + 统一现有成熟多级自动审批，受保护候选经 Forge 独立页一键批准；Astra 重型逐项签章退为远期多服务对象可选插件）；飞书混合多身份 + 持久月配额账本；L2 演进分诊台 + 重大变更红队对抗复审；双视图文档拓扑。 | `已冻结` → [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
 
 ---
 

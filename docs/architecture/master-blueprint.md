@@ -56,7 +56,7 @@ flowchart TB
 | **[RFC-0002](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md)**（`AyinAxis` + `AyinLens`） | 管可插拔编排策略（`v0.2` 硬交付 `single_agent` + `supervisor_dag`）与受控自进化。 | **严禁静默改坏内核**：Ring-2/1 演进必须过契约与 SLO 门禁；`egress-policy.yaml` 归属 Ring-0 仅人工审批。 |
 | **[RFC-0003](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)**（`AyinVessel`） | 管五档沙箱（`S0–S3 + S2-VM`）、`Sentinel` 出境墙与 `MCP Gateway`。 | **沙箱零信任**：`S1` 强制 `bwrap --unshare-net` + UDS 物理隔离宿主机回环端口；权限由服务端签入 `ScopedToken`；外部生产密钥绝不进 LLM 沙箱。 |
 | **[RFC-0004](../rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)**（`AyinLink`） | 管跨节点智能代理（国内直连/海外智能/SG 严格池/校网 aTrust）、EasyTier 与 R10 续传。 | **零向上依赖**：任何上层组件不得反向绑死 `AyinLink`；Windows 推行顺序锁死 **`ayin-win2` 先行 → `ayin-win1`**（原生 Mihomo 服务 + 可选只读托盘）。 |
-| **[RFC-0005](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)**（`AyinCockpit`） | 管嵌入式 Web 驾驶舱（4 视图）、飞书 CardKit 2.0 与 IDE 侧边栏。 | **零重后端、零同源 XSS**：React 19 Thin SPA 通过 `//go:embed` 零内存开销内嵌；AI 预览独立跑在 `:8781`（零主控 API/Cookie）；Ring-0 审批直连 `AyinForge`。 |
+| **[RFC-0005](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)**（`AyinCockpit`） | 管嵌入式 Web 驾驶舱（4 视图）、飞书 CardKit 2.0 与 IDE 侧边栏。 | **零重后端、零同源 XSS**：React 19 Thin SPA 通过 `//go:embed` 零内存开销内嵌；AI 预览独立跑在 `:8781`（零主控 API/Cookie）；Ring-0 候选由人类经 Authelia SSO 直连 Forge 独立页一键批准，保留带外本地 CLI，共享 MCP 拒批。[ADR-0007 修订](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) |
 | **[RFC-0006](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)**（`AyinStrata`） | 管十年个人/项目/科研记忆仓、MemOS 洗涤迁徙与 GB 级临时 ETL 暂存区。 | **二维正交隐私（[ADR-0008](../adr/0008-tier0-egress-split-and-space-acl.md)）**：数据去哪（`EgressClass`）与谁能看哪个仓（`SpaceACL`）彻底解耦；读取零幽灵、删除防复活（`MRR → 0%`）。 |
 
 ### 1.3 Phase 1.5 已拍板锁定决策（不再反复争论）

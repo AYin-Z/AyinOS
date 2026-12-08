@@ -54,11 +54,11 @@
 ## 单 ③ · `M1-W5-MEMCUT-003`：MemOS 切流预检与媒体缺口对账（仅批准只读预检与影子，**不交接写权**）
 
 > **必须直面的 5 组硬事实**：
-> 1. **资源代价**：MemOS 四容器占 **10.46 GiB RAM+Swap**（占宿主机一半 Swap），其中 `redis-docker` keyspace=0 纯空转；`neo4j-docker` 4.97 GiB 中 **49.1% 是墓碑**、无 `id`/`status` 索引、13 组重复 ID、550 条 `>=50k` 巨型节点（最大 222 万字符）占 90.1% 正文；Qdrant 比 Neo4j 多出 **+6,616 个幽灵活跃向量**。
+> 1. **资源代价**：MemOS 四容器占 **10.46 GiB RAM+Swap**（占宿主机一半 Swap），其中 `redis-docker` keyspace=0 纯空转；`neo4j-docker` 4.97 GiB 中 **49.1% 是墓碑**、无 `id`/`status` 索引、13 组重复 ID、550 条 `>=50k` 巨型节点（最大 222 万字符）占 90.1% 正文；Qdrant 与 Neo4j 的活跃记录数相差 **6,616**，该总数仅供校核。
 > 2. **不可删资产红线**：Neo4j `hermes` 34,124 活跃节点中，剔除 Magic/WeChat 上游可重建与 `cron_*` 噪声后，有 **约 20,975 条纯对话/手工沉淀 + 3,234 DreamDiary + 167 InsightMemory 仅存于 MemOS**，必须单列导出保护，绝不能“迁完即删”。
 > 3. **微信媒体真空洞**：`media_links = 380,728` 条中 `371,546` 为 `pending_original`、`9,179` 为 `reference_missing`，**服务器 `objects/` 实测只有 1 个实物文件（150,417 B）**；原始图片/语音/视频全部仅在 `ayin-win1` 单盘（无服务器侧异地副本）。
 > 4. **微信同步已停摆 13 天**：2026-11-24 `simple_struct.py` 哈希变更触发 `privacy_source_changed`（Fail-Closed），`integration--ayin-wechat-memos.timer` 每 2 分钟失败一次；另 Hermes `MEMORY.md`（4,389/4,400）与 `USER.md`（2,740/2,750）再次触顶锁死。
-> 5. **切换硬门槛（G1–G10 全部满足才可另签写权交接单）**：50 题私有黄金集盲评胜出（越权/复活/纠错失效一票否决）+ 连续 14 天单向影子零差集 + 6,616 幽灵向量查明 + 38 万条媒体状态落账 + 空目录独立副本恢复演练 + 15 个 Fan-In（含 `hermes-gateway.service.d/memos-health.conf`、`dsh-memos-plugin`、`portal-api`）逐一核销。
+> 5. **切换硬门槛（G1–G10 全部满足才可另签写权交接单）**：50 题私有黄金集盲评胜出（越权/复活/纠错失效一票否决）+ 连续 14 天单向影子零差集 + 对 6,616 的活跃数差按 `(source_instance, space, ID, version, status)` 做图→向量和向量→图逐键对账，逐项归因处置，重嵌后双向差集均为零（[RFC-0006 §3.1](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)） + 38 万条媒体状态落账 + 空目录独立副本恢复演练 + 15 个 Fan-In（含 `hermes-gateway.service.d/memos-health.conf`、`dsh-memos-plugin`、`portal-api`）逐一核销。
 
 - **本单仅请你批注两件事**：
   1. **近期要不要先修 `ayin-wechat` 停摆与 `MEMORY.md` 触顶**，还是直接让它们保持冻结、改为在 v0.2/v0.3 直接接入 `ayin-strata`？

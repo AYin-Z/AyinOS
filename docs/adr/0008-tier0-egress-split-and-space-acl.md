@@ -37,6 +37,7 @@
    - 服务端于 `DispatchStep` 签发 `ScopedToken`（`jti`）时，根据 `Sentinel` 解析出的目标模型出口清关等级 **`DestClearance`**、交互面硬顶 **`SurfaceCap`** 与 `axis.db` 活跃 `SpaceCeilings` 服务端绑定权限；**MCP Gateway 严禁信任客户端 HTTP Header 传入的 `DestClearance`**。
    - 比较、聚合、存储一律使用整数 `egress_rank`（0–3），类名只作显示。Run 的 `taint_egress_rank` 随实际输入取数值最大值。子 Run、重试、交接在首字节前计入重放历史、句柄解引用、摘要与挂载工作树；来源未知按 3，空间不明拒读。v0.2 拒绝跨空间持久化派生物（含等秩混合摘要、向量、日志与黑板）。唯一例外为人类 L2 签发、绑定来源版本及目标空间的脱敏发布新事件。未来若开放混合派生，逐版本记录 `source_spaces[]`，每次读取须同时具备全部来源空间的活跃 grant。
    - Axis 在撤权事务中单调递增全局 `grant_epoch`（含角色、边、上限收窄），使旧票据和在途流失效。装配层串行化同一来源的交付、IAM 变更和 Strata 版本/墓碑提交：取数先缓冲，在共享交付围栏内复核当前授权、epoch、数据版本、活动头与目的地，提交 Run 污点后才交付字节。任一步失败丢弃缓冲。流按块执行，撤权提交后禁止继续交付。详见 RFC-0001 §3.2 与 RFC-0006 §2.1。
+   - 撤权方持有与 S1 派发、挂载和交付共用的围栏，阻止新启动及新挂载，并按实际挂载清单枚举该授权涉及的全部活动 Step（含启动中的 attempt 与继承授权的子空间）。提交 IAM 撤权前，内核必须逐步同步写独占 cgroup 的 `cgroup.freeze=1`，从 `cgroup.events` 确认 `frozen 1`，再写 `cgroup.kill=1`，等待整棵子树 `populated 0`。随后拆除各步 mount namespace 并释放宿主持有的命名空间引用。全部完成后方可提交 grant 变更及 epoch 并解除围栏。失败保持封锁，恢复先按预留 cgroup 对账。验收让子进程预先打开该空间文件并保留 FD，确认撤权提交时全组已退出、旧 FD 无法再读。[cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
    - 模型请求、通用 UDS、`progress.delta_text`、预览/HMR、飞书卡片及 Astra 全局复盘均在最终目的地应用同一裁决。收件人或平台清关不足仅可收到独立授权的安全投影。验收须覆盖同秩 A/B 混合摘要写入被拒、缓冲期间撤权后接收端零字节、携旧私有树交接到低清关模型被拒。
      $$\text{Permit}(P, D, R) \iff \text{HasActiveGrant}(P, R.\text{space\_id}, \text{op}) \;\land\; R.\text{egress\_rank} \le \min(\text{GrantCap}, \text{DestClearance}(D), \text{SurfaceCap}(P)) \;\land\; \neg\text{Revoked}(R) \;\land\; \text{IsActiveHead}(R)$$
 
@@ -44,7 +45,7 @@
 
 - Forge 独立持有版本化 `PROTECTED_PATHS`。在既有 `ops/ayin-forge/`、`docs/specs/`、`ops/scripts/check_repo.py`、`ops/scripts/run_go_tests.py`、`docs/project/status.md`、`CHANGELOG.md` 清单上，追加 `registry/providers/egress-policy.yaml`、其加载器与执行器、IAM grant 初始化/变更字段及解释代码、`packages/axis/`、`ring0/ayin-link/`、发布校验器与清单本身。按实际文件登记，匹配最终树相对目标基线的增删改及重命名两端。混合文件整体受保护。生产 `ayinosd` 对这些资产只读。
 - Ring-2 Envoy 配置只含人格、显示和提示文本。主体映射、角色、空间边、工具权限与 SurfaceCap 等 IAM 字段由独立 Ring-0 声明初始化，Axis 持有运行授权。人格配置含授权键须拒绝装载。
-- 桌面与手机使用独立 Forge 审批页。IDE Forge Board 与飞书卡片仅呈现清关摘要及深链。由现有 Authelia SSO 鉴别人类，`ayin-forge` 直接服务页面、验证主体与一次性挑战并发布；禁止经 `ayinosd` 代理，保留带外本地 CLI。挑战绑定 `(human_subject, purpose='ring0_approve', candidate_sha, final_tree_sha, base_sha, nonce)`。完整交互、拒绝条件与现有共享 MCP 拒绝回归见 [RFC-0005 §4](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)。策略清单扩充、独立页面与 CI 守卫均属 v0.2 实现验收。
+- 按 [ADR-0007 的 Ring-0 审批修订](0007-microkernel-stack-feishu-surface-and-triage-arbiter.md)，桌面与手机在独立 Forge 审批页一键确认，硬件二因素随 Authelia 登录策略选用。IDE Forge Board 与飞书卡片仅呈现清关摘要及深链。由现有 Authelia SSO 鉴别人类，`ayin-forge` 直接服务页面、验证主体与一次性挑战并发布；禁止经 `ayinosd` 代理，保留带外本地 CLI。挑战绑定 `(human_subject, purpose='ring0_approve', candidate_sha, final_tree_sha, base_sha, nonce)`。完整交互、拒绝条件与现有共享 MCP 拒绝回归见 [RFC-0005 §4](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)。策略清单扩充、独立页面与 CI 守卫均属 v0.2 实现验收。
 - 尽管 `registry/providers/egress-policy.yaml` 位于 `registry/` 目录下，但本 ADR 明确将其安全等级**强制锁定为 Ring-0 不可变资产**（写入 `ring_classification: ring0_human_only` 并在 v0.2 增设 CI 守卫）。
 - 任何 Ring-2 / Ring-1 自动自进化流水线均**无权**修改该文件、添加供应商或放宽出口清关等级；变更必须经独立带外 `ayin-forge` 产出 `candidate_sha` 并由人类直接批准。
 
