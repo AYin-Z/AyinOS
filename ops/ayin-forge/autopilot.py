@@ -23,7 +23,12 @@ from worker import (DEFAULT_WORKTREE_ROOT, cleanup_worktree, dispatch_worker, is
 
 PROTECTED_PATHS = (
     "registry/providers/egress-policy.yaml",
+    "registry/iam/envoys.yaml",
     "packages/axis",
+    "cmd/ayinosd/main.go",
+    "cmd/ayinosd/registry.go",
+    "cmd/ayinosd/orchestration.go",
+    "packages/vessel/handoff_runner.go",
     "cmd/ayinosd/authority.go",
     "cmd/ayinosd/runtime.go",
     "packages/vessel/token.go",

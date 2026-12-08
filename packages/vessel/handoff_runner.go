@@ -78,11 +78,25 @@ type HandoffCoordinator struct {
 }
 
 func NewHandoffCoordinator(old DispatchEnvelope, tokens *TokenRegistry, unknown UnknownActionChecker, epochs EpochAdvancer, stop func(context.Context) error) (*HandoffCoordinator, error) {
+	if old.ScopedToken == "" {
+		return nil, errors.New("missing executor capability")
+	}
+	return newHandoffCoordinator(old, tokens, unknown, epochs, stop)
+}
+
+// NewRunHandoffCoordinator is the trusted host variant. Its Begin revokes
+// all worker tokens for the run, without exporting any token to the operator.
+func NewRunHandoffCoordinator(old DispatchEnvelope, tokens *TokenRegistry, unknown UnknownActionChecker, epochs EpochAdvancer, stop func(context.Context) error) (*HandoffCoordinator, error) {
+	old.ScopedToken = ""
+	return newHandoffCoordinator(old, tokens, unknown, epochs, stop)
+}
+
+func newHandoffCoordinator(old DispatchEnvelope, tokens *TokenRegistry, unknown UnknownActionChecker, epochs EpochAdvancer, stop func(context.Context) error) (*HandoffCoordinator, error) {
 	old, err := old.normalized()
 	if err != nil {
 		return nil, err
 	}
-	if tokens == nil || unknown == nil || epochs == nil || stop == nil || old.ScopedToken == "" || !filepath.IsAbs(old.WorktreePath) {
+	if tokens == nil || unknown == nil || epochs == nil || stop == nil || !filepath.IsAbs(old.WorktreePath) {
 		return nil, errors.New("incomplete checkpoint dependencies")
 	}
 	return &HandoffCoordinator{old: old, epoch: old.WriterEpoch, tokens: tokens, unknown: unknown, epochs: epochs, stop: stop}, nil
@@ -103,7 +117,12 @@ func (h *HandoffCoordinator) Begin(ctx context.Context) error {
 				return err
 			}
 		}
-		h.tokens.Revoke(h.old.ScopedToken)
+		if h.old.ScopedToken == "" {
+			// Host checkpoint owns the entire run, including independently issued worker tokens.
+			h.tokens.RevokeWorkers(h.old.RunID)
+		} else {
+			h.tokens.Revoke(h.old.ScopedToken)
+		}
 		h.phase = revoking
 	}
 	// Stop must wait for physical exit and sandbox teardown.
@@ -151,6 +170,9 @@ func (h *HandoffCoordinator) Inventory(ctx context.Context) ([]DirtyFile, error)
 func (h *HandoffCoordinator) RevokeEpoch(ctx context.Context) (int64, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.revokeEpoch(ctx)
+}
+func (h *HandoffCoordinator) revokeEpoch(ctx context.Context) (int64, error) {
 	if h.phase >= fenced {
 		return h.epoch, nil
 	}
@@ -279,6 +301,16 @@ func openCheckpointDir(path string) (*os.File, error) {
 }
 
 func DirtyWorktreeInventory(ctx context.Context, path string) ([]DirtyFile, error) {
+	return inventoryWorktree(ctx, path, nil)
+}
+
+// WorktreeCheckpoint reads HEAD and the manifest against the same pinned root.
+func WorktreeCheckpoint(ctx context.Context, path string) (string, []DirtyFile, error) {
+	var head string
+	files, err := inventoryWorktree(ctx, path, &head)
+	return head, files, err
+}
+func inventoryWorktree(ctx context.Context, path string, head *string) ([]DirtyFile, error) {
 	dir, err := openCheckpointDir(path)
 	if err != nil {
 		return nil, err
@@ -298,6 +330,13 @@ func DirtyWorktreeInventory(ctx context.Context, path string) ([]DirtyFile, erro
 	}
 	if !info.IsDir() && !info.Mode().IsRegular() {
 		return nil, errors.New("invalid Git metadata")
+	}
+	if head != nil {
+		raw, err := checkpointGit(ctx, anchored, "rev-parse", "--verify", "HEAD^{commit}")
+		if err != nil {
+			return nil, err
+		}
+		*head = strings.TrimSpace(string(raw))
 	}
 	data, err := checkpointStatus(ctx, root, anchored)
 	if err != nil {
@@ -328,20 +367,30 @@ func DirtyWorktreeInventory(ctx context.Context, path string) ([]DirtyFile, erro
 		}
 		files = append(files, file)
 	}
+	if head != nil {
+		current, err := checkpointGit(ctx, anchored, "rev-parse", "--verify", "HEAD^{commit}")
+		if err != nil {
+			return nil, err
+		}
+		if *head != strings.TrimSpace(string(current)) {
+			return nil, errors.New("HEAD changed during inventory")
+		}
+	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return files, nil
+}
+
+func checkpointGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "/usr/bin/git", args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_DIR=.git", "GIT_WORK_TREE=."}
+	return cmd.Output()
 }
 
 // Git status skips clean and ignored links. Check the whole exposed tree
 // through the pinned root before consulting Git. Never execute worktree-local
 // clean/process filters or hooks in the host inspector.
 func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]byte, error) {
-	git := func(dir string, args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "/usr/bin/git", args...)
-		cmd.Dir = dir
-		cmd.Env = []string{"PATH=/usr/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_DIR=.git", "GIT_WORK_TREE=."}
-		return cmd.Output()
-	}
 	args := []string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false"}
 	err := fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -360,7 +409,7 @@ func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]by
 		}
 		// Status can recurse into submodules, which may declare their own
 		// filters. Command-line overrides are inherited by nested Git processes.
-		keys, err := git(filepath.Join(anchored, filepath.Dir(path)), "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|process|required)$`)
+		keys, err := checkpointGit(ctx, filepath.Join(anchored, filepath.Dir(path)), "config", "--null", "--name-only", "--get-regexp", `^filter\..*\.(clean|process|required)$`)
 		var exit *exec.ExitError
 		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
 			return err
@@ -383,7 +432,7 @@ func checkpointStatus(ctx context.Context, root *os.Root, anchored string) ([]by
 		return nil, err
 	}
 	args = append(args, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
-	data, err := git(anchored, args...)
+	data, err := checkpointGit(ctx, anchored, args...)
 	if err != nil {
 		return nil, fmt.Errorf("git worktree inventory: %w", err)
 	}
@@ -444,4 +493,28 @@ func hashCheckpointFile(ctx context.Context, root *os.Root, name string) (string
 		return "", errors.New("unstable dirty file")
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// CommitHuman fences the stopped executor after rechecking the inventoried
+// tree. The host's epoch CAS installs the human lease and override in one
+// transaction. There is no external adapter launch to retry for this target.
+func (h *HandoffCoordinator) CommitHuman(ctx context.Context) (int64, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.phase != inventoried {
+		return 0, errors.New("human handoff requires an inventory")
+	}
+	files, err := DirtyWorktreeInventory(ctx, h.old.WorktreePath)
+	if err != nil {
+		return 0, err
+	}
+	if !slices.Equal(files, h.files) {
+		return 0, errors.New("worktree changed after checkpoint")
+	}
+	epoch, err := h.revokeEpoch(ctx)
+	if err != nil {
+		return 0, err
+	}
+	h.phase = takeoverIssued
+	return epoch, nil
 }

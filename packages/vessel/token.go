@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -19,6 +20,7 @@ type GrantEpochProvider interface {
 }
 
 type TokenScope struct {
+	HumanSession                     bool // Set only by the trusted human-session issuer.
 	Subject, MatterID, RunID, StepID string
 	DestClearance                    EgressRank
 	AllowedSpaces                    map[string]EgressRank
@@ -106,10 +108,19 @@ func (r *TokenRegistry) Revoke(jti string) {
 }
 
 func (r *TokenRegistry) RevokeByRun(runID string) {
+	r.RevokeRuns([]string{runID})
+}
+
+func (r *TokenRegistry) RevokeWorkers(runID string) { r.revokeRuns([]string{runID}, false) }
+
+// RevokeRuns removes every descendant capability in one lookup-table update
+// before waiting for bounded deliveries already using any of those tokens.
+func (r *TokenRegistry) RevokeRuns(ids []string) { r.revokeRuns(ids, true) }
+func (r *TokenRegistry) revokeRuns(ids []string, includeHuman bool) {
 	var removed []*tokenEntry
 	r.mu.Lock()
 	for id, e := range r.entries {
-		if e.scope.RunID == runID {
+		if slices.Contains(ids, e.scope.RunID) && (includeHuman || !e.scope.HumanSession) {
 			delete(r.entries, id)
 			removed = append(removed, e)
 		}

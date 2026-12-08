@@ -35,7 +35,7 @@ func testConfig(t *testing.T, profile string) config {
 	t.Helper()
 	dir := t.TempDir()
 	requireOK(t, os.Chmod(dir, 0700))
-	c, err := parseArgs([]string{"--profile", profile, "--data-dir", dir, "--egress-policy", "../../registry/providers/egress-policy.yaml", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
+	c, err := parseArgs([]string{"--profile", profile, "--data-dir", dir, "--registry-dir", "../../registry", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
 	requireOK(t, err)
 	return c
 }
@@ -537,7 +537,7 @@ func TestPTYHandoff(t *testing.T) {
 
 func TestCrashSocketRestart(t *testing.T) {
 	if dir := os.Getenv("AYINOS_TEST_CRASH_DIR"); dir != "" {
-		c, err := parseArgs([]string{"--profile", "prod", "--data-dir", dir, "--egress-policy", "../../registry/providers/egress-policy.yaml", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
+		c, err := parseArgs([]string{"--profile", "prod", "--data-dir", dir, "--registry-dir", "../../registry", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
 		requireOK(t, err)
 		_, err = start(c)
 		requireOK(t, err)

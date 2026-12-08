@@ -22,6 +22,9 @@ import (
 
 type application struct {
 	kernel               *axis.Kernel
+	registry             registry
+	packs                axis.DefaultContextPackAssembler
+	control              sync.Mutex
 	user                 *strata.Reader
 	traces               *lens.Store
 	tokens               *vessel.TokenRegistry
@@ -58,6 +61,10 @@ func start(c config) (_ *application, err error) {
 	if err = c.profile.ValidateDataDir(c.dir); err != nil {
 		return nil, err
 	}
+	catalog, err := loadRegistry(c.registryDir)
+	if err != nil {
+		return nil, fmt.Errorf("load registry: %w", err)
+	}
 	policy, err := vessel.LoadEgressPolicy(c.policy)
 	if err != nil {
 		return nil, err
@@ -65,7 +72,7 @@ func start(c config) (_ *application, err error) {
 	if c.snapshotDir != "" && c.profile != axis.ProfilePrivateBench || c.cassette != "" && c.profile != axis.ProfileDemo {
 		return nil, errors.New("fixture conflicts with instance profile")
 	}
-	a := &application{runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 3)}
+	a := &application{registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, a.close())
@@ -95,6 +102,16 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	a.closeStores = append(a.closeStores, a.kernel.Close)
+	for _, strategy := range []axis.OrchestrationStrategy{axis.SingleAgentStrategy{}, axis.SupervisorDAGStrategy{}} {
+		if err := a.kernel.RegisterStrategy(strategy); err != nil {
+			return nil, err
+		}
+	}
+	if err := a.kernel.EnsureOwnerSpace(context.Background()); err != nil {
+		return nil, err
+	}
+	a.packs = axis.DefaultContextPackAssembler{Kernel: a.kernel}
+
 	if c.profile == axis.ProfilePrivateBench {
 		a.user, err = strata.OpenSnapshot(c.snapshotDir, "user")
 		if err != nil {
@@ -166,26 +183,32 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	a.listeners = append(a.listeners, a.previewHTTP)
-	socket := filepath.Join(a.runDir, "mcp.sock")
-	if c.profile == axis.ProfileProd {
-		if err := removeStaleSocket(socket); err != nil {
+	var localControl net.Listener
+	for _, name := range []string{"mcp.sock", "cockpit.sock"} {
+		socket := filepath.Join(a.runDir, name)
+		if c.profile == axis.ProfileProd {
+			if err := removeStaleSocket(socket); err != nil {
+				return nil, err
+			}
+		}
+		uds, err := net.Listen("unix", socket)
+		if err != nil {
 			return nil, err
 		}
-	}
-	uds, err := net.Listen("unix", socket)
-	if err != nil {
-		return nil, err
-	}
-	a.listeners = append(a.listeners, uds)
-	if err = os.Chmod(socket, 0600); err != nil {
-		return nil, err
+		a.listeners = append(a.listeners, uds)
+		if err := os.Chmod(socket, 0600); err != nil {
+			return nil, err
+		}
+		if name == "cockpit.sock" {
+			localControl = uds
+		}
 	}
 
 	origin := "http://" + a.cockpit.Addr().String()
 	handlers := []http.Handler{
-		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink, VisibleMatters: a.visibleMatters}),
+		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink, VisibleMatters: a.visibleMatters}),
 		web.NewPreview(web.PreviewConfig{Domain: "localhost", CockpitOrigin: origin, Resolve: a.preview}),
-		mcp,
+		mcp, web.LocalCockpit(http.HandlerFunc(a.orchestration)),
 	}
 	httpCtx, stopHTTP := context.WithCancel(context.Background())
 	a.stopHTTP = stopHTTP
@@ -193,6 +216,9 @@ func start(c config) (_ *application, err error) {
 		srv := &http.Server{BaseContext: func(net.Listener) context.Context { return httpCtx }, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 		a.servers = append(a.servers, srv)
 		listener := a.listeners[i]
+		if listener == localControl {
+			srv.ConnContext = unixOwnerContext
+		}
 		a.serving.Go(func() {
 			if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				a.serveErr <- err
@@ -268,11 +294,11 @@ func removeStaleSocket(path string) error {
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || info.Mode()&os.ModeSocket == 0 || st.Uid != uint32(os.Geteuid()) {
-		return errors.New("unexpected MCP socket owner or type")
+		return errors.New("unexpected Unix socket owner or type")
 	}
 	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
 	if err == nil {
-		return errors.Join(errors.New("MCP listener active"), conn.Close())
+		return errors.Join(errors.New("Unix listener active"), conn.Close())
 	}
 	if !errors.Is(err, syscall.ECONNREFUSED) {
 		return err
@@ -282,7 +308,7 @@ func removeStaleSocket(path string) error {
 		return err
 	}
 	if !os.SameFile(info, current) {
-		return errors.New("MCP socket replaced")
+		return errors.New("Unix socket replaced")
 	}
 	return os.Remove(path)
 }

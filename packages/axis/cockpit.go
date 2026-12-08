@@ -1,0 +1,229 @@
+package axis
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+// Initialize the built-in owner space once. A restart must preserve revoked
+// grants and any narrower permissions on an existing installation.
+func (k *Kernel) EnsureOwnerSpace(ctx context.Context) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "INSERT INTO spaces(id,kind,max_egress_rank,created_at) VALUES('owner:personal','owner',3,?) ON CONFLICT(id) DO NOTHING", k.timestamp())
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO space_grants(principal_id,space_id,role,max_egress_rank,grant_epoch)
+ SELECT 'owner','owner:personal',value,3,grant_epoch FROM iam_meta,json_each('["read_full","write"]')`)
+		return err
+	})
+}
+
+func (k *Kernel) GetMatter(ctx context.Context, id string) (Matter, error) {
+	m := Matter{ID: id}
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT title,domain,asset_domain,space_id,max_egress_rank,budget_limit_microusd,token_limit FROM matters WHERE id=? AND space_id!='system:legacy'", id).Scan(&m.Title, &m.Domain, &m.AssetDomain, &m.SpaceID, &m.MaxEgressRank, &m.BudgetLimitMicrousd, &m.TokenLimit)
+	})
+	return m, err
+}
+
+// Bind a surface mutation to the checked human grant. Recheck inside the
+// orchestration transaction so revocation during filesystem I/O wins.
+type HumanGrant struct {
+	Actor   Identity
+	SpaceID string
+	Rank    EgressRank
+	Epoch   int64
+}
+type humanGrantKey struct{}
+
+func (g HumanGrant) Context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, humanGrantKey{}, g)
+}
+func (g HumanGrant) check(ctx context.Context, tx *sql.Tx) error {
+	if !g.Actor.human() {
+		return ErrAccessDenied
+	}
+	d, err := evaluateGrant(ctx, tx, GrantKey{g.Actor.id, g.SpaceID, "write"}, g.Rank)
+	if err != nil {
+		return err
+	}
+	if !d.Allowed || d.GrantEpoch != g.Epoch {
+		return ErrAccessDenied
+	}
+	return nil
+}
+
+func (k *Kernel) StartMatterRun(ctx context.Context, m Matter, in StartRunInput) error {
+	if m.ID != in.MatterID || in.ParentRunID != "" {
+		return ErrTransition
+	}
+	return k.orchestrationTx(ctx, func(t transition) error {
+		if err := k.createMatterTx(ctx, t.tx, m); err != nil {
+			return err
+		}
+		return t.start(in)
+	})
+}
+
+// BlackboardRecord is the read projection. Source manifests are resolved separately.
+type BlackboardRecord struct {
+	RefID         string     `json:"ref_id"`
+	MatterID      string     `json:"matter_id"`
+	ProducerRunID string     `json:"producer_run_id,omitempty"`
+	Kind          string     `json:"kind"`
+	SpaceID       string     `json:"space_id"`
+	EgressRank    EgressRank `json:"egress_rank"`
+	Summary       string     `json:"summary"`
+	ContentURI    string     `json:"content_uri,omitempty"`
+	ContentSHA256 string     `json:"content_sha256,omitempty"`
+	SupersedesRef string     `json:"supersedes_ref,omitempty"`
+}
+
+// Blackboard summaries require read_summary or read_full at the entry rank.
+// Only a full reader receives content references.
+func (k *Kernel) ListBlackboard(ctx context.Context, actor Identity, matter string, ceiling EgressRank) ([]BlackboardRecord, error) {
+	out := []BlackboardRecord{}
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		var space string
+		var maxRank EgressRank
+		if err := tx.QueryRowContext(ctx, "SELECT space_id,max_egress_rank FROM matters WHERE id=?", matter).Scan(&space, &maxRank); err != nil {
+			return err
+		}
+		if !actor.valid() || !ceiling.valid() {
+			return ErrAccessDenied
+		}
+		cap := min(ceiling, maxRank)
+		highest := func(role string) (EgressRank, error) {
+			for rank := cap; rank >= 0; rank-- {
+				d, err := evaluateGrant(ctx, tx, GrantKey{actor.id, space, role}, rank)
+				if err != nil {
+					return -1, err
+				}
+				if d.Allowed {
+					return rank, nil
+				}
+			}
+			return -1, nil
+		}
+		full, err := highest("read_full")
+		if err != nil {
+			return err
+		}
+		summary, err := highest("read_summary")
+		if err != nil {
+			return err
+		}
+		if max(full, summary) < 0 {
+			return ErrAccessDenied
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT b.ref_id,b.kind,b.summary,b.egress_rank,coalesce(b.producer_run_id,''),b.content_uri,b.content_sha256,coalesce(b.supersedes_ref,'') FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id WHERE matter_id=? AND space_id=? AND egress_rank<=? ORDER BY s.seq`, matter, space, max(full, summary))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			b := BlackboardRecord{SpaceID: space, MatterID: matter}
+			if err := rows.Scan(&b.RefID, &b.Kind, &b.Summary, &b.EgressRank, &b.ProducerRunID, &b.ContentURI, &b.ContentSHA256, &b.SupersedesRef); err != nil {
+				return err
+			}
+			if b.EgressRank > full {
+				b.ContentURI = ""
+				b.ContentSHA256 = ""
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+const unresolvedRunAction = `EXISTS(SELECT 1 FROM actions WHERE state IN ('unknown','dispatched') AND id IN (SELECT action FROM action_run_bindings WHERE run=?))`
+
+func (k *Kernel) HasUnknownAction(ctx context.Context, run string) (bool, error) {
+	var unresolved bool
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT "+unresolvedRunAction, run).Scan(&unresolved)
+	})
+	return unresolved, err
+}
+
+// Delegate summary access for an explicitly human-started run, within the
+// request, matter, plan and human's own read ceilings. Existing IAM wins.
+func (t transition) delegateSummary(g HumanGrant, run, space string, cap EgressRank) error {
+	if space != g.SpaceID {
+		return ErrAccessDenied
+	}
+	for rank := min(g.Rank, cap); rank >= 0; rank-- {
+		for _, role := range []string{"read_full", "read_summary"} {
+			d, err := evaluateGrant(t.ctx, t.tx, GrantKey{g.Actor.id, space, role}, rank)
+			if err != nil {
+				return err
+			}
+			if d.Allowed {
+				_, err = t.tx.ExecContext(t.ctx, `INSERT INTO space_grants(principal_id,space_id,role,max_egress_rank,grant_epoch) VALUES(?,?,'read_summary',?,?) ON CONFLICT DO NOTHING`, "run:"+run, space, rank, d.GrantEpoch)
+				return err
+			}
+		}
+	}
+	return ErrAccessDenied
+}
+
+func (k *Kernel) WorktreeForRun(ctx context.Context, run string) (string, error) {
+	var path string
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT json_extract(w.manifest,'$.repo_path') FROM worktree_baselines w JOIN blackboard_entries b ON b.ref_id=w.ref JOIN v2_runs r ON r.matter_id=b.matter_id WHERE r.id=?`, run).Scan(&path)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return path, err
+}
+
+// Prefer the assigned writer. Without one, require the named lease or
+// exactly one outstanding dispatch, so the CLI cannot stop a sibling writer.
+func (k *Kernel) CheckpointLease(ctx context.Context, run, requested string) (Lease, error) {
+	var l Lease
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		var writer string
+		err := tx.QueryRowContext(ctx, `SELECT w.lease_id FROM run_writers w JOIN leases l ON l.id=w.lease_id WHERE w.run_id=? AND l.state='running'`, run).Scan(&writer)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if writer != "" {
+			if requested != "" && writer != requested {
+				return ErrTransition
+			}
+			requested = writer
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT l.id,l.step_id,l.kind,l.state,l.cgroup_path FROM leases l JOIN steps s ON s.id=l.step_id WHERE s.run_id=? AND l.state!='released' AND (?='' OR l.id=?) LIMIT 2`, run, requested, requested)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if l.ID != "" {
+				return ErrTransition
+			}
+			if err := rows.Scan(&l.ID, &l.StepID, &l.Kind, &l.State, &l.CgroupPath); err != nil {
+				return err
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if l.ID == "" {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
+	return l, err
+}

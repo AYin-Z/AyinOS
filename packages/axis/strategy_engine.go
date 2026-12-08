@@ -148,6 +148,11 @@ func (k *Kernel) orchestrationTx(ctx context.Context, f func(transition) error) 
 	k.writers.Lock()
 	defer k.writers.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error {
+		if grant, ok := ctx.Value(humanGrantKey{}).(HumanGrant); ok {
+			if err := grant.check(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var notices []childNotice
 		t := transition{k: k, ctx: ctx, tx: tx, notices: &notices}
 		if err := f(t); err != nil {
@@ -241,6 +246,15 @@ func (t transition) start(in StartRunInput) error {
 			return ErrAccessDenied
 		}
 		cap = v
+	}
+	if grant, ok := t.ctx.Value(humanGrantKey{}).(HumanGrant); ok {
+		var space string
+		if err := t.tx.QueryRowContext(t.ctx, "SELECT space_id FROM matters WHERE id=?", in.MatterID).Scan(&space); err != nil {
+			return err
+		}
+		if err := t.delegateSummary(grant, in.ID, space, cap); err != nil {
+			return err
+		}
 	}
 	if err = t.k.createRunTx(t.ctx, t.tx, in.RunInput); err != nil {
 		return err
@@ -705,8 +719,9 @@ func (t transition) resolveJoin(run string) error {
 }
 
 type CascadeResult struct {
-	RunIDs       []string
-	ActiveLeases []Lease
+	DescendantIDs []string // Includes already-terminal runs whose capabilities must also be retired.
+	RunIDs        []string
+	ActiveLeases  []Lease
 }
 
 // Active leases retain process identity until the host confirms cleanup with
@@ -719,17 +734,20 @@ func (k *Kernel) CancelRunCascade(ctx context.Context, run, reason string) (Casc
 	err := k.orchestrationTx(ctx, func(t transition) error {
 		rows, err := t.tx.QueryContext(ctx, `WITH RECURSIVE tree(id,depth) AS (
  SELECT r.id,0 FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=? AND m.space_id!='system:legacy' UNION ALL SELECT r.id,t.depth+1 FROM v2_runs r JOIN tree t ON r.parent_run_id=t.id)
- SELECT t.id FROM tree t JOIN v2_runs r ON r.id=t.id WHERE r.state NOT IN ('succeeded','failed') ORDER BY depth,t.id`, run)
+ SELECT t.id,r.state FROM tree t JOIN v2_runs r ON r.id=t.id ORDER BY depth,t.id`, run)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var id, state string
+			if err := rows.Scan(&id, &state); err != nil {
 				return err
 			}
-			out.RunIDs = append(out.RunIDs, id)
+			out.DescendantIDs = append(out.DescendantIDs, id)
+			if state != "succeeded" && state != "failed" {
+				out.RunIDs = append(out.RunIDs, id)
+			}
 		}
 		if err = rows.Err(); err != nil {
 			return err

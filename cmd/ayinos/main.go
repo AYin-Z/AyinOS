@@ -15,11 +15,16 @@ import (
 )
 
 func run(args []string, out io.Writer) error {
+	if len(args) >= 3 && (args[0] == "--socket" || args[0] == "--addr") {
+		args = append(append([]string{}, args[2:]...), args[:2]...)
+	}
 	if len(args) == 0 {
-		return errors.New("usage: ayinos version | profile-check | health")
+		return errors.New("usage: ayinos version | profile-check | health | envoys | run | attach | adopt | handoff | cancel")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
+	case "envoys", "run", "attach", "adopt", "handoff", "cancel":
+		return directDrive(args[0], args[1:], out)
 	case "version":
 		if len(args) != 1 {
 			return errors.New("usage: ayinos version")

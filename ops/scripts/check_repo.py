@@ -91,6 +91,11 @@ def check_ring0_guards() -> None:
     if not isinstance(blocked, list) or any(host not in blocked for host in ("memos.memtensor.cn", "relay.*")):
         raise ValueError(f"{EGRESS_POLICY} must block memos.memtensor.cn and relay.*")
 
+    iam_path = "registry/iam/envoys.yaml"
+    iam = yaml.safe_load((ROOT / iam_path).read_text(encoding="utf-8"))
+    if not isinstance(iam, dict) or iam.get("ring_classification") != "ring0_human_only":
+        raise ValueError(f"{iam_path} must be classified as ring0_human_only")
+
     autopilot = ROOT / "ops/ayin-forge/autopilot.py"
     tree = ast.parse(autopilot.read_text(encoding="utf-8"), filename=str(autopilot))
     assignments = [
@@ -103,7 +108,12 @@ def check_ring0_guards() -> None:
     if not isinstance(protected, (tuple, list)) or any(not isinstance(path, str) for path in protected):
         raise ValueError("Forge PROTECTED_PATHS must be a literal sequence of paths")
     required = {
-        EGRESS_POLICY, "packages/axis", "ring0/ayin-link",
+        EGRESS_POLICY, iam_path,
+        "packages/axis", "ring0/ayin-link",
+        "cmd/ayinosd/main.go",
+        "cmd/ayinosd/registry.go",
+        "cmd/ayinosd/orchestration.go",
+        "packages/vessel/handoff_runner.go",
         "cmd/ayinosd/authority.go",
         "cmd/ayinosd/runtime.go",
         "packages/vessel/token.go",

@@ -225,8 +225,8 @@ func (k *Kernel) AdmitMount(ctx context.Context, step, run, lease, space string,
 			return err
 		}
 		var valid bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id
-   WHERE s.id=? AND s.run_id=? AND s.status='leased' AND l.id=? AND l.state='reserved' AND l.kind='subprocess'
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id JOIN v2_runs r ON r.id=s.run_id
+   WHERE r.state='running' AND s.id=? AND s.run_id=? AND s.status='leased' AND l.id=? AND l.state='reserved' AND l.kind='subprocess'
    AND l.boot_id=? AND l.owner_instance_id=? AND l.expires_mono_ns>?)`, step, run, lease, k.bootID, k.instanceID, int64(now)).Scan(&valid); err != nil {
 			return err
 		}

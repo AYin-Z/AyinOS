@@ -375,6 +375,7 @@ class ForgeIntegrationTests(unittest.TestCase):
     def test_ring0_paths_require_candidate_approval(self) -> None:
         head = self.git(self.repo, "rev-parse", "HEAD")
         for intent_id, path, content in (
+            ("envoy-iam", "registry/iam/envoys.yaml", "ring_classification: ring0_human_only\n"),
             ("egress", "registry/providers/egress-policy.yaml", 'schema_version: "1.0"\n'),
             ("sentinel", "packages/vessel/sentinel.go", "package vessel\n"),
             ("loader", "packages/vessel/egress_policy.go", "package vessel\n"),

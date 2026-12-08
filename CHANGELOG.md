@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 18:02:38 +08:00`** 完成 v0.2 Sprint 2C 本地装配。Forge 保护 Envoy IAM 投影；Cockpit 与同 UID 的 CLI 经独立监听器启动编排、接管、接纳脏树、交接检查点和级联取消。新增真实双 socket 与 Bubblewrap 验收。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
+
 - **`2026-12-08 17:11:44 +08:00`** 收口 `6da029c` 的三项余项。守护进程在监听及撤权提交前确认同次开机的遗留子进程 cgroup 已清空；PTY 在每帧交付时复核写租约与授权代次；Forge 看板与人工 CLI 显式绑定候选、目标基线和最终树三个 SHA。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
 
 - **`2026-12-08 17:00:18 +08:00`** 收口 `8fff29a` 审查余项。S1 要求 cgroup 清空证明，所有非公开秩均关闭通用出口。恢复 PTY 观察者读票，Forge 可核验显式批准三元组。私有盲评使用只读快照与内存遥测，demo 支持离线回放。Go 门禁默认强制执行可用的 Bubblewrap。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)

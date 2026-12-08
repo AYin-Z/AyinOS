@@ -1,5 +1,30 @@
 # Cockpit、预览与离线状态页
 
+## Sprint 2C 编排与接管
+
+从仓库根目录启动时默认读取 `registry/`，也可用 `ayinosd --registry-dir <目录>` 指向安装副本。浏览器接口核验 Host、Origin、同源 Fetch Metadata、`__Host-ayinos` 人工会话及对应的 `cockpit.<操作>` 权限。本地直操使用 Linux 同 UID 的 Unix 连接，默认套接字为 `/srv/data/ayinos/run/cockpit.sock`。自定义实例使用 `--socket <路径>` 或 `--addr unix://<绝对路径>`。
+
+| 路径（统一前缀 `/api/v1`） | 输入或输出 |
+| --- | --- |
+| `GET /envoys` | 返回 `envoys[]`，每项分别含 `persona` 与 `iam_projection`。 |
+| `GET /matters/{id}/blackboard` | 返回按登记顺序排列的 `entries[]`，摘要读取受空间授权和目的地清关共同限制，完整读取授权才返回内容引用。 |
+| `POST /runs` | 指定 `strategy`、可选的 `run_id`、已有 `matter_id` 及 `plan`。本机直操省略事项 ID 时建立新事项，返回事项、Run、初始 epoch 和子 Run ID。 |
+| `POST /runs/{id}/attach` | 提交 `expected_writer_epoch`、`summary` 和可选 `lease_id`。成功返回新 epoch 和黑板条目 ID。待对账的外部动作返回 409。 |
+| `POST /matters/adopt` | 指定绝对 `repo_path`、`target_envoy` 与策略。默认按本地专属秩记录工作树基线，创建事项并启动编排。 |
+| `POST /runs/{id}/handoff` | 与 attach 使用相同输入。以已登记的工作树或实例的 `worktrees/<run_id>` 核验人工交接，返回新 epoch、脏文件清单与上下文包。多个候选租约须明确指定。 |
+| `POST /runs/{id}/cancel` | 提交 `reason`。返回已取消的 Run ID；重复请求可继续结算上次中断的租约清理。 |
+
+CLI 自动对含斜杠的子 Run ID 做路径编码。写命令也接受 `--json` 传入完整请求体。
+
+```sh
+ayinos envoys
+ayinos run supervisor_dag --plan '{"dag":{"nodes":[{"id":"review"},{"id":"verify"}]}}'
+ayinos attach <run-id> --epoch 1 --summary '接管审查'
+ayinos adopt . --to architect --goal '继续处理本地修改'
+ayinos handoff <run-id> --epoch 1 --summary '转入人工检查点'
+ayinos cancel <run-id> --reason '结束本轮'
+```
+
 ## Sprint 1C 浏览器接口
 
 `ayinosd` 默认在 `127.0.0.1:8780` 提供首页、`GET /api/v1/health`、`GET /api/v1/profile` 与按当前会话列出事项 ID 的 `GET /api/v1/matters`。默认构建内置占位页，`cockpit_embed` 构建嵌入 `webdist/`，仓内含可独立构建的首页。

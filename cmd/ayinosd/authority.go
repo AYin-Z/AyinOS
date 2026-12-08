@@ -65,6 +65,8 @@ func (m mountRecorder) InheritMountTaint(ctx context.Context, step vessel.S1Step
 // issueToken binds a trusted dispatch scope to the policy's destination limit
 // and the live grant epoch. Issuance has no HTTP route.
 func (a *application) issueToken(ctx context.Context, provider string, scope vessel.TokenScope) (vessel.ScopedToken, error) {
+	a.control.Lock()
+	defer a.control.Unlock()
 	clearance, err := a.sentinel.DestinationClearance(provider)
 	if err != nil {
 		return vessel.ScopedToken{}, err
@@ -77,6 +79,18 @@ func (a *application) issueToken(ctx context.Context, provider string, scope ves
 		}
 		run, err := a.kernel.GetRun(ctx, scope.RunID)
 		if err != nil || run.State != "running" || run.MatterID != scope.MatterID || vessel.EgressRank(run.TaintEgressRank) > scope.DestClearance {
+			return axis.ErrAccessDenied
+		}
+		// A delayed worker dispatch must carry the current writer epoch after
+		// takeover. Legacy unbound browser observations carry no worker tools.
+		if scope.WriterEpoch == 0 && run.WriterEpoch > 1 && !scope.HumanSession {
+			for tool := range scope.AllowedTools {
+				if !strings.HasPrefix(tool, "cockpit.") && tool != "preview" {
+					return axis.ErrAccessDenied
+				}
+			}
+		}
+		if scope.WriterEpoch != 0 && scope.WriterEpoch != run.WriterEpoch {
 			return axis.ErrAccessDenied
 		}
 		if _, ok := scope.AllowedTools["preview"]; ok {

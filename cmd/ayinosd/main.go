@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"ayinos/axis"
@@ -18,7 +19,7 @@ type config struct {
 	profile                            axis.InstanceProfile
 	sandboxOptions                     vessel.S1SandboxOptions
 	ptyInputSink                       web.PTYInputSink
-	snapshotDir, cassette              string
+	registryDir, snapshotDir, cassette string
 	dir, policy, listen, previewListen string
 }
 
@@ -27,7 +28,8 @@ func parseArgs(args []string) (config, error) {
 	flags := flag.NewFlagSet("ayinosd", flag.ContinueOnError)
 	profile := flags.String("profile", "prod", "prod | eval | demo | private-bench")
 	flags.StringVar(&c.dir, "data-dir", "/srv/data/ayinos", "existing instance data directory")
-	flags.StringVar(&c.policy, "egress-policy", "registry/providers/egress-policy.yaml", "Ring-0 policy path")
+	flags.StringVar(&c.registryDir, "registry-dir", "", "Envoy, IAM and skill registry directory (default ./registry or <data-dir>/registry)")
+	flags.StringVar(&c.policy, "egress-policy", "", "Ring-0 policy path")
 	flags.StringVar(&c.listen, "listen", "127.0.0.1:8780", "Cockpit loopback address")
 	flags.StringVar(&c.previewListen, "preview-listen", "127.0.0.1:8781", "Preview loopback address")
 	flags.StringVar(&c.snapshotDir, "snapshot-dir", "", "frozen Strata snapshot directory for private-bench")
@@ -37,6 +39,17 @@ func parseArgs(args []string) (config, error) {
 	}
 	if flags.NArg() != 0 {
 		return c, errors.New("unexpected daemon argument")
+	}
+	if c.registryDir == "" {
+		c.registryDir = "registry"
+		if _, err := os.Lstat(c.registryDir); errors.Is(err, os.ErrNotExist) {
+			c.registryDir = filepath.Join(c.dir, "registry")
+		} else if err != nil {
+			return c, err
+		}
+	}
+	if c.policy == "" {
+		c.policy = filepath.Join(c.registryDir, "providers", "egress-policy.yaml")
 	}
 	c.profile = axis.InstanceProfile(*profile)
 	return c, nil

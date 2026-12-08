@@ -2,14 +2,21 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 17:11:44 +08:00
-- **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 18:02:38 +08:00
+- **当前阶段**：v0.2 Sprint 2C 本地装配完成。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 2C Assembly
+
+- 基线 `9b5e9f5`。守护进程在打开实例存储和监听器前加载四位 Envoy 的人格、独立 IAM 投影和 Skill，核验字段、ID、依赖及工具范围。Forge 对 `registry/iam/envoys.yaml` 和装载、授权代码执行候选审批。[注册表](../../registry/envoys/README.md)
+- 浏览器经 `127.0.0.1:8780` 的同源约束、人工会话和操作权限进入编排接口。CLI/IDE 通过 `<data-dir>/run/cockpit.sock` 的 0600 权限和 Linux 对端 UID 取得本机主人身份。新实例初始化 `owner:personal` 的主人读写授权，既有空间及撤权记录保留。黑板交付同时核对空间读取权限和出境上限。[接口和 CLI 示例](../../packages/web/README.md#sprint-2c-编排与接管)
+- `single_agent`、`supervisor_dag` 提交真实 Axis 检查点与子 Run。人工接管以 writer epoch 做 CAS，未对账动作阻断切换。接纳脏树记录 HEAD、文件摘要与删除路径；本地人工检查点交接封停旧步骤、复查库存、更新写租约。级联取消一并撤销后代能力并结算受影响的 S1 租约。端到端验收覆盖本地人工交接，模型供应商与真实 Codex/DSH 冷启动不在本次验收范围。[装配验收](../../cmd/ayinosd/sprint2_e2e_test.go)
+- 离线验收包含九模块 vet 与 race、强制 Bubblewrap、三个独立叶模块 race、两个无 CGO 二进制及两种 Python 模式各 8 项仓库检查。Forge 27 项中 26 项通过，现役库副本夹具缺失的 1 项跳过。构建产物已清理，Go 缓存复用 `/tmp/ayinos-go-cache`。改动保留在工作树供审查，生产部署仍为 `null`。
 
 ## v0.2 Sprint 1C Assembly
 

@@ -305,3 +305,23 @@ func TestPTYFrameBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestrationBrowserOrigin(t *testing.T) {
+	const origin = "http://127.0.0.1:8780"
+	h := NewCockpit(CockpitConfig{Origin: origin, Orchestration: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })})
+	for _, path := range []string{"runs", "runs/r/attach", "matters/adopt", "runs/r/handoff", "runs/r/cancel"} {
+		for _, tc := range []struct {
+			origin, site string
+			want         int
+		}{{"", "", 403}, {origin, "", 403}, {"http://localhost:8781", "same-origin", 403}, {origin, "cross-site", 403}, {origin, "same-origin", 204}} {
+			r := httptest.NewRequest("POST", origin+"/api/v1/"+path, nil)
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Errorf("%s %q %q: %d", path, tc.origin, tc.site, w.Code)
+			}
+		}
+	}
+}

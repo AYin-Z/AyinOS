@@ -56,6 +56,7 @@ type CockpitConfig struct {
 	Authorize       func(*http.Request, TicketTarget) (TicketIdentity, error)
 	Authority       CockpitAuthority
 	PTYInputSink    PTYInputSink
+	Orchestration   http.Handler
 	VisibleMatters  func(*http.Request) ([]string, error)
 }
 
@@ -94,10 +95,29 @@ func NewCockpit(config CockpitConfig) http.Handler {
 		}
 		writeJSON(w, map[string][]string{"matters": matters})
 	})
+	registerOrchestration(mux, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !c.sameOrigin(r) || config.Orchestration == nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		config.Orchestration.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc("POST /api/v1/ws-ticket", c.issue)
 	mux.HandleFunc("GET /api/v1/stream", c.handshake)
 	mux.HandleFunc("GET /api/v1/runs/{id}/pty", c.handshake)
 	return mux
+}
+
+// LocalCockpit exposes only the direct-drive routes on the authenticated Unix listener.
+func LocalCockpit(h http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	registerOrchestration(mux, h)
+	return mux
+}
+func registerOrchestration(mux *http.ServeMux, h http.Handler) {
+	for _, pattern := range []string{"GET /api/v1/envoys", "GET /api/v1/matters/{id}/blackboard", "POST /api/v1/runs", "POST /api/v1/matters/adopt", "POST /api/v1/runs/{id}/attach", "POST /api/v1/runs/{id}/handoff", "POST /api/v1/runs/{id}/cancel"} {
+		mux.Handle(pattern, h)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, data any) {
