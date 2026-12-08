@@ -48,13 +48,13 @@
    axis.db (WAL+IAM)   strata-user.db / strata-system.db   lens.db (WAL)
 ```
 
-- **单写协程纪律**：SQLite WAL 允许任意多协程并发只读，但同一时刻仅允许 1 个写事务。`axis.db` 在进程内开设 1 条内存写队列（Go channel）与唯一专属写协程，所有状态变更按序毫秒级短事务提交（`BEGIN IMMEDIATE` + `_busy_timeout=5000` + `_synchronous=FULL`），读请求走独立 WAL 只读连接池，彻底消除多协程抢锁造成的 `SQLITE_BUSY` 抖动并保证事件时序 100% 确定。
-- **物理分库铁律（继承 ADR-0005/0007/0008）**：`axis.db`（控制、事务与**唯一权威 IAM `spaces/space_edges/space_grants`**）、`strata-user.db` 与 `strata-system.db`（用户/系统物理分库记忆仓 + CAS）、`lens.db`（遥测与审计留痕）、`forge.db`（带外独立进程）保持物理隔离，长查询或满盘绝不卡死控制面审批写入。
+- **SQLite 连接契约**：沿用 [Strata 开库方式](../../packages/strata/open.go)，modernc DSN 重复传 `_pragma=busy_timeout(5000)`、`_pragma=synchronous(FULL)`、`_pragma=foreign_keys(ON)`，写连接设 `_txlock=immediate`。初始化先限时重试启用 WAL。对每条物理连接（含读池及重连）回读 journal_mode=wal、busy_timeout=5000、synchronous=2、foreign_keys=1，失败即弃连接。Axis 独占写队列串行提交短事务；CI 在纯 Go 发布产物实跑 FTS5 及带旧库的恢复样例。
+- **物理分库铁律（继承 ADR-0005/0007/0008）**：`axis.db`（控制、事务与**唯一权威 IAM `spaces/space_edges/space_grants`**）、`strata-user.db` 与 `strata-system.db`（用户/系统物理分库记忆仓 + CAS）、`lens.db`（遥测与审计留痕）、`forge.db`（带外独立进程）保持物理隔离，需另给共享根盘上的控制账本和 WAL 预留峰值空间。
 - **倒置依赖与零兄弟依赖叶子（[ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md)）**：`packages/axis` 作为 Tier-1 零内部依赖 Go 叶子模块，统一定义 `DomainClock`、`OrchestrationStrategy`、`ContextPackAssembler`、`HandoffPackBuilder`、`HarnessAdapter`、`MemoryBackend`、`RouterPolicy`、`SLOEvaluator` 核心接口，由 `packages/vessel`（Tier 2）与外部插件实现，彻底消除 `axis ↔ vessel` 循环依赖。
 - **双时钟正交契约（防虚拟快进误杀子进程）**：
   - **`DomainClock`**（依赖注入，领域逻辑严禁裸调 `time.Now()`）：驱动 `ayin-chronos` 节律、RSI 灰度观察窗、`evolution_lessons` 冷却期、Bandit 聚合、记忆衰减及评测模式下的 UUIDv7 生成；
   - **`RuntimeMonotonicClock`**（真实 OS 单调时钟）：专用于真实子进程 `leases` 心跳超时、`SIGTERM → 5s SIGKILL` 宽限、HTTP/SQLite I/O 超时，确保快进 `DomainClock` 永不误杀活跃子进程。
-- **评测与演示的物理实例隔离红线（`--data-dir`）**：`adapters/eval/` 基准评测与 `--demo-mode` **严禁**运行在生产常驻 `ayinosd` 实例内，必须通过 `ayinosd --data-dir <ephemeral_dir>` 启动物理隔离的独立进程（零访问 `/srv/data/ayinos/secrets`、`strata-user.db`、现役飞书与 `Ops Surface`），杜绝虚拟时钟、Chaos/InjecAgent 注入或高并发评测污染生产状态与真实告警。
+- **实例启动契约**：在打开任何数据库、加载密钥或连接服务之前解析并锁定 `prod|eval|demo` profile，拒绝冲突参数。Eval/Demo 启动器以独立 OS 身份/命名空间创建私有空目录（0700），分配私有 runtime、UDS 和独立端口，清空继承环境凭据，只挂只读合成夹具。通过挂载与网络命名空间屏蔽生产 DB、密钥、Forge、Ops、生产 UDS 和服务发现；拒绝目录别名、旧目录、生产资源引用及端点冲突。离线 Demo 锁定 Cassette 回放并断网，缺录制或未命中即失败。验收含 prod 与 eval 同时启动。
 
 ### 2.2 与 v0.1 既有 `packages/axis` 的继承映射（不推翻已验证底座）
 
@@ -80,17 +80,29 @@
 
 ### 3.2 `axis.db` 核心扩展 DDL（v0.2 增量表）
 
+下列为目标结构。v0.1 已有 `runs(id,task,state,reserved)`，以及引用原 Run ID 的门禁、动作和预算。升级先做一致备份并关闭派发，在单个版本化迁移事务中建立新表与 `runs_new`，保留原四列和原 ID，按原 task 映射 Matter；无确证的历史空间使用隔离空间、无 grant、污点 3。保留每笔预留和终态回执，未终结的旧状态须先恢复对账，禁止自动重派。按 SQLite 重建表流程在独占连接临时停用外键检查，复制、换名、恢复索引和触发器，提交前核对行数、预算合计、门禁与回执，运行 `foreign_key_check` 并原子推进 `user_version`，失败回滚，重新启用外键。迁移器识别已完成版本；携历史 Run、审批及 unknown 动作的旧库须两次启动结果一致。旧入口统一经新版账本写入，事务同时维护原四列、预算和新版 Run。未知旧状态保持封锁，升级失败从一致备份恢复。
+
+IAM 变更与撤权在同一事务递增全局 `grant_epoch`，每次交付按 ADR-0008 §2.1 复核。角色按操作显式匹配：read_summary 仅读已清关摘要，read_full 可读正文，write、curate、admin 分别授权写入、纠错和管理，不隐含跨空间读取。external 空间仅接收 rank 0 且显式获写授权的已发布内容或本空间输入。父→子 `includes_readonly` 仅允许显式包含范围的读取，无反向授权，不传写/管理，取各上限交集；strict 子空间需显式授权。`kind='eval'` 仅隔离 eval profile 可创建/打开；Demo 使用专属合成空间。未知入口默认 cap 0 且无 grant，拒绝交付（rank 0 本身不授予读取权）。
+
 ```sql
 -- 0. 权威 IAM / SpaceACL（ADR-0008：axis.db 为唯一真源，不设多余 allow_cross_egress 字段）
+CREATE TABLE iam_revision (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    grant_epoch INTEGER NOT NULL CHECK(grant_epoch>=0)
+);
+INSERT INTO iam_revision VALUES(1,0);
+
 CREATE TABLE spaces (
     space_id            TEXT PRIMARY KEY,          -- 'owner:personal' | 'social:friend:<slug>' | 'project:<slug>' | 'research:<slug>' | 'external:<slug>' | 'system:<slug>'
-    kind                TEXT NOT NULL CHECK(kind IN ('owner','social_friend','project','research','external','system')),
+    kind                TEXT NOT NULL CHECK(kind IN ('owner','social_friend','project','research','external','system','eval')),
     display_name        TEXT NOT NULL,
-    default_egress      TEXT NOT NULL CHECK(default_egress IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
-    max_allowed_egress  TEXT NOT NULL CHECK(max_allowed_egress IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
+    default_egress      INTEGER NOT NULL CHECK(default_egress BETWEEN 0 AND 3),
+    max_allowed_egress  INTEGER NOT NULL CHECK(max_allowed_egress BETWEEN 0 AND 3),
     isolation_mode      TEXT NOT NULL DEFAULT 'strict' CHECK(isolation_mode IN ('strict','inherit_parent')),
     created_at          TEXT NOT NULL,
-    archived_at         TEXT
+    archived_at         TEXT,
+    CHECK(default_egress <= max_allowed_egress),
+    CHECK(kind != 'external' OR max_allowed_egress = 0)
 );
 
 -- 严格向下继承边（父授权覆盖子空间，绝不允许子 Worker 向上提权；写入时检查无环且深度 <= 4）
@@ -98,7 +110,7 @@ CREATE TABLE space_edges (
     parent_space_id     TEXT NOT NULL REFERENCES spaces(space_id),
     child_space_id      TEXT NOT NULL REFERENCES spaces(space_id),
     edge_kind           TEXT NOT NULL CHECK(edge_kind IN ('subspace_of','includes_readonly')),
-    max_egress_cap      TEXT NOT NULL CHECK(max_egress_cap IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
+    max_egress_cap      INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
     PRIMARY KEY (parent_space_id, child_space_id),
     CHECK (parent_space_id != child_space_id)
 );
@@ -109,7 +121,7 @@ CREATE TABLE space_grants (
     principal_id        TEXT NOT NULL,             -- 'owner:ayin' | 'envoy:<id>' | 'run:<id>' | 'group:<surface_id>'
     space_id            TEXT NOT NULL REFERENCES spaces(space_id),
     role                TEXT NOT NULL CHECK(role IN ('read_summary','read_full','write','curate','admin')),
-    max_egress_cap      TEXT NOT NULL CHECK(max_egress_cap IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
+    max_egress_cap      INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
     granted_by          TEXT NOT NULL,
     granted_at          TEXT NOT NULL,
     expires_at          TEXT,
@@ -123,8 +135,8 @@ CREATE TABLE threads (
     channel         TEXT NOT NULL,                 -- 'feishu' | 'web' | 'cli' | 'eval' (仅隔离评测实例)
     external_chat   TEXT NOT NULL DEFAULT '',      -- e.g. feishu chat_id
     external_thread TEXT NOT NULL DEFAULT '',      -- 飞书统一键: thread_id || root_message_id || message_id
-    surface_cap     TEXT NOT NULL DEFAULT 'T0_LOCAL_ONLY' CHECK(surface_cap IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
-    default_envoy   TEXT NOT NULL DEFAULT 'main',
+    surface_cap     INTEGER NOT NULL DEFAULT 0 CHECK(surface_cap BETWEEN 0 AND 3),
+    default_envoy   TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     UNIQUE(channel, external_chat, external_thread)
@@ -137,7 +149,7 @@ CREATE TABLE matters (
     title                 TEXT NOT NULL,
     status                TEXT NOT NULL,           -- 'open' | 'waiting_human' | 'paused' | 'done' | 'failed' | 'archived'
     space_id              TEXT NOT NULL REFERENCES spaces(space_id),
-    max_egress_cap        TEXT NOT NULL CHECK(max_egress_cap IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')),
+    max_egress_cap        INTEGER NOT NULL CHECK(max_egress_cap BETWEEN 0 AND 3),
     asset_domain          TEXT NOT NULL DEFAULT 'personal' CHECK(asset_domain IN ('personal','local_host','external_prod')),
     priority              INTEGER NOT NULL DEFAULT 10, -- 数值越小优先级越高 (P0=0..P4=40)
     budget_limit_microusd INTEGER NOT NULL DEFAULT 0,  -- 费用上限（微美元，1 USD = 1_000_000）
@@ -161,6 +173,9 @@ CREATE TABLE thread_matters (
 -- 3. 编排运行实例（支持 parent_run_id 嵌套、单调污点高水位与可复现实验标签）
 CREATE TABLE runs (
     id                     TEXT PRIMARY KEY,       -- UUIDv7
+    task                   TEXT NOT NULL REFERENCES tasks(id),
+    state                  TEXT NOT NULL,           -- v0.1 账本状态
+    reserved               INTEGER NOT NULL,        -- v0.1 预算预留
     matter_id              TEXT NOT NULL REFERENCES matters(id),
     parent_run_id          TEXT REFERENCES runs(id), -- 顶层 Run 为 NULL
     strategy               TEXT NOT NULL,          -- 'single_agent' | 'supervisor_dag' | 'envoy_group' | 'event_actor' | 'reflection_debate'
@@ -171,7 +186,7 @@ CREATE TABLE runs (
     checkpoint_seq         INTEGER NOT NULL DEFAULT 0,
     scopes_json            TEXT NOT NULL DEFAULT '[]', -- 路径/资源作用域白名单
     space_grants_json      TEXT NOT NULL DEFAULT '[]', -- 窄化后的空间授权快照
-    taint_egress_class     TEXT NOT NULL DEFAULT 'T2_SHAREABLE' CHECK(taint_egress_class IN ('T2_SHAREABLE','T1_OWNER_CLOUD','T0_TRUSTED_API','T0_LOCAL_ONLY')), -- 单调高水位污点，热切/升格严禁降级外泄
+    taint_egress_rank      INTEGER NOT NULL DEFAULT 0 CHECK(taint_egress_rank BETWEEN 0 AND 3), -- 单调高水位污点，热切/升格严禁降级外泄
     budget_subcap_microusd INTEGER NOT NULL DEFAULT 0,
     token_subcap           INTEGER NOT NULL DEFAULT 0,
     writer_epoch           INTEGER NOT NULL DEFAULT 1, -- 每次热切严格递增，防旧执行器幽灵写入
@@ -204,10 +219,14 @@ CREATE TABLE steps (
 CREATE TABLE leases (
     step_id           TEXT PRIMARY KEY REFERENCES steps(id),
     owner_node        TEXT NOT NULL DEFAULT 'ayin-server',
-    runner_pid        INTEGER NOT NULL DEFAULT 0,  -- 子进程 PGID（进程内 Runner 为 0）
-    acquired_at       TEXT NOT NULL,
-    heartbeat_at      TEXT NOT NULL,
-    expires_at        TEXT NOT NULL,
+    boot_id           TEXT NOT NULL,
+    runner_pid        INTEGER NOT NULL,
+    process_start_ticks INTEGER NOT NULL,           -- 同步记录 OS 进程启动身份
+    attempt           INTEGER NOT NULL,             -- 与 steps.attempt 同代
+    step_cgroup       TEXT NOT NULL,                -- Step/attempt 独占，不复用
+    heartbeat_mono_ns INTEGER NOT NULL,
+    deadline_mono_ns  INTEGER NOT NULL,             -- 仅限同一 boot_id
+    acquired_at       TEXT NOT NULL,                -- 墙钟仅供审计
     revoked           INTEGER NOT NULL DEFAULT 0
 );
 
@@ -273,9 +292,9 @@ CREATE INDEX idx_sched_pending ON scheduler_events(priority, seq) WHERE processe
 
 ```go
 type PolicyFloor struct {
-    SurfaceCap            string            // "T2_SHAREABLE" | "T1_OWNER_CLOUD" | "T0_TRUSTED_API" | "T0_LOCAL_ONLY"
-    SpaceGrants           map[string]string // space_id -> max_egress_cap (源自 axis.db 权威 IAM)
-    MaxEgressCap          string            // 事项级最高允许出境敏感度
+    SurfaceCap            int               // ADR-0008 数值秩 0..3
+    SpaceGrants           map[string]int    // space_id -> max_egress_cap (源自 axis.db 权威 IAM)
+    MaxEgressCap          int               // 事项级最高允许出境敏感度
     AssetDomain           string            // "personal" | "local_host" | "external_prod"
     MinGovernance         string            // "l0_auto" < "l1_reversible" < "l2_confirm" < "ring0_protected"
     AllowedMCPTools       []string          // 事项级显式工具白名单上限（缺省拒绝）
@@ -287,15 +306,15 @@ type PolicyFloor struct {
 ```
 
 **强制规则表（首批固化规则）**：
-1. **外部群硬隔离**：`surface_cap == "T2_SHAREABLE"`（`external_group` 入口）→ 强制 `SpaceGrants` 仅限该群绑定的 `external:<slug>`（及显式授予的 `T2_SHAREABLE` 摘要只读空间），**彻底剔除 `owner:*` / `social:friend:*`、`ops`、写代码与 `SpawnRun(write)` 工具**；
+1. **外部群硬隔离**：`已登记 external_group 且 surface_cap == 0`（`external_group` 入口）→ 强制 `SpaceGrants` 仅限该群绑定的 `external:<slug>`（及显式授予的 `T2_SHAREABLE` 摘要只读空间），**彻底剔除 `owner:*` / `social:friend:*`、`ops`、写代码与 `SpawnRun(write)` 工具**；
 2. **致命反射弧**：`event.kind == "system.fault.fatal"` → 直接路由至 **L1 无 LLM 反射弧**（确定性重启/回滚保险丝，不唤醒任何 LLM）；
 3. **Ring-0 不可变资产硬锁**：`scopes` 命中受保护路径（`ring0/ayin-link` / `AyinLink` / `packages/axis` / `ops/scripts/check_repo.py` / `ops/ayin-forge` / `docs/specs` / **`registry/providers/egress-policy.yaml`**）→ 强制锁定 `MinGovernance = "ring0_protected"` + `MandatoryAuditor = "orthogonal_llm"`；
-4. **外部受托生产环境最小内核护栏（`external_prod_write`）**：`asset_domain == "external_prod"` 的任何写操作在 Stage 0 强制锁定 `MinGovernance = "l2_confirm"`（必须通过 4 要素核验卡），且原始 SSH/DB 凭据严禁注入 S1 LLM 沙箱，必须经无 LLM `vessel` 确定性代理工具执行（见 RFC-0003 §3.1 & RFC-0005 §5）；
+4. **外部生产目标**：先以服务端注册表解析 target_id 并核对动词。任何生产写入强制 L2，即使 `matters.asset_domain` 缺失、默认 personal 或被错标；未知目标/动词拒绝。读动词使用生产端只读身份。Broker 独立复验批准与实际工件，完整动词表见 RFC-0005 §5。
 5. **单调防降级不变量（Monotonicity Invariant，消除 S0→S1 派生死锁）**：前台 Envoy 仅持只读工具 + `axis.spawn_run`，当其派生子 `Run` 或编排策略切换时，内核相对 **`Matter.PolicyFloor`**（而非前台单步只读工具集）校验：
    - `child.Policy >= parent.PolicyFloor`；
    - `child.AllowedTools ⊆ Matter.PolicyFloor.AllowedMCPTools`（且需满足对应治理档位，如写工具须升格至 `l1_reversible`/`l2_confirm`）；
    - `child.SpaceGrants ⊆ parent.SpaceGrants` 且 `child.MaxEgressCap <= parent.MaxEgressCap`（严格单调窄化，永不向上提权）。
-6. **污点安全内核自动升格（Taint-Safe Escalation）**：同一 `Step` 连续失败 **2 次** → 仅当候选高阶模型的 `Sentinel DestClearance >= run.taint_egress_class` 时，方允许自动升格模型（如 `T1` 工程任务从 `gpt-6.2-sol → gpt-6.2-astra`）；若该 `Run` 已触碰 `T0_TRUSTED_API`/`T0_LOCAL_ONLY` 数据，**严禁**自动升格至海外 `T1` 模型，改为同清关等级最强模型或挂起请求人工介入。命中 L2 工具 → 暂停执行并向原 `Thread` 推送一键审批卡。
+6. **污点安全内核自动升格（Taint-Safe Escalation）**：同一 `Step` 连续失败 **2 次** → 仅当候选高阶模型的 `Sentinel DestClearance >= run.taint_egress_rank` 时，方允许自动升格模型（如 `T1` 工程任务从 `gpt-6.2-sol → gpt-6.2-astra`）；若该 `Run` 已触碰 `T0_TRUSTED_API`/`T0_LOCAL_ONLY` 数据，**严禁**自动升格至海外 `T1` 模型，改为同清关等级最强模型或挂起请求人工介入。命中 L2 工具 → 暂停执行并向原 `Thread` 推送一键审批卡。
 
 ---
 
@@ -322,11 +341,11 @@ type PolicyFloor struct {
 
 ### 5.3 崩溃恢复与孤儿回收（`ayinosd` 启动自愈）
 
-`ayinosd` 每次启动完成 DB 打开后，**在开放外部 Ingress 之前**执行确定性恢复四步曲（租约/进程心跳过期判定统一使用 OS **`RuntimeMonotonicClock`**，与领域 **`DomainClock`** 严格解耦）：
-1. **扫 `leases WHERE revoked=0`**：检查本机 `runner_pid`（进程组 PGID）是否仍存活；若已死或 `expires_at < now`，立即标记 `revoked=1`、吊销对应 `token_jti`、并将该 `Step` 转入 `timed_out` 发回事件队列由对应 `Strategy` 决定重试或升格；若残留孤儿进程仍存活但租约已过期，向整个 `-PGID` 发 `SIGTERM` → 5 秒后 `SIGKILL` 干净收割；
-2. **扫 `actions WHERE state='unknown'`**：调用既有 `axis.RecoverUncertain` 触发幂等回执对账，绝不盲目重发外部写入；
+`ayinosd` 每次按不可变 profile 打开自身 DB 后，**在开放外部 Ingress 之前**执行确定性恢复四步曲（租约/进程心跳过期判定统一使用 OS **`RuntimeMonotonicClock`**，与领域 **`DomainClock`** 严格解耦）：
+1. **逐步核验租约**：先比较 host boot_id。同一 boot 内以单调时钟判断过期，核对 PID 的启动 ticks、Step/attempt 的 cgroup 与成员身份后才可终止该组（TERM，5 秒后复核再 KILL）。跨 reboot 吊销旧租约并重新认领，重新签发身份；归属不明时撤 Token、断流、隔离等待对账，禁止按裸 PGID 发信号。
+2. **逐笔核对未完动作**：扫描已准备未派发、已认领/已派发未收回执及 unknown。可证明从未派发的动作重验当前权限后才可派发。可能已产生外部效果的动作按业务幂等键向目标对账；无确定回执保留 unknown、预算与围栏。
 3. **扫 `runs WHERE status='handoff'`**：按既有 `axis.Handoff` 状态机检查是否停在撤销旧写权或接管前，幂等续完或回滚；
-4. **扫 `resource_locks WHERE expires_at < now`**：清理过期互斥锁（`gpu:vram0` 须额外探测进程退出与显存回落后才释放）。
+4. **复核资源锁**：执行器占用的锁随本步租约核验 boot_id、进程身份与单调期限；跨 reboot 先对账并重新认领。墙钟上的配额窗口不得触发进程回收。确认无活跃持有者后才清理过期互斥锁（`gpu:vram0` 须额外探测进程退出与显存回落后才释放）。
 
 ---
 
@@ -344,9 +363,10 @@ type DispatchEnvelope struct {
     WriterEpoch         int64             `json:"writer_epoch"`
     RunnerKind          string            `json:"runner_kind"`            // "in_process" | "codex" | "dsh" | "claude" | "a2a" | "deterministic_gate" | "hermes-acp"
     ModelRoute          string            `json:"model_route"`            // 逻辑路由名，由 Sentinel 解析实际模型与出口
-    DestClearance       string            `json:"dest_clearance"`         // Sentinel 解析出的目标出口清关等级（服务端绑定进 ScopedToken，严禁轻信客户端 Header）
-    SpaceCeilings       map[string]string `json:"space_ceilings"`         // 服务端绑定的 space_id -> max_egress_cap（窄化交集）
-    TaintEgressClass    string            `json:"taint_egress_class"`     // 当前 Run 单调污点高水位
+    DestClearance       int               `json:"dest_clearance"`         // Sentinel 解析出的目标出口清关等级（服务端绑定进 ScopedToken，严禁轻信客户端 Header）
+    SpaceCeilings       map[string]int    `json:"space_ceilings"`         // 服务端绑定的 space_id -> max_egress_cap（窄化交集）
+    GrantEpoch          int64             `json:"grant_epoch"`
+    TaintEgressRank     int               `json:"taint_egress_rank"`     // 当前 Run 单调污点高水位
     SentinelEndpoint    string            `json:"sentinel_endpoint"`      // 进程内走内存直调；Tier S1 (bwrap --unshare-net) 走每步专属 UDS (sentinel.sock)
     MCPGatewayEndpoint  string            `json:"mcp_gateway_endpoint"`   // 进程内走内存直调；Tier S1 走每步专属 UDS (mcp.sock)
     ScopedToken         string            `json:"-"`                      // 仅经受限内存/环境注入，服务端绑定 jti+DestClearance+SpaceCeilings，绝不落盘或入日志
@@ -366,12 +386,12 @@ type DispatchEnvelope struct {
 
 | `event_type` | 方向 / 含义 | 关键载荷字段 | 内核处理动作 |
 |---|---|---|---|
-| `started` | Runner 已启动并绑定租约 | `runner_pid`, `started_at` | 写入 `leases` 表，激活心跳倒计时 |
-| `heartbeat` | 存活续租（每 10s） | `rss_kib`, `elapsed_ms` | 顺延 `leases.expires_at`（默认 +30s） |
-| `progress` | 面向人类/看板的阶段性文本或流式增量 | `stage`, `delta_text`, `pct` | 经节流合并器（250–500ms）刷向飞书 CardKit / Web SSE |
+| `started` | Runner 已启动并绑定租约 | `runner_pid`, `boot_id`, `process_start_ticks`, `step_cgroup` | 写入 `leases` 表，激活心跳倒计时 |
+| `heartbeat` | 存活续租（每 10s） | `rss_kib`, `elapsed_ms` | 顺延 `leases.deadline_mono_ns`（默认 +30s） |
+| `progress` | 阶段性文本或流式增量 | `stage`, `delta_text`, `pct` | 飞书/Web 逐批执行 ADR-0008 末端裁决，获准正文按 250–500ms 合并推送。 |
 | `tool_call` | 记录工具调用起止与脱敏摘要 | `tool_name`, `duration_ms`, `ok`, `trace_ref`, `metadata_json`(可选不透明扩展) | 写入 `lens.db` 遥测留痕（不提前固化因果图 Schema） |
 | `artifact` | 产出新黑板数据实体 | `kind`, `uri`, `sha256`, `summary` | 落盘 `blackboard_entries` 返回不可变 `RefID` |
-| `approval_needed` | 命中 L2 / Ring-0 门禁请求人工确认 | `action_key`, `risk_level`, `preview`, `candidate_sha` | 暂停 `Run` 至 `waiting_gate`，推送一键审批卡 |
+| `approval_needed` | 命中 L2 / Ring-0 门禁请求人工确认 | `action_key`, `risk_level`, `preview`, `candidate_sha` | 暂停 `Run` 至 `waiting_gate`，L2 推送审批卡，Ring-0 仅发 Forge 深链 |
 | `terminal` | 执行结束（成功 / 失败 / 超时 / 取消） | `outcome`, `summary(<=800字)`, `usage_tokens`, `exit_code`, `error_code` | **立即吊销 `ScopedToken`**，回收进程组，写入 `scheduler_events` 唤醒 `Strategy.OnEvent` |
 
 ### 6.3 双物理执行器实现边界
@@ -382,7 +402,7 @@ type DispatchEnvelope struct {
 2. **`SubprocessHarnessRunner`（重活，1–30 分钟）**：
    - 使用 `SysProcAttr{Setpgid: true}` 在独立进程组拉起 `codex` / `dsh` / `claude` / 确定性验证脚本；
    - 运行目录挂载于隔离临时沙箱或已持锁的 Git Worktree，动态生成只包含本机 `SentinelURL + MCPGatewayURL + ScopedToken` 与选中 `SkillRefs` 的隔离配置；
-   - 取消、热切或超时发生时：① 先在服务端吊销 `ScopedToken`（毫秒级断权），② 向 `-PGID` 发 `SIGTERM` → 5 秒兜底 `SIGKILL`，③ 扫描工作树脏文件生成交接哈希。
+   - 取消、热切或超时发生时：① 先在服务端吊销 `ScopedToken`（毫秒级断权），② 核验 §5.3 进程启动身份后向该 Step cgroup 发 `SIGTERM` → 5 秒兜底 `SIGKILL`，③ 扫描工作树脏文件生成交接哈希。
 
 ---
 

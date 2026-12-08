@@ -18,9 +18,9 @@
 
 ### 2.1 八大可独立抽取产品模块与统一工作区布局
 
-保留既有已验 v0.1 路径（零无效搬迁），通过根 `go.work`（消除子模块 `go.mod` 中脏相对 `replace`）与 `pnpm-workspace.yaml` 组织 **8 个可独立抽取的产品模块**（`AyinNode` 延迟至 `v0.3+` 落位 `apps/ayin-node/`）：
+保留既有已验 v0.1 路径（零无效搬迁），通过根 `go.work`（消除子模块 `go.mod` 中脏相对 `replace`）与 `pnpm-workspace.yaml` 组织 **8 个独立抽取目标（逐项净室往返验收后方可声明可发布）**（`AyinNode` 延迟至 `v0.3+` 落位 `apps/ayin-node/`）：
 
-| # | 产品名 | 工作区内唯一子树路径 | 依赖层级 | 独立抽取定位 |
+| # | 产品名 | 工作区来源路径 | 依赖层级 | 独立抽取定位 |
 |---|---|---|---|---|
 | 1 | **`AyinLink`** | `ring0/ayin-link/` | Tier 0（Ring-0） | 全机智能网络、SG 严格池、EasyTier 按需子网与 R10 抗低 MTU 传输 |
 | 2 | **`AyinAxis`** | `packages/axis/` | Tier 1 零依赖叶子 | 事务级五层控制核、权威 IAM、黑板、因果交接与核心 Go 接口定义 |
@@ -29,7 +29,7 @@
 | 5 | **`AyinVessel`** | `packages/vessel/` | Tier 2 | `bwrap --unshare-net` 五档能力沙箱、`Sentinel` 出境防火墙与统一 MCP Gateway |
 | 6 | **`AyinCockpit`** | `apps/cockpit/` *(+ Go 宿主 `packages/web/`)* | Tier 3 | 零 Node 嵌入式 Thin SPA（`:8780`）+ 隔离预览源（`:8781`）+ IDE `Forge Board` |
 | 7 | **`AyinForge`** | `ops/ayin-forge/` | Tier 0 带外独立 | 物理独立 Python 带外维修与安全自进化施工厂（独立 `forge.db`） |
-| 8 | **`AyinEval`** | `adapters/eval/` | Tier 2 | 真实内核可复现基准测试驱动（`--data-dir` 物理隔离）与 4C `--demo-mode` |
+| 8 | **`AyinEval`** | `adapters/eval/` | Tier 2 | 真实内核可复现基准测试驱动（启动器按不可变 profile 隔离 OS 资源）与 4C `--demo-mode` |
 
 - **保留 `packages/web/` 作为极薄 Go HTTP/WS/Preview + `//go:embed` 宿主**（仅淘汰 v0.1 简陋 HTML 模板），内置检入的 `!cockpit_embed` 占位存根，确保 `go test -race ./...` 永不依赖 `pnpm`/`node`；`cmd/ayinosd` 与 `cmd/ayinos` 保持 `< 200 LOC` 薄装配入口。
 - **统一纯 Go SQLite 驱动（Sprint 1 强制完成）**：全工作区统一迁移至 **`modernc.org/sqlite`**（内置 FTS5，彻底移除 `github.com/mattn/go-sqlite3`），全链路支持 `CGO_ENABLED=0` 静态单二进制构建与轻量容器打包。
@@ -39,16 +39,16 @@
 通过将 `HarnessAdapter`、`MemoryBackend`、`RouterPolicy`、`SLOEvaluator`、`DomainClock`、`ContextPackAssembler`/`HandoffPackBuilder` 接口定义下沉至 `packages/axis`，使 `axis`、`strata`、`lens` 成为 **3 个零内部兄弟依赖的 Tier 1 Go 叶子模块**，彻底消除 `axis ↔ vessel` 循环依赖：
 
 - **Tier 0（零向上/内部依赖）**：`ring0/ayin-link/`、`ops/surface/`、`ops/ayin-forge/`（禁止 import 任何 `packages/*`、`adapters/*`、`apps/*`、`cmd/*`）。
-- **Tier 1（零兄弟依赖 Go 叶子）**：`packages/axis/`、`packages/strata/`、`packages/lens/`（互不 import）。
+- **Tier 1（零兄弟依赖 Go 叶子）**：`packages/axis/`、`packages/strata/`、`packages/lens/`。Axis 持有消费方接口与命名类型，Strata 暴露本域版本/墓碑 API，Lens 暴露本域遥测 API。Tier 2 或装配入口转换类型，路由授权后的投影与事件。三叶的直接及传递 import 均不得到达兄弟包，每叶分别以 `GOWORK=off` 构建。
 - **Tier 2（执行面与驱动）**：`packages/vessel/`（可依赖 `axis`/`strata`/`lens`）、`adapters/feishu/`（依赖 `axis`）、`adapters/eval/`（依赖 `lens`，进程级拉起隔离 `ayinosd --data-dir`）。
 - **Tier 3（装配与交互面）**：`packages/web/` + `apps/cockpit/` → `cmd/{ayinosd,ayinos}`。
-- 以上边界由 `ops/scripts/check_repo.py` 新增的 `check_import_boundaries()`、`check_single_sqlite_driver()`、`check_ring0_policy_guards()` 与 `check_domain_clock_ast()` 自动拦截。
+- 以上边界计划在 Sprint 1 由 `ops/scripts/check_repo.py` 增设的 `check_import_boundaries()`、`check_single_sqlite_driver()`、`check_ring0_policy_guards()` 与 `check_domain_clock_ast()` 拦截。CI 分三项验收：`CGO_ENABLED=0` 发布构建及 FTS5/恢复冒烟，`CGO_ENABLED=1 go test -race`（使用前端 stub），以及 `pnpm build` 后带真实 SPA 的 `cockpit_embed` 发布构建与页面冒烟。
 
 ### 2.3 双向独立产品抽取管线（`ops/release/products.yaml` + `export_product.py`）
 
 - **唯一对外 Go 模块前缀**：独立发布后的外部 Go 模块统一锁定前缀 **`github.com/ayin-os/ayin-*`**（例如 `github.com/ayin-os/ayin-axis`、`github.com/ayin-os/ayin-strata`）；工作区内部继续保持零改写摩擦的 `ayinos/*` + 根 `go.work`。
-- **出仓抽取（`AyinOS → 独立产品仓`）**：`ops/scripts/export_product.py <product> --tag vX.Y.Z` 读取 `ops/release/products.yaml`，执行 `git subtree split --prefix=<path>`，仅为 Tier 2 Go 模块把内部兄弟依赖改写为带标签的 `github.com/ayin-os/ayin-* vX.Y.Z`（Tier 0 与 Tier 1 叶子零依赖改写），随后在隔离临时目录执行 **脱敏红线门禁**（零宿主机路径、零公网 IP、零凭据、零 `Tier-0` 私人样本）与 **`GOWORK=off go test -race` / `pytest` / `pnpm build`** 净室验收后方允许推送。
-- **反哺合入（`外部产品/论文/4C 改进 → AyinOS`）**：外部仓的缺陷修复、UI 优化或算法实现通过 `git subtree pull --prefix=<path> <remote> main --squash` 经特性分支回流，过全量 `check_repo.py` 与 `tests/conformance` 后合入 `AyinOS/main`。重型论文源码、图表与脱敏数据集留在独立外部论文仓，避免污染 `AyinOS` Git 历史。
+- **出仓抽取（`AyinOS → 独立产品仓`）**：`ops/scripts/export_product.py <product> --tag vX.Y.Z` 读取 `ops/release/products.yaml`，单前缀产品执行 `git subtree split --prefix=<path>`。Cockpit 在同一提交组合 `apps/cockpit/` 与 `packages/web/`，保留静态产物构建关系。清单逐项声明各来源前缀、目标路径、Go module 名与依赖版本、反向路径映射；对所有引用兄弟模块的产品把内部兄弟依赖改写为带标签的 `github.com/ayin-os/ayin-* vX.Y.Z`（Tier 0 与 Tier 1 叶子零依赖改写），随后在隔离临时目录执行 **可达 Git 历史脱敏门禁（从全部待发布引用遍历提交消息、路径、历史 blob 及标签，含已删除文件）**（零宿主机路径、零公网 IP、零凭据、零 `Tier-0` 私人样本）与 **`GOWORK=off go test -race` / `pytest` / `pnpm build`** 净室验收后方允许推送。
+- **反哺合入（`外部产品/论文/4C 改进 → AyinOS`）**：外部仓的缺陷修复、UI 优化或算法实现单前缀产品通过 `git subtree pull --prefix=<path> <remote> main --squash` 经特性分支回流，过全量 `check_repo.py` 与 `tests/conformance` 后合入 `AyinOS/main`。组合产品按清单逆映射补丁至两个前缀。逐产品在无宿主凭据、无内部 checkout 的净室从发布引用构建，修改后回流、再导出并核对树内容、模块依赖与测试；记录 tag/树摘要和回执，八项齐全后才宣称八项均可独立抽取。重型论文源码、图表与脱敏数据集留在独立外部论文仓，避免污染 `AyinOS` Git 历史。
 
 ### 2.4 `/home/ayin/Current_Works/AyinLink` 四阶段 SOP 合规收编方案
 

@@ -37,7 +37,7 @@
 
 `AyinOS`（`ayinosd` / Sentinel / Cockpit / `registry/` / `ayin-vessel`）**只能**通过以下 **5 个确定性原语（§3.1–3.5）** 消费 `AyinLink`，绝不侵入 `AyinLink` 内部配置实现。
 
-> **独立环境优雅降级规则（支持 4C 2027 单容器 `--demo-mode` 与开源论文复现）**：当 `AyinOS` 消费方（`Sentinel` / `Cockpit`）检测到宿主未安装 `ayinlink` CLI 或返回不可用时，**不得崩溃或卡死**，必须显式切入 `mode: "standalone/local_direct"`（直连本机网络或受控离线 Cassette，在 Cockpit 健康面板明确标注 `ayinlink: unavailable (standalone)`；任何显式要求 `sg_strict` fail-closed 的高敏策略仍保持 fail-closed 拒绝裸奔）。
+> **按实例 profile 降级**：离线 Demo 启动时先锁定 Cassette、禁网，回放缺失即拒绝。生产实例缺 AyinLink 时标记 `ayinlink: unavailable (standalone)`；仅在已批准目的地与路由均允许时启用 local_direct，要求 sg_strict 时拒绝请求。
 
 ### 3.1 原语 1：`ayinlink status --json`（只读网络、节点与跳板子网健康真相源）
 
@@ -94,7 +94,7 @@
 
 - **机制**：`AyinLink` 在 EasyTier 节点侧支持显式、限时、最小范围的 **On-Demand Subnet Proxy**（子网路由广播）：
   1. 你在现场笔记本上执行受控命令临时宣告**仅限目标单个主机或极窄 CIDR**（例如 `--expose-subnet 10.x.y.z/32 --ttl 4h`），绝不整段盲目暴露整个校园网；
-  2. `ayin-server` 经 EasyTier 私网自动把访问 `10.x.y.z` 的路由指向 `ayin-win2` 跳板，使 `ayinosd` 的无 LLM `extprod` Broker 在获得 L2 四要素确认后安全完成只读审计、热更新或数据导入；
+  2. `ayin-server` 经 EasyTier 私网自动把访问 `10.x.y.z` 的路由指向 `ayin-win2` 跳板，使 `ayinosd` 的无 LLM `extprod` Broker 在获得 L2 四要素确认后仅执行 RFC-0005 §5 枚举的目标/动词；网络可达性不授予生产读写权；
   3. **自动撤回与零常驻风险**：TTL 到期、笔记本离开现场网络或手动关闭开关时，EasyTier 自动撤销该子网宣告，且实时反映在 `ayinlink status --json` 的 `advertised_subnets[]` 字段中（不可达时自动降级为离线打包交付模式，而非死等超时）。
 
 ---
@@ -119,6 +119,8 @@
    - 率先在**无 FlClash 核心冲突的 `ayin-win2`** 完成 WinSW + 原生 Mihomo 服务化与智能分流（国内直连 + 海外智能 + `SG-Agent-Pool` + aTrust 共存）真机验收。
 2. **Milestone L2（收口主力机 `ayin-win1` · 锁定原生服务 + 可选只读托盘）**：
    - 在批准的维护窗口将 `ayin-win1` 切换为 **AyinLink 原生 Mihomo 系统服务主控 + FlClash 仅作可选只读托盘（或退出）**，核销 Tailscale 与 aTrust 路由优先级，完成回环 → TUN 渐进切换与 40s 自动回滚实测。
+   - Windows 试点不阻塞 v0.2 ayinosd DoD。任何依赖此网络边界的生产放行，必须先独立核销两条无鉴权 `:9090` ingress 并验证旧入口已关闭、授权应急路径可用；该门禁可提前在独立维护窗口完成。
+
 3. **Milestone L3（安全收口 + 按 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md) 四阶段归并 `ring0/ayin-link/`）**：
    - 按 `AyinLink` ADR-0002 执行窗口清理 `~/.cloudflared/config.yml` 中两条无鉴权直达 `:9090` 的旧 ingress，保留 EasyTier 主入口 + 唯一带门禁公网应急入口；
    - 完成 `win2 → win1` 稳定 tag 后，按 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md) 执行 `/srv/ops` 登记、`/backups/checkpoints` 快照、`git subtree add --prefix=ring0/ayin-link`、`/srv/apps/ayin-link/releases/<rev>` 运行态分离部署与 `export_product.py ayin-link` 独立导出双验，确认零遗留引用后再归档原 `/home/ayin/Current_Works/AyinLink`。

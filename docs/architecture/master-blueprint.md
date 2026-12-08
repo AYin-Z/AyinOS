@@ -10,9 +10,9 @@
 ## 一、一页极简心智模型（去冗余总览）
 
 > **一句话讲清 AyinOS**：
-> 宿主机上只常驻 **一个极瘦的纯 Go 主核进程 `ayinosd`（目标 `≤ 80 MiB`、硬上限 `< 150 MiB` RSS，零新增 Node/Python/DB 常驻服务）**——日常轻交互交给常驻参谋（Envoy），重工作一键直操/双向接管；由物理独立的 **Ring-0 网络底座（`AyinLink`）**、**带外医生（`AyinForge`）** 和 **本地优先二维隐私记忆仓（`AyinStrata`）** 托底，永不漏隐私、永不自我写砖、永不复活已删记忆。
+> 宿主机上只常驻 **一个极瘦的纯 Go 主核进程 `ayinosd`（目标 `≤ 80 MiB`、硬上限 `< 150 MiB` RSS，零新增 Node/Python/DB 常驻服务）**——日常轻交互交给常驻参谋（Envoy），重工作一键直操/双向接管；由物理独立的 **Ring-0 网络底座（`AyinLink`）**、**带外医生（`AyinForge`）** 和 **本地优先二维隐私记忆仓（`AyinStrata`）** 托底，以出口清关、独立批准和恢复前重放撤销水位作为放行条件。
 
-### 1.1 运行时只剩 4 块实体积木（告别概念膨胀）
+### 1.1 日常运行的四块视图（告别概念膨胀）
 
 ```mermaid
 flowchart TB
@@ -28,7 +28,10 @@ flowchart TB
 
     REG["实体 2 · registry/（单一声明式资产库）<br/>参谋 · 技能 · 设备图谱<br/>providers/egress-policy.yaml（LOCKED Ring-0）"]
     LINK["实体 3 · AyinLink（Ring-0 独立网络底座）<br/>全机智能代理 · EasyTier · R10 续传 · 40s 回滚<br/>（零向上依赖；ayinosd 挂掉网络依然在线）"]
-    FORGE["实体 4 · AyinForge（带外医生 + Ops Surface）<br/>独立进程 + forge.db · 自动化施工与回滚<br/>Ring-0 审批直连校验（绝不经 ayinosd 代理）"]
+    subgraph OOB["日常第 4 块 · 带外维护（两个独立部署边界）"]
+        OPS["Ops Surface · 无 LLM 宿主机白名单动词与回滚"]
+        FORGE["AyinForge · 独立发布进程与 forge.db · 独立人类审批页"]
+    end
 
     YOU <-->|"飞书 · Web :8780 · 预览 :8781 · IDE"| COCKPIT
     COCKPIT <--> AXIS
@@ -38,6 +41,7 @@ flowchart TB
     LENS -.->|"SLO / Bandit 反馈"| AXIS
     KERNEL <--> REG
     VESSEL --> LINK
+    VESSEL -->|"受权运维动词"| OPS
     KERNEL -.->|"代码演进与带外故障投递"| FORGE
     YOU -.->|"Ring-0 直连人工审批"| FORGE
 ```
@@ -52,14 +56,14 @@ flowchart TB
 | **[RFC-0002](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md)**（`AyinAxis` + `AyinLens`） | 管可插拔编排策略（`v0.2` 硬交付 `single_agent` + `supervisor_dag`）与受控自进化。 | **严禁静默改坏内核**：Ring-2/1 演进必须过契约与 SLO 门禁；`egress-policy.yaml` 归属 Ring-0 仅人工审批。 |
 | **[RFC-0003](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)**（`AyinVessel`） | 管五档沙箱（`S0–S3 + S2-VM`）、`Sentinel` 出境墙与 `MCP Gateway`。 | **沙箱零信任**：`S1` 强制 `bwrap --unshare-net` + UDS 物理隔离宿主机回环端口；权限由服务端签入 `ScopedToken`；外部生产密钥绝不进 LLM 沙箱。 |
 | **[RFC-0004](../rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)**（`AyinLink`） | 管跨节点智能代理（国内直连/海外智能/SG 严格池/校网 aTrust）、EasyTier 与 R10 续传。 | **零向上依赖**：任何上层组件不得反向绑死 `AyinLink`；Windows 推行顺序锁死 **`ayin-win2` 先行 → `ayin-win1`**（原生 Mihomo 服务 + 可选只读托盘）。 |
-| **[RFC-0005](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)**（`AyinCockpit`） | 管嵌入式 Web 驾驶舱（4 视图）、飞书 CardKit 2.0 与 IDE 侧边栏。 | **零重后端、零同源 XSS**：React 19 Thin SPA 通过 `//go:embed` 零内存开销内嵌；AI 预览独立跑在 `:8781`（零 API/Cookie）；Ring-0 审批直连 `AyinForge`。 |
+| **[RFC-0005](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)**（`AyinCockpit`） | 管嵌入式 Web 驾驶舱（4 视图）、飞书 CardKit 2.0 与 IDE 侧边栏。 | **零重后端、零同源 XSS**：React 19 Thin SPA 通过 `//go:embed` 零内存开销内嵌；AI 预览独立跑在 `:8781`（零主控 API/Cookie）；Ring-0 审批直连 `AyinForge`。 |
 | **[RFC-0006](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)**（`AyinStrata`） | 管十年个人/项目/科研记忆仓、MemOS 洗涤迁徙与 GB 级临时 ETL 暂存区。 | **二维正交隐私（[ADR-0008](../adr/0008-tier0-egress-split-and-space-acl.md)）**：数据去哪（`EgressClass`）与谁能看哪个仓（`SpaceACL`）彻底解耦；读取零幽灵、删除防复活（`MRR → 0%`）。 |
 
 ### 1.3 Phase 1.5 已拍板锁定决策（不再反复争论）
 
 1. **`ADR-0008` Tier-0 拆分**：默认个人私密数据走 **`T0_TRUSTED_API`**（本机 GPU + 经显式认证的合规官方直连 **DeepSeek Official** / **阿里云百炼 Official**，硬禁中转站与 `memos.memtensor.cn`）；极敏数据打标 **`T0_LOCAL_ONLY`**（严格本机回环/GPU，零出网）；`registry/providers/egress-policy.yaml` **锁死 Ring-0**。
 2. **驾驶舱 `#1` 嵌入式 Thin SPA**：`apps/cockpit/`（React 19 + Vite + `shadcn/ui` + `@assistant-ui/react` + `@xyflow/react` + `@xterm/xterm`）编译进 `packages/web/`（`//go:embed`，`:8780` 主控 + `:8781` 独立预览源）。`ayin-paseo` 保持原样做 Phase-1 临时伴随工具，待 `v0.3+` 达标后退役（回收 `~299 MiB` RAM）。
-3. **`/srv/vol1`（885.4 GiB）存储拓扑（当前仅落文档，等 `U06` 签字再格式化）**：确认与 `/` 同属物理 NVMe 故障域 **`nvme0n1-ayin-server`**（只解容量，不充当异盘副本）；规划 `/srv/vol1/eval/`（`100 GiB`，Restic 排除）专供 rootless Podman/评测集，保护 `/` 余量。
+3. **`/srv/vol1`（885.4 GiB）存储拓扑（当前仅落文档，等 `U06` 签字再格式化）**：确认与 `/` 同属物理 NVMe 故障域 **`nvme0n1-ayin-server`**（只解容量，不充当异盘副本）；规划 `/srv/vol1/eval/`（`90 GiB`，Restic 排除）专供 rootless Podman/评测集，保护 `/` 余量。
 4. **`AyinLink` Windows 顺序**：`ayin-win2` 先行验证，再落 `ayin-win1`（原生 Mihomo 服务 + 可选只读托盘）；待试点稳定后按 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md) 四阶段 SOP 通过 `git subtree` 归并至 `ring0/ayin-link/`。
 5. **全仓统一纯 Go SQLite 驱动**：Sprint 1 统一替换 CGO `mattn/go-sqlite3` 为纯 Go **`modernc.org/sqlite`**（`CGO_ENABLED=0` 静态单二进制、内置 FTS5、无双引擎重复链接）。
 6. **外部 Agent 历史记忆懒采集（Lazy Ingestion）**：散落在 Codex / Claude Code / Hermes / Cursor 的历史对话**绝不在 `v0.2` 上线前硬迁移**，上线后以零常驻进程 Skill + 按需 MCP 采集补齐（`authority_rank = 40`）。
@@ -74,26 +78,26 @@ flowchart TB
 |---|---|---|---|
 | **创新支柱 1** | **延迟隐式人类覆盖去偏的安全闭环 RSI（Two-Timescale Debiased Safe Bandit）**：用日常自然产生的稀疏延迟人类返工信号（`human_override`/`adopt`/`rollback`）在线校准易被刷分的高频代理指标，配合不可篡改 `EvolutionContract` 与跨轮次证伪门禁防“瞬态故障固化”。 | `packages/axis` 定义 `RouterPolicy` / `SLOEvaluator`；`packages/lens` 落盘未坍缩原始信号元组 | `AyinLens` + `AyinEval` · **左翼论文候选 B**（COLM/NeurIPS/ICSE）· 4C 进化日报与一键回滚 |
 | **创新支柱 2** | **因果最小充分交接切片与无损双向 `Human ↔ Envoy` 接管**：将 `Run→Step→Tool/Worktree` 建模为执行因果 DAG，基于信息瓶颈分离「已验证因果证据」与「认知毒药（错误假设/死循环 CoT）」，配合非幂等 `unknown` 副作用对账与污点安全热切换。 | `packages/axis` 定义 `ContextPackAssembler` / `HandoffPackBuilder`；`lens.db` 保留 `metadata_json` | `AyinAxis` · **左翼论文候选 A**（COLM/NeurIPS，直测 SWE-bench Verified / τ-bench）· 4C 现场演示 #2 |
-| **创新支柱 3** | **零 JVM 双时态本地优先记忆湖（`EgressClass ⊥ SpaceACL` + 防复活单调撤销水位线）**：在 `<100 MiB` 热核（含 int8 Qdrant `<450 MiB`）内实现双时态知识图谱 + Go CSR 2-hop PPR + 服务端绑定二维权限格 + 跨故障域哈希链撤销水位（`MRR → 0%`），根治 MemOS 级腐化与误删复活。 | `packages/axis` 定义 `MemoryBackend`；`packages/strata` 独立实现，支持与 Mem0/Zep/Letta 同核对照 | `AyinStrata` · Systems/Datasets 论文（EuroSys/NeurIPS D&B）· 4C 现场演示 #4 |
+| **创新支柱 3** | **零 JVM 双时态本地优先记忆湖（`EgressClass ⊥ SpaceACL` + 防复活单调撤销水位线）**：在 `<100 MiB` 热核（另测 int8 Qdrant `<450 MiB`）内实现双时态知识图谱 + Go CSR 2-hop PPR + 服务端绑定二维权限格 + 跨故障域哈希链撤销水位（`MRR → 0%`），根治 MemOS 级腐化与误删复活。 | `packages/axis` 定义 `MemoryBackend`；`packages/strata` 暴露本域 API，由 Tier 2 装配适配，支持与 Mem0/Zep/Letta 同核对照 | `AyinStrata` · Systems/Datasets 论文（EuroSys/NeurIPS D&B）· 4C 现场演示 #4 |
 | **创新支柱 4** | **OS 原生五档能力沙箱（`S0–S3 + S2-VM`）+ 零回环 UDS 代理 + 三源密码学信任切分**：`bwrap --unshare-net` 让宿主机 `127.0.0.1` 管理端口物理不可达；外部生产密钥零入沙箱；`:8780` 驾驶舱 / `:8781` 预览源 / 独立直连 `AyinForge` 三源隔离彻底堵死同源 XSS、CSWSH 与控制面自审批。 | `packages/vessel`（`Sentinel` + `MCP Gateway` 生产禁用态 `Middleware` 钩子） | `AyinVessel` + `AyinCockpit` · Security 论文（USENIX Sec/CCS/S&P）· 4C 现场演示 #3 |
 | **工程底座** *(非算法创新)* | 单二进制纯 Go `ayinosd`、`modernc.org/sqlite`、`//go:embed` Thin SPA、飞书 CardKit 2.0、`DomainClock` 依赖注入、`AyinLink` 配置渲染与 Restic、`git subtree` 导出脚本、懒加载外部记忆采集器。 | 保证生产稳态、低内存与开发体验，**不作为 AI/ML 论文创新点包装**。 | 日常生产高可用 + 1-click 复现基石 |
 
 ### 2.1 十年多模态数据底座：Zero-JVM 现代湖仓演进阶梯（`Scale Tier 0 → 3`）
 
-为支撑 10 年个人生命流、AI 眼镜音视频与海量 Agent 轨迹而不引入重型 Hadoop/常驻 Spark 拖垮 45 GiB 宿主机，`AyinStrata` 在 `v0.2` 严格维持 **0 新增常驻大数据守护进程**，同时以 **Zero-JVM 开放湖仓（Iceberg / Parquet + Lance）** 保证零整仓重导的平滑扩容（详见 [RFC-0006 §2.3](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)）：
+为支撑 10 年个人生命流、AI 眼镜音视频与海量 Agent 轨迹而不引入重型 Hadoop/常驻 Spark 拖垮 45 GiB 宿主机，`AyinStrata` 在 `v0.2` 严格维持 **0 新增常驻大数据守护进程**，同时以 **Zero-JVM 开放湖仓（Iceberg / Parquet + Lance）** 按覆盖窗导出、验证、切换或回退；Zero-JVM 仅约束本机常驻面，外部 Spark/Trino 自备依赖（详见 [RFC-0006 §2.3](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)）：
 
 | 档位 | 量级与阶段 | 核心架构栈 | 隐私擦除与常驻成本 |
 |---|---|---|---|
 | **`Tier 0`** (`v0.2`) | `< 50M` 行 / `< 100 GiB` | `strata-{user,system}.db`（SQLite WAL + FTS5）+ CAS；Day-1 冻结 `UUIDv7`、`(space_id, ingest_date)`、`SegmentArchiver`/`MemoryBackend` 端口 | **`0` 额外大数据进程**；`revocations` 即时阻读（`MRR=0%`） |
 | **`Tier 1`** (`v0.3`) | `50M–1B` 行 / `100 GiB–2 TB` | `/srv/vol1/strata/lake` 开放 **Apache Iceberg / Parquet (Zstd) + Lance**；按需 **DuckDB / DataFusion / Polars** SIMD 压缩与 Z-order 裁剪 | **`0 MiB` 空闲常驻**；P4 后台 Iceberg/Parquet 分区重写物理擦除已删行 |
 | **`Tier 2`**（眼镜/穿戴） | `1B–10B+` 行 / `2–50 TB` | S3 兼容对象存储（NAS / **RustFS** / MinIO / 加密云冷层）+ **NATS JetStream**/Redpanda 轻量流控 + **LanceDB** / 盘量化 Qdrant | 零 JVM 异步 ASR/关键帧背压，上层 MCP 契约不变 |
-| **`Tier 3`**（集群科研） | `10B+` 行 | 存算分离直挂同一开放湖至 **Ray Data / Daft / Spark / Trino** | 校内 GPU 集群实验与全历史重索引**零格式转换** |
+| **`Tier 3`**（集群科研） | `10B+` 行 | 存算分离直挂同一开放湖至 **Ray Data / Daft / Spark / Trino** | 校内 GPU 集群实验与全历史重索引须验证格式兼容与外部容量 |
 
 ---
 
 ## 三、组件产品化矩阵（8 大可独立导出模块与反哺飞轮）
 
-通过 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md) 定义的 `go.work` + 反转分层 DAG + `ops/release/products.yaml`（`git subtree split` / `pull`），内部统一开发、对外一键导出干净独立仓（统一 Go 导出前缀 **`github.com/ayin-os/ayin-*`**，内部 `go.work` 零脏 `replace` 折腾），所有外部开源 PR、论文算法与竞赛打磨原路反哺 AyinOS 主核。
+通过 [ADR-0009](../adr/0009-modular-monorepo-and-product-extraction.md) 定义的 `go.work` + 反转分层 DAG + `ops/release/products.yaml`（`git subtree split` / `pull`），规划内部统一开发、逐项净室往返验证后导出独立仓（统一 Go 导出前缀 **`github.com/ayin-os/ayin-*`**，内部 `go.work` 零脏 `replace` 折腾），所有外部开源 PR、论文算法与竞赛打磨原路反哺 AyinOS 主核。
 
 ### 3.1 八大规范可独立产品模块（+ 延后 `AyinNode`）
 
@@ -105,13 +109,13 @@ flowchart TB
 | **4** | **`AyinLens`** | `packages/lens/` *(Tier 1 · 零内部依赖 Go 叶包)* | 独立 Agent 黑匣子遥测与安全 Bandit 路由库（Go 库 + DuckDB 分析模板） | 「防代理指标刷分与瞬态故障固化的 Agent 飞行记录仪与去偏安全进化核。」 | AI/ML 研究者、MLOps 工程师（**左翼论文候选 B**） | 数学验证的 `RouterPolicy` / `SLOEvaluator` 无缝替换 `v0.2` 启发式规则。 |
 | **5** | **`AyinVessel`** | `packages/vessel/` *(Tier 2 · 依赖 `axis`/`strata`/`lens`)* | 独立 Agent 零信任运行时与出境防火墙（Go 库/网关） | 「OS 原生 `bwrap --unshare-net` 沙箱与 LLM 出境防火墙，拦截提示词注入后的提权与窃密。」 | 注重安全的研发团队、**Security 顶会论文**（AgentDojo/InjecAgent） | 社区红队绕过用例、新 CLI/A2A 适配器与安全策略直接加固日常 `S1` 沙箱。 |
 | **6** | **`AyinCockpit`** | `apps/cockpit/` + `packages/web/` *(Tier 3 · pnpm + `//go:embed`)* | 可内嵌无头 Agent 驾驶舱 SPA + IDE 侧边栏 MCP App（`Forge Board`） | 「零额外服务端内存的 React 19 驾驶舱（多参谋对话 + 实时 DAG + PTY 接管 + 独立源多版预览 + 密码学审批）。」 | 厌倦重型 Python/Node 聊天壳的 Go/Rust Agent 开发者；**4C 2027 旗舰展示面** | 4C 评委级交互打磨、移动端适配与 Trace/溯源抽屉直接内置于日常 `ayinosd`。 |
-| **7** | **`AyinForge`** | `ops/ayin-forge/` *(Tier 0 · 0 `packages/*` 依赖，Python)* | 独立带外自进化施工厂 + 确定性无 LLM `Ops Surface` | 「物理独立的自动化维修医生，在独立 Worktree 改代码、跑门禁、带独立 Ring-0 人工闸门发布与回滚。」 | 生产环境自治运维/SRE 团队（**开源运维安全套件**） | 更稳健的带外自愈剧本与周期复盘模板，把宿主机人工维护降至趋近于零。 |
-| **8** | **`AyinEval`** | `adapters/eval/` *(Tier 2 · 驱动独立 `--data-dir` + `lens`)* | 独立真核基准评测驱动 + Cassette/Chaos 工具 + 一键 Docker 演示包 | 「借助虚拟时钟（`DomainClock`）与录制回放，1 分钟内在真实 Agent 内核上复现 SWE-bench/τ-bench/AgentDojo。」 | 顶会审稿人（一键复现）、**4C 2027 评委**（一键离线 Docker 演示） | 论文与竞赛期间暴露的每一条回归用例都会沉淀为永久 CI 守门测试。 |
+| **7** | **`AyinForge`** | `ops/ayin-forge/` *(Tier 0 · 0 `packages/*` 依赖，Python)* | 独立带外自进化施工厂（与 Ops Surface 独立部署） | 「物理独立的自动化维修医生，在独立 Worktree 改代码、跑门禁、带独立 Ring-0 人工闸门发布与回滚。」 | 生产环境自治运维/SRE 团队（**开源运维安全套件**） | 更稳健的带外自愈剧本与周期复盘模板，把宿主机人工维护降至趋近于零。 |
+| **8** | **`AyinEval`** | `adapters/eval/` *(Tier 2 · 驱动独立 `--data-dir` + `lens`)* | 独立真核基准评测驱动 + Cassette/Chaos 工具 + 一键 Docker 演示包 | 「借助虚拟时钟（`DomainClock`）与录制回放，在真实内核上离线重放微型夹具；U06 后按容量运行完整基准。」 | 顶会审稿人（一键复现）、**4C 2027 评委**（一键离线 Docker 演示） | 论文与竞赛期间暴露的每一条回归用例都会沉淀为永久 CI 守门测试。 |
 | *(延后)* | *`AyinNode`* | `apps/ayin-node/` *(`v0.3+` · 接替 `Hermesrelay`)* | 跨平台远端登录态浏览器与桌面 CUA 手脚 | 「带租约与失败重试的 Windows/macOS 远端 GUI 手脚。」 | 多机协同用户（**明确延后至 `v0.3+`**） | 待 `v0.2` 稳态后再解锁跨机浏览器/桌面接力。 |
 
 ### 3.2 反转分层依赖 DAG（三叶零依赖，确保真正可抽离）
 
-核心接口（`HarnessAdapter`、`MemoryBackend`、`RouterPolicy`、`SLOEvaluator`、`DomainClock`、`HandoffPackBuilder`）定义在 `packages/axis`，使 `axis`、`strata`、`lens` 成为 **3 个零内部兄弟依赖的纯 Go 叶包**，由 `ops/scripts/check_repo.py` 在 CI 强制校验：
+核心接口（`HarnessAdapter`、`MemoryBackend`、`RouterPolicy`、`SLOEvaluator`、`DomainClock`、`HandoffPackBuilder`）定义在 `packages/axis`，使 `axis`、`strata`、`lens` 成为 **3 个零内部兄弟依赖的纯 Go 叶包**，Sprint 1 增设传递依赖 CI 校验：
 
 ```mermaid
 flowchart BT
@@ -153,7 +157,7 @@ flowchart BT
     WEB --> LENS
     WEB --> FEISHU
     COCKPIT -->|"静态产物 -> //go:embed"| WEB
-    COCKPIT -.->|"Forge Board 直连 Ring-0 RPC"| FORGE
+    COCKPIT -.->|"只读摘要与深链打开 Forge 独立审批页"| FORGE
     CMD --> WEB
 ```
 
@@ -170,12 +174,15 @@ flowchart BT
 
 ### 4.1 四个规范里程碑（全团队 100% 统一口径）
 
-| 里程碑 | 目标窗口 | 必交核心内容（Must-Haves） | 清晰验收判据（Done） |
-|---|---|---|---|
-| **`v0.2` · 核心 MVP** | **`2026.12 → 2027.02`** | • 单二进制纯 Go `ayinosd`（`CGO_ENABLED=0`、`modernc.org/sqlite`、`≤80 MiB` 目标 / `<150 MiB` 上限）<br>• **`AyinAxis`**：五级对象树、权威 IAM（`spaces`/`space_edges` 向下继承/`space_grants`）、黑板（含 `space_id`+`egress_class`、可空 `producer_run_id`）、`DomainClock` vs `RuntimeMonotonicClock`、**2 种硬交付编排策略（`single_agent` + `supervisor_dag`）**、4 常驻个人参谋与双向 `attach/adopt/handoff`、独立 `--data-dir`<br>• **`AyinVessel`**：`S0/S1`（`bwrap --unshare-net` + UDS）、`Sentinel` 强制 Ring-0 `egress-policy.yaml`（[ADR-0008](../adr/0008-tier0-egress-split-and-space-acl.md)）、`MCP Gateway` 服务端签入 `ScopedToken`、无 LLM `external_prod_write` 代理、生产禁用态 Middleware 钩子<br>• **`AyinStrata`（热层）**：`strata-user.db` + `strata-system.db`、`chunks ≤ 8,000`、FTS5、CAS、`revocations` 零幽灵读过滤、分层 `core-blocks/`、`MemoryBackend` 接口<br>• **`AyinCockpit`**：嵌入式 Thin SPA（`//go:embed`，`:8780` 四视图 + `:8781` 独立预览源 + CSWSH 防御）、飞书 CardKit 2.0（规范会话键 `thread_id \|\| root_message_id \|\| message_id`）、直连 `AyinForge` 的 Ring-0 审批闸门<br>• **`AyinLens` & Ring-2 试点**：解耦原始 `proxy_signals`/`rework` 落盘、`RouterPolicy`/`SLOEvaluator` 接口、每日进化日报<br>• **`AyinLink`**：`ayin-win2` 先行完成 → `ayin-win1` 原生 Mihomo 服务 + 可选只读托盘 | 成为 `ayin-server` 日常主力；所有 P0 安全项过 CI；零新增常驻 Node/Python 进程；`go test -race` 无需 `pnpm` 全绿。 |
-| **`v0.2.x` · 4C 展示与评测就绪** | **`2027.02 → 2027.03`** *(论文冲刺至 `2027.05`)* | • **一键单容器 Docker `--demo-mode`**：零私人数据/飞书/EasyTier 依赖、硬拒绝 prod `--data-dir`/`secrets/`、仅绑 `127.0.0.1`，内置 4 幕 4C 现场演示剧本<br>• **驾驶舱只读抽屉**：在视图 1/4 内嵌 `GET /api/v1/runs/{id}/trace` 与 `GET /api/v1/strata/provenance/{id}`（不增第 5 视图）<br>• **`AyinEval`**：`adapters/eval/` 拉起临时 `--data-dir` + `/srv/vol1/eval/` rootless Podman（零 `docker.sock`）+ 外部 DuckDB 导出 Parquet<br>• **左翼单篇论文冲刺**：专注 1 个算法空白完成 Gate 1→3 公开基准显著性实验 | `2027.04` 校赛前完成 4C 演示彩排；`2027.04–05` 产出顶会投稿曲线并反哺 `2027.06–07` 国赛。 |
-| **`v0.25 / S1` · 记忆深化、MemOS 切流与懒采集** | **`2027.04 → 2027.05`** *(获 `U06` 签字后)* | • **`/srv/vol1` 扩容挂载**：获 `U06` 明确批准后格式化 `ext4`（绑定与 `/` 相同的 `nvme0n1-ayin-server` 故障域）<br>• **Pre-S0 MemOS 6 阶段洗涤**：无损取证归档 → 7 桶守恒（`67,219`）→ 重号/巨型节点拆解 → **Stage 4a 无 LLM 密钥/`#local-only` 前置清洗严格先于 LLM** → `+6,616` 幽灵对账 → 写入 `16,290` 撤销水位<br>• **深层记忆引擎**：Qdrant `strata_hot_v2`（`int8` 本地 RTX 5060 Ti 嵌入）、SQLite 双时态 KG（`entities`/`facts` + Go CSR PPR）+ `episodes` + 夜间巩固<br>• **上线后外部 Agent 懒采集（Lazy Harvesting）**：声明式 Harvester Skills + 按需 MCP `strata.ingest` 渐进回采 Codex/Claude/Hermes/Cursor 历史记录（**`authority_rank = 40`**）<br>• **S1/S2 盲评**：14 天单向影子并跑 → 50 题私有黄金集盲评（`CRR`/`MRR`/`WPR`） | 50 题盲评考赢现役 MemOS、`MRR = 0%`、Qdrant 内存 `<450 MiB`；外部历史记忆按需清洁入湖。 |
-| **`v0.3+` · 十年冷湖、多节点与开源生态** | **`2027.06+`** | • **冷湖（`D→A`）**：Parquet 不可变段 + Manifest + 按需 DuckDB<br>• **微信 38 万条媒体回填**：按优先级经 `AyinLink` R10 渐进拉至 `/srv/vol1/strata/cas`（与 `win1-disk-e` 互证 `independent_replica_verified`）<br>• **重型隔离与纳新**：`Tier S2` Rootless 容器、`S2-VM` KVM 微虚拟机（网安样本/动态逆向）、ARTEX/A2A 纳新<br>• **多方与多端**：外派 `external_group` 参谋、`AyinNode`（接替 `Hermesrelay`）、其余 3 种扩展策略（`envoy_group`/`event_actor`/`reflection_debate`）<br>• **退役与对外发布**：MemOS S3 退役（回收 `~10.46 GiB`）、`ayin-paseo` 退役（回收 `~299 MiB`）、`AyinLink` 按 SOP `git subtree` 归并、自动化独立开源仓发布 | 宿主机回收 `>10.7 GiB` 内存；冷湖与 38 万媒体跨故障域闭环；核心模块开源反哺生态运转。 |
+下表是分期 DoD 的权威入口。各 RFC 的验收用例按此归期，所有性能数字均为待测目标。
+
+| 里程碑 | 必交范围 | 放行证据与独立前置 |
+|---|---|---|
+| **v0.2 · 核心 MVP**（2026.12–2027.02） | 纯 Go ayinosd、四分库、五级对象/IAM、4 个 Envoy、黑板、热层 FTS/CAS、Lens 与一次真实 Ring-2 回滚。飞书测试租户、嵌入 SPA 四视图、逐 Run 预览、只读 Forge 深链和独立审批页。 | 用一条真实受权任务串起 single_agent → supervisor_dag、S1 私有挂载、attach/adopt、Codex ↔ DSH 热切、L2 和重启回执对账。验证丢权即断流、拒绝泄露、Forge 挑战与共享 MCP 拒批；通过 RFC-0005 §6.2、三项 CI 及空载 RSS 门禁。 |
+| **v0.2.x · 4C 与 Eval**（2027.02–05） | View 1 Trace、View 4 Provenance 抽屉及对应只读端点仅此期交付；合成离线 Demo 固定 Cassette，隔离 Eval 与单篇论文实验。 | U06 前仅跑微型离线合成夹具，每实例含临时文件及回放合计 ≤256 MiB，单并发，触及根盘预留即拒绝。演示四幕可重放且无法连到生产；大镜像/完整公开基准须另待挂载就绪。 |
+| **v0.25 / S1 · 记忆深化**（2027.04–05，依赖 U06） | 挂载与设备身份核验后启用 650 GiB 配额规划、重型 Podman Eval、MemOS 隔离取证与洗涤、Qdrant、本地重嵌、双时态 KG、懒采集。 | 同一截止点 67,219 行互斥分桶、逐版本双向差集可归因；14 天影子、50 题盲评与独立撤销水位恢复样例。切流另须主人签字。 |
+| **v0.3+ · 冷湖与生态**（2027.06+） | 按窗切换冷湖、R10 媒体回填、S2/S2-VM、外派群、AyinNode 与扩展策略。旧系统退役、产品导出逐项验收。 | 核销全部派生副本及旧调用方，完成 S3 恢复演练并签字后方可退役 MemOS（估计回收 10.46 GiB RAM+Swap）。八项发布各自需净室往返证据。 |
+| **AyinLink 独立发布线** | Windows 按 win2 → win1 授权窗口推进，稳定后按 ADR-0009 归并。 | Windows 真机试点与 v0.2 ayinosd DoD 异步。凡生产发布依赖该网络边界，必须先在独立维护窗口核销两条无鉴权直达 `:9090` 的遗留 ingress，并验证旧入口不可达、授权应急入口可用。 |
 
 ### 4.2 明确「`v0.2` 严禁构建」防膨胀裁剪表（Cutlist）
 
@@ -201,8 +208,8 @@ flowchart BT
 1. **双触发零打扰**：
    - **按需即拉（On-Demand）**：当你询问参谋「上个月在 Claude Code 里定的方案是什么」时，参谋即时调用对应 `registry/skills/harvest-<agent>/SKILL.md` 按时间窗/关键词抽取入湖；
    - **低优空闲清扫（P4 Idle Sweep）**：可选通过 `axis` 定时调度在宿主机低负载夜间窗口增量扫描单个历史目录（遇高内存/满盘/前台重任务自动暂停），依赖 `(source_instance, source_key, source_version)` 幂等续传。
-2. **统一洁净门禁与低权威等级**：所有懒采集条目必须先过 `RFC-0006` Stage 4a **无 LLM 密钥/PII 与 `#local-only` 预检**、强制 `≤ 8,000` 字符切片、默认 fail-closed 打标 `(owner:personal, T0_TRUSTED_API)`，并锁定 **`authority_rank = 40`**——严格低于 AyinOS 核验写入（`50`）与人类显式纠错（`100`），确保外部旧猜测永不覆写你的最新拍板。
-3. **零内核改造**：`v0.2` 的 `AyinStrata` 已开放 `strata.ingest` MCP 工具与 `Envelope v2.0` 契约，上线后接入新外部 Agent 来源只需新增一个声明式 Skill。
+2. **统一洁净门禁与低权威等级**：所有懒采集条目必须先过 `RFC-0006` Stage 1 **无 LLM 密钥/PII 与 `#local-only` 预检**、强制 `≤ 8,000` 字符切片、未定级历史文本保留本机隔离、无云授权，并锁定 **`authority_rank = 40`**——严格低于 AyinOS 核验写入（`50`）与人类显式纠错（`100`），确保外部旧猜测永不覆写你的最新拍板。
+3. **零内核改造**：`v0.2` 的 `AyinStrata` 计划开放 `strata.ingest` MCP 工具与 `Envelope v2.0` 契约，上线后接入新外部 Agent 来源只需新增一个声明式 Skill。
 
 ---
 
@@ -210,8 +217,20 @@ flowchart BT
 
 | 守护维度 | 硬性指标 | 验收方式 |
 |---|---|---|
-| **心智简洁度** | 全系统 1 页说清：4 实体积木、4 视图驾驶舱、零平行术语 | 严禁新增第 5 驾驶舱主视图；全仓命名以 [canonical-glossary-and-map.md](canonical-glossary-and-map.md) 为唯一准绳 |
+| **心智简洁度** | 全系统 1 页说清：六部署边界的四块日常视图、4 视图驾驶舱、零平行术语 | 严禁新增第 5 驾驶舱主视图；全仓命名以 [canonical-glossary-and-map.md](canonical-glossary-and-map.md) 为唯一准绳 |
 | **宿主机资源** | `ayinosd` 空载 RSS **`≤ 80 MiB` 目标 / `< 150 MiB` 上限**；**0** 新增常驻 Node/Python/DB 服务 | `lens` 指标监测 + CI 内存门禁；`/` 磁盘严守 `< 83%` |
 | **隐私与安全** | `T0_LOCAL_ONLY` 零出网；`T0_TRUSTED_API` 零进中转站；已删记忆复活率 **`MRR = 0%`** | Ring-0 `egress-policy.yaml` 单测 + `bwrap --unshare-net` 与 `:8781` 预览源安全套件 |
 | **产品可抽离度** | `axis` / `strata` / `lens` 零内部兄弟导入；8 大模块过 `check_repo.py` 与 `GOWORK=off` 洁净编译 | CI 自动 DAG 检查 + `go test -race ./...`（无 `pnpm` 依赖） |
 | **2027H1 外部杠杆** | `2027.03` 交付 **1** 套 4C 一键离线 Docker 演示；`2027.04–05` 交付 **1** 篇同核可复现顶会投稿 | 单容器冒烟测试 + `AyinEval` 多种子复现脚本 |
+
+### 性能与恢复验收口径
+
+固定 ayin-server（45 GiB RAM、16 GB RTX 5060 Ti、本地 NVMe）与发布构建，记录 CPU、内核/驱动、提交、数据清单摘要和配置；同一批测试分别报告主核空载 RSS、整个工作负载 cgroup（含子进程）峰值 RAM、根盘与 vol1 的峰值增量（含 WAL、解包、溢写）。下列条件用于复测，尚无本轮实测值。
+
+| 指标 | 夹具、计时边界与统计 |
+|---|---|
+| S1 启动 <15 ms | 单并发、暖文件缓存、单个 1 MiB 合成工作树，100 次从请求创建 bwrap/cgroup 到本步 UDS 就绪，p95；模型/CLI 冷启另报。 |
+| 图检索 <5 ms | 10,000 节点、100,000 边固定种子 CSR，暖内存、单线程，1,000 个种子查询的两跳 PPR p95；建图与 I/O 另报。 |
+| 重嵌 3–5 分钟 | 固定 40,000 个洁净合成块、每块 128 tokens，固定并记录模型/精度、批量与 recipe；GPU 独占且模型预热。从首批编码至最后一批索引写入确认，10 轮报 p50 与 p95，目标 p95 ≤5 分钟。 |
+| 主核空载 RSS <150 MiB（目标 ≤80 MiB） | 四热库各装载同一套 1,000 条合成记录，发布 SPA 启用，无活跃 Run。预热 5 分钟，1 Hz 连续采 10 分钟，报告 p95 和最大值，硬上限按最大值验。 |
+| 已删复活率 MRR=0% | 固定 100 个已删除 ID/版本，含向量、core-blocks、黑板派生。分别在正常读与从删除前快照空目录恢复后逐项检索，分别报告复活数/100（目标 0/100）。另断开独立最新水位源验证空间保持关闭；50 题召回盲评单独计分。 |

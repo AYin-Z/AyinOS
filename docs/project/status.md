@@ -2,8 +2,9 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 10:19:56 +08:00
-- **当前阶段**：**`Phase 1.5 · 详细架构设计冻结`（扩充至 6 篇完整 RFC）进行中**（暂停 v0.2 写码）——已完成 [RFC-0001 (v2)](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)、[RFC-0002 (v2)](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md)、[RFC-0003 (v2)](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（新增 S0–S3 分层沙箱与双向接管解耦）及 [RFC-0004](../rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)（`AyinLink` 全能智能路由/aTrust/多机聚合 Ring-0 契约），待批注后继续起草 `RFC-0005`（交互面与权限心流）与新增的 `RFC-0006`（`ayin-strata` 采集→处理→入库→消费全链路）；现役生产服务零触碰。
+- **最后更新**：2026-12-08 13:35:44 +08:00
+- **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
