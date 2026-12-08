@@ -48,7 +48,7 @@ func Open(path string) (*Ledger, error) {
 	if err := configureLedger(db); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	if _, err := db.Exec(ledgerSchema + controlSchema); err != nil {
+	if err := migrateAxis(db); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return &Ledger{db}, nil
