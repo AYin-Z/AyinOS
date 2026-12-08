@@ -44,10 +44,19 @@ SELECT (SELECT count(*) FROM messages WHERE tenant=? AND month=? AND reserved=1)
 	return used, err
 }
 
+type reservationKind uint8
+
+const (
+	cardStart reservationKind = iota
+	cardProgress
+	messageReactions
+	cardRedaction
+)
+
 // Reserve the whole initial path atomically. Streaming uses create, disable
 // and final update. Compact mode uses create and final update or, with one
 // unit left, a single terminal create. Progress spends one unit below 80%.
-func (i *Inbox) reserveCardCalls(ctx context.Context, tenant string, at time.Time, initial bool) (int, error) {
+func (i *Inbox) reserveCalls(ctx context.Context, tenant string, at time.Time, kind reservationKind) (int, error) {
 	tx, err := i.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -62,13 +71,17 @@ func (i *Inbox) reserveCardCalls(ctx context.Context, tenant string, at time.Tim
 	belowThreshold := used < i.compactThreshold()
 	var count int
 	switch {
-	case initial && i.compactThreshold()-used >= 3:
+	case kind == cardStart && i.compactThreshold()-used >= 3:
 		count = 3
-	case initial && remaining > 0:
+	case kind == cardStart && remaining > 0:
 		count = min(2, remaining)
-	case initial:
+	case kind == cardStart:
 		return 0, ErrCardQuota
-	case remaining > 0 && belowThreshold:
+	case kind == messageReactions && i.compactThreshold()-used >= 3:
+		count = 3 // Typing, removal and DONE share the tenant's monthly quota.
+	case kind == cardRedaction && remaining > 0:
+		count = 1
+	case kind == cardProgress && remaining > 0 && belowThreshold:
 		count = 1
 	default:
 		return 0, nil
@@ -154,7 +167,7 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 	if g := i.group; g != (GroupBinding{}) && (g.Tenant != o.Tenant || g.App != o.App || g.Chat != o.Chat) {
 		return ErrScope
 	}
-	budget, err := i.reserveCardCalls(ctx, o.Tenant, time.Now(), true)
+	budget, err := i.reserveCalls(ctx, o.Tenant, time.Now(), cardStart)
 	if err != nil {
 		return err
 	}
@@ -223,7 +236,7 @@ func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEv
 			dirty = dirty || n > 0
 		case <-timer.C:
 			if !compact && dirty && active.Err() == nil {
-				count, err := i.reserveCardCalls(active, o.Tenant, time.Now(), false)
+				count, err := i.reserveCalls(active, o.Tenant, time.Now(), cardProgress)
 				if err != nil && active.Err() == nil {
 					return err
 				}

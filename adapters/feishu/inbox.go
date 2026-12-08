@@ -68,6 +68,7 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 		return nil, err
 	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages(tenant TEXT, message TEXT, sender TEXT NOT NULL, body TEXT NOT NULL, month TEXT NOT NULL, reserved INTEGER NOT NULL, PRIMARY KEY(tenant,message));
+ CREATE TABLE IF NOT EXISTS message_routes(tenant TEXT, message TEXT, app TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, reply_claimed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant,message));
  CREATE INDEX IF NOT EXISTS monthly_replies ON messages(tenant,month) WHERE reserved=1;
  CREATE TABLE IF NOT EXISTS deliveries_seen(tenant TEXT, delivery TEXT, message TEXT NOT NULL, PRIMARY KEY(tenant,delivery));` + reactionSchema + cardQuotaSchema + callbackSchema)
 	if err != nil {
@@ -114,44 +115,70 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 	if e.Schema != "2.0" || h.Type != messageEventType || h.Tenant == "" || h.ID == "" || s == "" || m.ID == "" || m.Type != "text" || json.Unmarshal([]byte(m.Content), &content) != nil || content.Text == "" || at.IsZero() {
 		return ACK{}, errors.New("invalid offline text event")
 	}
-	tx, err := i.db.BeginTx(ctx, nil)
+	ack, _, err := i.storeMessage(ctx, i.db, e, content.Text, at, nil)
+	return ack, err
+}
+
+// Store both dedup keys, the live route and quota in one writer transaction.
+// The fresh bit distinguishes a new command from an identical delivery.
+func (i *Inbox) storeMessage(ctx context.Context, db *sql.DB, e wireEnvelope[messageEvent], bodyText string, at time.Time, live *ThreadAddress) (ACK, bool, error) {
+	h, m, s := e.Header, e.Event.Message, e.Event.Sender.ID.Open
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return ACK{}, err
+		return ACK{}, false, err
 	}
 	defer tx.Rollback()
 	var previous string
 	err = tx.QueryRowContext(ctx, "SELECT message FROM deliveries_seen WHERE tenant=? AND delivery=?", h.Tenant, h.ID).Scan(&previous)
 	if err == nil && previous != m.ID {
-		return ACK{}, ErrConflict
+		return ACK{}, false, ErrConflict
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return ACK{}, err
+		return ACK{}, false, err
 	}
 	var sender, body string
 	var reserved bool
 	err = tx.QueryRowContext(ctx, "SELECT sender,body,reserved FROM messages WHERE tenant=? AND message=?", h.Tenant, m.ID).Scan(&sender, &body, &reserved)
+	fresh := errors.Is(err, sql.ErrNoRows)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	case fresh:
 		month := at.UTC().Format("2006-01")
 		used, quotaErr := monthlyUsed(ctx, tx, h.Tenant, month)
 		if quotaErr != nil {
-			return ACK{}, quotaErr
+			return ACK{}, false, quotaErr
 		}
 		reserved = used < i.limit
-		_, err = tx.ExecContext(ctx, "INSERT INTO messages VALUES(?,?,?,?,?,?)", h.Tenant, m.ID, s, content.Text, month, reserved)
-	case err == nil && (sender != s || body != content.Text):
-		return ACK{}, ErrConflict
+		_, err = tx.ExecContext(ctx, "INSERT INTO messages VALUES(?,?,?,?,?,?)", h.Tenant, m.ID, s, bodyText, month, reserved)
+	case err == nil && (sender != s || body != bodyText):
+		return ACK{}, false, ErrConflict
 	}
 	if err != nil {
-		return ACK{}, err
+		return ACK{}, false, err
+	}
+	if live != nil {
+		if fresh {
+			_, err = tx.ExecContext(ctx, "INSERT INTO message_routes(tenant,message,app,chat,thread) VALUES(?,?,?,?,?)", h.Tenant, m.ID, h.App, m.Chat, live.Key)
+		} else {
+			var app, chat, thread string
+			err = tx.QueryRowContext(ctx, "SELECT app,chat,thread FROM message_routes WHERE tenant=? AND message=?", h.Tenant, m.ID).Scan(&app, &chat, &thread)
+			if errors.Is(err, sql.ErrNoRows) {
+				// Pre-transport deliveries have already consumed this identity.
+				err = nil
+			} else if err == nil && (app != h.App || chat != m.Chat || thread != live.Key) {
+				err = ErrConflict
+			}
+		}
+		if err != nil {
+			return ACK{}, false, err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO deliveries_seen VALUES(?,?,?)", h.Tenant, h.ID, m.ID); err != nil {
-		return ACK{}, err
+		return ACK{}, false, err
 	}
 	if err = tx.Commit(); err != nil {
-		return ACK{}, err
+		return ACK{}, false, err
 	}
-	return ACK{h.Tenant, m.ID, reserved}, nil
+	return ACK{h.Tenant, m.ID, reserved}, fresh, nil
 }
 
 // Book replays a committed message safely across the inbox/axis boundary.

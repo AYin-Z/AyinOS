@@ -29,8 +29,9 @@ type wireEnvelope[T any] struct {
 
 type messageEvent struct {
 	Sender struct {
-		Type string `json:"sender_type"`
-		ID   struct {
+		Type   string `json:"sender_type"`
+		Tenant string `json:"tenant_key"`
+		ID     struct {
 			Open string `json:"open_id"`
 		} `json:"sender_id"`
 	}
@@ -68,12 +69,19 @@ func ParseMessageThread(raw []byte) (ThreadAddress, error) {
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return ThreadAddress{}, err
 	}
+	return messageThread(e)
+}
+
+func messageThread(e wireEnvelope[messageEvent]) (ThreadAddress, error) {
 	if e.Schema != "2.0" || e.Header.Type != messageEventType ||
 		e.Header.Tenant == "" || e.Header.ID == "" {
 		return ThreadAddress{}, ErrInvalidEvent
 	}
 	if e.Event.Sender.Type != "user" {
 		return ThreadAddress{}, ErrIgnored
+	}
+	if tenant := e.Event.Sender.Tenant; tenant != "" && tenant != e.Header.Tenant {
+		return ThreadAddress{}, ErrScope
 	}
 	m := e.Event.Message
 	if m.Chat == "" || m.ID == "" || e.Event.Sender.ID.Open == "" {
@@ -142,6 +150,10 @@ type reactionEvent struct {
 // ReceiveReaction returns a Lens rework signal once for each human thumbs-down
 // delivery. Duplicates and irrelevant reactions return a nil signal.
 func (i *Inbox) ReceiveReaction(ctx context.Context, raw []byte) (*Feedback, error) {
+	return i.receiveReaction(ctx, raw, i.db, "")
+}
+
+func (i *Inbox) receiveReaction(ctx context.Context, raw []byte, db *sql.DB, chat string) (*Feedback, error) {
 	var e wireEnvelope[reactionEvent]
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, err
@@ -156,7 +168,7 @@ func (i *Inbox) ReceiveReaction(ctx context.Context, raw []byte) (*Feedback, err
 	if r.Message == "" || r.User.Open == "" {
 		return nil, ErrInvalidEvent
 	}
-	tx, err := i.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +184,9 @@ SELECT chat,thread FROM reaction_targets WHERE tenant=? AND app=? AND message=?`
 			return nil, ErrScope
 		}
 		return nil, err
+	}
+	if chat != "" && f.Thread.Chat != chat {
+		return nil, ErrScope
 	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO reactions_seen VALUES(?,?,?,?,?) ON CONFLICT(tenant,event_id) DO NOTHING`,

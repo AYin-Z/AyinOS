@@ -160,6 +160,27 @@ type ActionIntent struct {
 func (i *Inbox) HandleCardCallback(ctx context.Context, raw []byte) (CallbackACK, *ActionIntent, error) {
 	ctx, cancel := context.WithTimeout(ctx, callbackBudget)
 	defer cancel()
+	type result struct {
+		ack    CallbackACK
+		intent *ActionIntent
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ack, intent, err := i.cardCallback(ctx, raw)
+		done <- result{ack, intent, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return CallbackACK{}, nil, ctx.Err()
+	case r := <-done:
+		return r.ack, r.intent, r.err
+	}
+}
+
+// The live transport already owns the deadline and joins its ingestion worker.
+// Keep a committed intent available to that worker even if the socket times out.
+func (i *Inbox) cardCallback(ctx context.Context, raw []byte) (CallbackACK, *ActionIntent, error) {
 	if len(raw) > 64*1024 {
 		return CallbackACK{}, nil, ErrInvalidEvent
 	}
@@ -187,29 +208,14 @@ func (i *Inbox) HandleCardCallback(ctx context.Context, raw []byte) (CallbackACK
 		Kind: v.Kind, Level: v.Kind.callbackLevel(),
 	}
 	hash := sha256.Sum256([]byte(v.Token))
-	type result struct {
-		intent *ActionIntent
-		err    error
+	intent, err := i.acceptAction(ctx, b, h.ID, hash)
+	if err != nil {
+		return CallbackACK{}, nil, err
 	}
-	done := make(chan result, 1)
-	go func() {
-		intent, err := i.acceptAction(ctx, b, h.ID, hash)
-		done <- result{intent, err}
-	}()
-	select {
-	case <-ctx.Done():
-		// A storage call can outlive cancellation. The committed event ID
-		// remains recoverable even if the ACK deadline won the race.
-		return CallbackACK{}, nil, ctx.Err()
-	case r := <-done:
-		if r.err != nil {
-			return CallbackACK{}, nil, r.err
-		}
-		if r.intent == nil {
-			return CallbackACK{Toast{"info", "已收到此操作"}}, nil, nil
-		}
-		return CallbackACK{Toast{"success", "已收到，等待处理"}}, r.intent, nil
+	if intent == nil {
+		return CallbackACK{Toast{"info", "已收到此操作"}}, nil, nil
 	}
+	return CallbackACK{Toast{"success", "已收到，等待处理"}}, intent, nil
 }
 
 func (i *Inbox) acceptAction(ctx context.Context, b ActionBinding, eventID string, hash [sha256.Size]byte) (*ActionIntent, error) {
