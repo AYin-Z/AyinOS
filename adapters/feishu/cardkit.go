@@ -51,6 +51,7 @@ const (
 	cardProgress
 	messageReactions
 	cardRedaction
+	cardReplacement
 )
 
 // Reserve the whole initial path atomically. Streaming uses create, disable
@@ -79,6 +80,8 @@ func (i *Inbox) reserveCalls(ctx context.Context, tenant string, at time.Time, k
 		return 0, ErrCardQuota
 	case kind == messageReactions && i.compactThreshold()-used >= 3:
 		count = 3 // Typing, removal and DONE share the tenant's monthly quota.
+	case kind == cardReplacement && remaining >= 3:
+		count = 3 // Replacement entity, IM reply and final PUT.
 	case kind == cardRedaction && remaining > 0:
 		count = 1
 	case kind == cardProgress && remaining > 0 && belowThreshold:

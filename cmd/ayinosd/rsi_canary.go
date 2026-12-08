@@ -174,7 +174,7 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 	}
 	// Pre-hardening databases can contain provisional passing observations.
 	for key := range observed {
-		if !bound[key].Settled {
+		if bound[key].StepOutcome == "" {
 			delete(observed, key)
 		}
 	}
@@ -182,6 +182,7 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 	if err = tx.QueryRowContext(ctx, "SELECT coalesce(max(breach),'') FROM canary_receipts WHERE evolution_id=?", c.EvolutionID).Scan(&breach); err != nil {
 		return nil, 0, "", err
 	}
+	measured := map[cohortStep]bool{}
 	sources := map[string]bool{}
 	for _, sig := range signals {
 		key := cohortStep{sig.RunID, sig.StepID}
@@ -189,7 +190,7 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 		if !ok || sig.ModelRoute != row.ModelRoute || sig.RecordedAt.Before(row.AssignedAt) || sig.RecordedAt.After(end) {
 			continue
 		}
-		if !row.Settled {
+		if row.StepOutcome == "" {
 			// Active physical failures can veto early. Passing observations are
 			// reconsidered from immutable telemetry after Axis settles the step.
 			sample, decodeErr := axis.DecodeCanaryProxy(sig.ProxySignalsJSON)
@@ -212,6 +213,7 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 		}
 		if sig.StepSignalID == "" {
 			sources[sig.SignalID] = true
+			measured[key] = true
 		} else if !sources[sig.StepSignalID] {
 			continue
 		}
@@ -233,6 +235,9 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 			if err != nil {
 				breach = "assigned telemetry was incomplete or malformed"
 			} else {
+				if row.StepOutcome == "failed" {
+					next.FirstPass, next.CrashOrTimeout = false, true
+				}
 				next.RunID, next.StepID, next.ObservedAt = key.run, key.step, sig.RecordedAt
 				next.SecurityOrRedactionFailure = next.SecurityOrRedactionFailure || sig.SecurityVeto
 				if ok {
@@ -243,13 +248,7 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 		}
 		if ok {
 			observed[key] = sample
-			data, err := json.Marshal(sample)
-			if err != nil {
-				return nil, 0, "", err
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO canary_observations(evolution_id,run_id,step_id,sample) VALUES(?,?,?,?)
-   ON CONFLICT(evolution_id,run_id,step_id) DO UPDATE SET sample=excluded.sample`, c.EvolutionID, key.run, key.step, data)
-			if err != nil {
+			if err := storeObservation(ctx, tx, c.EvolutionID, key, sample); err != nil {
 				return nil, 0, "", err
 			}
 			if breach == "" {
@@ -269,7 +268,36 @@ func (r *rsiController) cumulative(ctx context.Context, c axis.EvolutionContract
 			break
 		}
 	}
-	return slices.Collect(maps.Values(observed)), len(bound) - len(observed), breach, tx.Commit()
+	// Axis can settle before the Lens failure receipt is written. This also
+	// corrects passing observations persisted by an older daemon.
+	for key, row := range bound {
+		if row.StepOutcome != "failed" {
+			continue
+		}
+		sample, ok := observed[key]
+		if ok && !sample.FirstPass && sample.CrashOrTimeout {
+			continue
+		}
+		if !ok {
+			sample = axis.SLOSample{RunID: key.run, StepID: key.step, ObservedAt: row.AssignedAt}
+		}
+		sample.FirstPass, sample.CrashOrTimeout = false, true
+		observed[key] = sample
+		if err := storeObservation(ctx, tx, c.EvolutionID, key, sample); err != nil {
+			return nil, 0, "", err
+		}
+	}
+	return slices.Collect(maps.Values(observed)), len(bound) - len(measured), breach, tx.Commit()
+}
+
+func storeObservation(ctx context.Context, tx *sql.Tx, id string, key cohortStep, sample axis.SLOSample) error {
+	data, err := json.Marshal(sample)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO canary_observations(evolution_id,run_id,step_id,sample) VALUES(?,?,?,?)
+   ON CONFLICT(evolution_id,run_id,step_id) DO UPDATE SET sample=excluded.sample`, id, key.run, key.step, data)
+	return err
 }
 
 func storedObservations(ctx context.Context, tx *sql.Tx, id string) (map[cohortStep]axis.SLOSample, error) {

@@ -129,6 +129,51 @@ AND EXISTS (SELECT 1 FROM messages WHERE tenant=message_routes.tenant AND messag
 	return s, nil
 }
 
+// Legacy bindings retain the IM receipt. Match its recorded thread and the
+// deterministic run identity to recover the sender of the original request.
+func (b *Bridge) LegacyCardOrigin(ctx context.Context, mid string, matches func(string) bool) (InboundMessage, error) {
+	cfg := b.client.Config
+	rows, err := b.inbox.db.QueryContext(ctx, `SELECT r.message,r.thread,m.sender FROM reaction_targets t
+ JOIN message_routes r USING(tenant,app,chat,thread) JOIN messages m ON m.tenant=r.tenant AND m.message=r.message
+ WHERE t.tenant=? AND t.app=? AND t.chat=? AND t.message=? AND r.reply_claimed=1`, cfg.TenantKey, cfg.AppID, cfg.ChatID, mid)
+	if err != nil {
+		return InboundMessage{}, err
+	}
+	defer rows.Close()
+	m := InboundMessage{Tenant: cfg.TenantKey, App: cfg.AppID, ChatID: cfg.ChatID, SpaceID: b.space}
+	for rows.Next() {
+		if err := rows.Scan(&m.MessageID, &m.ThreadKey, &m.SenderOpenID); err != nil {
+			return InboundMessage{}, err
+		}
+		if matches(m.MessageID) {
+			return m, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return InboundMessage{}, err
+	}
+	return InboundMessage{}, ErrScope
+}
+
+// Attach a status-only replacement. Bind buttons only after IM confirms its
+// message ID. Reserve the create, reply and final PUT before starting.
+func (b *Bridge) AttachReplacement(ctx context.Context, m InboundMessage, receipt func(context.Context, string, string, int, CardUpdate, string) error) error {
+	s, err := b.api.NewCardPublisher(ctx, PublisherOptions{ChatID: m.ChatID, ReplyToMessageID: m.MessageID})
+	if err != nil {
+		return err
+	}
+	n, err := b.inbox.reserveCalls(ctx, m.Tenant, time.Now(), cardReplacement)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrCardQuota
+	}
+	s.AttachmentReceipt = receipt
+	r := cardRenderer{publish: s.Publish}
+	return r.send(ctx, "状态已更新", false, false, nil)
+}
+
 // Run has one outbox consumer per underlying inbox, including across processes.
 // Flock is independent of SQLite's byte-range locks and drops on process exit.
 func (b *Bridge) Run(ctx context.Context) error {
@@ -290,11 +335,11 @@ func (b *Bridge) handleMessage(ctx context.Context, m InboundMessage) error {
 
 // ReadAttachedCard reconciles a mutation with the exact IM attachment. Both
 // reads and replacement attempts beyond the initial reservation spend quota.
-func (b *Bridge) ReadAttachedCard(ctx context.Context, mid string) (string, bool, error) {
+func (b *Bridge) ReadAttachedCard(ctx context.Context, mid string, reserve func(context.Context) error) (string, bool, error) {
 	if !validID(mid) {
 		return "", false, ErrInvalidEvent
 	}
-	if err := b.ReserveRecoveryCall(ctx); err != nil {
+	if err := reserve(ctx); err != nil {
 		return "", false, err
 	}
 	item, err := b.getCardMessage(ctx, mid)
@@ -358,8 +403,8 @@ func (b *Bridge) getCardMessage(ctx context.Context, id string) (imMessage, erro
 // ResolveAttachment handles a crash after IM accepted the reply but before the
 // daemon saved its message ID. Match the provider's entity ID within the
 // original conversation. Never create another card or send another reply.
-func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string) (string, error) {
-	if err := b.ReserveRecoveryCall(ctx); err != nil {
+func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string, reserve func(context.Context) error) (string, error) {
+	if err := reserve(ctx); err != nil {
 		return "", err
 	}
 	original, err := b.getCardMessage(ctx, inbound)
@@ -372,7 +417,7 @@ func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string) (s
 		q.Set("container_id", original.Thread)
 	}
 	for {
-		if err := b.ReserveRecoveryCall(ctx); err != nil {
+		if err := reserve(ctx); err != nil {
 			return "", err
 		}
 		var page imPage
@@ -388,7 +433,7 @@ func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string) (s
 					ID string `json:"card_id"`
 				}
 			}
-			if err := b.ReserveRecoveryCall(ctx); err != nil {
+			if err := reserve(ctx); err != nil {
 				return "", err
 			}
 			if err := b.api.api(ctx, "POST", "cardkit/v1/cards/id_convert", map[string]string{"message_id": item.ID}, &entity); err != nil {
@@ -399,7 +444,7 @@ func (b *Bridge) ResolveAttachment(ctx context.Context, inbound, card string) (s
 			}
 		}
 		if !page.Data.More {
-			return "", errors.New("IM attachment receipt unavailable")
+			return "", ErrNotFound
 		}
 		if page.Data.Next == "" || page.Data.Next == q.Get("page_token") {
 			return "", ErrInvalidEvent

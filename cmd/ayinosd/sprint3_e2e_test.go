@@ -373,7 +373,7 @@ func TestSprint3StaleGateDecision(t *testing.T) {
 		t.Fatal(run)
 	}
 }
-func settleCohort(t *testing.T, a *application, row axis.CanaryCohort) {
+func settleCohort(t *testing.T, a *application, row axis.CanaryCohort, outcome string) {
 	t.Helper()
 	cmds, err := a.kernel.StrategyCommands(t.Context(), row.RunID, 0)
 	requireOK(t, err)
@@ -389,7 +389,7 @@ func settleCohort(t *testing.T, a *application, row axis.CanaryCohort) {
 		state, err := a.kernel.GetRun(t.Context(), row.RunID)
 		requireOK(t, err)
 		requireOK(t, a.kernel.ActivateLease(t.Context(), cmd.LeaseID, nil, nil))
-		requireOK(t, a.kernel.SettleStrategyStep(t.Context(), row.RunID, row.StepID, cmd.LeaseID, state.WriterEpoch, axis.StepCompleted))
+		requireOK(t, a.kernel.SettleStrategyStep(t.Context(), row.RunID, row.StepID, cmd.LeaseID, state.WriterEpoch, outcome))
 		return
 	}
 	t.Fatal("missing assigned step", row)
@@ -462,7 +462,7 @@ func TestSprint3Pilot(t *testing.T) {
 	bogus := treatment
 	bogus.RunID = "unknown"
 	record(bogus, "forged", "{}")
-	settleCohort(t, a, treatment)
+	settleCohort(t, a, treatment, axis.StepCompleted)
 	rows, err = a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
 	requireOK(t, err)
 	record(treatment, "origin", good)
@@ -516,7 +516,7 @@ func TestSprint3Pilot(t *testing.T) {
 		t.Fatal(passed)
 	}
 	for _, row := range passed {
-		settleCohort(t, a, row)
+		settleCohort(t, a, row, axis.StepCompleted)
 	}
 	record(passed[0], "passed-one", good)
 	open("promoted", contract)
@@ -609,7 +609,7 @@ func TestSprint3Pilot(t *testing.T) {
 	passed, err = a.kernel.CanaryCohorts(ctx, next.EvolutionID)
 	requireOK(t, err)
 	for _, row := range passed {
-		settleCohort(t, a, row)
+		settleCohort(t, a, row, axis.StepCompleted)
 		record(row, row.RunID, good)
 	}
 	clock.Advance(time.Hour)
@@ -674,14 +674,56 @@ func TestSprint3Pilot(t *testing.T) {
 		}
 	})
 
+	for _, telemetry := range []string{"passing", "missing"} {
+		t.Run("axis-failure-with-"+telemetry+"-telemetry", func(t *testing.T) {
+			id := "failed-" + telemetry
+			c := contract
+			c.EvolutionID, c.Hypothesis = "EVO-"+id, id
+			c.TargetSLO.MinSampleSize, c.TargetSLO.Threshold = 1, 0
+			c.GuardrailSLOs = []axis.SLOCondition{{Metric: "crash_or_timeout_rate", Op: "==", Threshold: 0}}
+			matter(id)
+			open(id, c)
+			dispatch(id)
+			rows, err := a.kernel.CanaryCohorts(ctx, c.EvolutionID)
+			requireOK(t, err)
+			if len(rows) != 1 {
+				t.Fatal(rows)
+			}
+			if telemetry == "passing" {
+				record(rows[0], id, good)
+			}
+			settleCohort(t, a, rows[0], axis.StepFailed)
+			clock.Advance(time.Hour)
+			verdict, err := propose(id, c)
+			requireOK(t, err)
+			if verdict != axis.SLORolledBack {
+				t.Fatal(verdict)
+			}
+			var sample axis.SLOSample
+			var raw []byte
+			requireOK(t, a.cockpitDB.QueryRow("SELECT sample FROM canary_observations WHERE evolution_id=? AND step_id=?", c.EvolutionID, rows[0].StepID).Scan(&raw))
+			requireOK(t, json.Unmarshal(raw, &sample))
+			if sample.FirstPass || !sample.CrashOrTimeout {
+				t.Fatal(sample)
+			}
+		})
+	}
+
 }
 
 func TestSprint3Feishu(t *testing.T) {
-	t.Run("live", func(t *testing.T) { sprint3Feishu(t, false, false) })
-	t.Run("restart-after-attachment", func(t *testing.T) { sprint3Feishu(t, true, false) })
-	t.Run("restart-after-lost-im-receipt", func(t *testing.T) { sprint3Feishu(t, true, true) })
+	for _, scenario := range []string{"live", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-stale-epoch"} {
+		t.Run(scenario, func(t *testing.T) { sprint3Feishu(t, scenario) })
+	}
 }
-func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
+func sprint3Feishu(t *testing.T, scenario string) {
+	restart, lostReceipt := scenario != "live", scenario == "restart-after-lost-im-receipt"
+	staleEpoch := scenario == "upgrade-stale-epoch"
+	legacy := scenario == "upgrade-legacy-attachment" || staleEpoch
+	mid := "reply"
+	if legacy {
+		mid = "replacement-reply"
+	}
 	for _, profile := range []string{"demo", "private-bench"} {
 		if _, err := parseArgs([]string{"--profile", profile, "--feishu-env", "fixture"}); err == nil {
 			t.Fatal(profile)
@@ -757,7 +799,7 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 				want = http.MethodPost
 			case "/open-apis/cardkit/v1/cards/entity/settings":
 				want = http.MethodPatch
-			case "/open-apis/cardkit/v1/cards/entity":
+			case "/open-apis/cardkit/v1/cards/entity", "/open-apis/cardkit/v1/cards/replacement":
 			default:
 				http.NotFound(w, r)
 				return
@@ -788,6 +830,10 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 				}
 			}
 			cards <- r.Method + " " + string(data)
+			if legacy && attachments.Load() > 0 {
+				fmt.Fprint(w, `{"code":0,"data":{"card_id":"replacement"}}`)
+				return
+			}
 			fmt.Fprint(w, `{"code":0,"data":{"card_id":"entity"}}`)
 		case strings.HasSuffix(r.URL.Path, "/reply"):
 			if attachments.Add(1) == 1 {
@@ -802,6 +848,13 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 				w.WriteHeader(503)
 				return
 			} // IM accepted the attachment, but its response was lost.
+			if legacy && attachments.Load() == 2 {
+				if r.URL.Path != "/open-apis/im/v1/messages/in/reply" {
+					t.Error("replacement attached outside original thread", r.URL.Path)
+				}
+				fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, mid)
+				return
+			}
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"reply"}}`)
 		default:
 			fmt.Fprint(w, `{"code":0,"data":{"reaction_id":"reaction"}}`)
@@ -940,6 +993,17 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 		if state != "streaming" || card != "entity" {
 			t.Fatal(state, card)
 		}
+		if legacy {
+			_, err := a.cockpitDB.Exec(`ALTER TABLE card_runs RENAME TO modern_cards;
+CREATE TABLE card_runs(tenant TEXT,app TEXT,message TEXT,run TEXT NOT NULL,step TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(tenant,app,message));
+INSERT INTO card_runs SELECT tenant,app,message,run,step,epoch FROM modern_cards;
+DROP TABLE modern_cards;`)
+			requireOK(t, err)
+			if staleEpoch {
+				_, err := a.cockpitDB.Exec("UPDATE card_runs SET epoch=epoch-1")
+				requireOK(t, err)
+			}
+		}
 		requireOK(t, a.close())
 		a, err = start(cfg)
 		requireOK(t, err)
@@ -951,13 +1015,24 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 		defer p.Close()
 	}
 
-	needsText(t, take(), "PATCH ", `streaming_mode\":false`)
+	if legacy {
+		needsText(t, take(), "POST ", `streaming_mode\":false`)
+	} else {
+		needsText(t, take(), "PATCH ", `streaming_mode\":false`)
+	}
 	var update struct{ Card struct{ Data string } }
 	finalPut := take()
 	if !strings.HasPrefix(finalPut, "PUT ") {
 		t.Fatal("expected final PUT")
 	}
 	requireOK(t, json.Unmarshal([]byte(strings.TrimPrefix(finalPut, "PUT ")), &update))
+	if staleEpoch {
+		needsText(t, update.Card.Data, "状态已更新")
+		if strings.Contains(update.Card.Data, digest) || strings.Contains(update.Card.Data, "button") {
+			t.Fatal("replacement exposed a decision after the delivery epoch changed")
+		}
+		return
+	}
 	var final struct {
 		Body struct {
 			Elements []struct {
@@ -994,11 +1069,11 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 			t.Fatal("wrong number of IM readbacks", readbacks.Load())
 		}
 	}
-	send("card", envelope("card.action.trigger", "click", fmt.Sprintf(`{"operator":{"tenant_key":"tenant","open_id":"human"},"context":{"open_message_id":"reply","open_chat_id":"chat"},"action":{"tag":"button","value":%s}}`, action)))
+	send("card", envelope("card.action.trigger", "click", fmt.Sprintf(`{"operator":{"tenant_key":"tenant","open_id":"human"},"context":{"open_message_id":%q,"open_chat_id":"chat"},"action":{"tag":"button","value":%s}}`, mid, action)))
 	var step string
-	requireOK(t, a.cockpitDB.QueryRow("SELECT step FROM card_runs WHERE message='reply'").Scan(&step))
+	requireOK(t, a.cockpitDB.QueryRow("SELECT step FROM card_runs WHERE message=?", mid).Scan(&step))
 	requireOK(t, a.traces.RecordStepSignal(t.Context(), lens.StepSignal{SignalID: "proxy", RunID: run, StepID: step, ContextBucket: "fixture", ModelRoute: "local-gpu", ProxySignalsJSON: json.RawMessage("{}"), RecordedAt: time.Now().Add(-time.Second)}))
-	send("event", envelope("im.message.reaction.created_v1", "reaction", `{"message_id":"reply","operator_type":"user","user_id":{"open_id":"human"},"reaction_type":{"emoji_type":"THUMBSDOWN"}}`))
+	send("event", envelope("im.message.reaction.created_v1", "reaction", fmt.Sprintf(`{"message_id":%q,"operator_type":"user","user_id":{"open_id":"human"},"reaction_type":{"emoji_type":"THUMBSDOWN"}}`, mid)))
 	key := surfaceID("rework", "tenant", "app", "reaction")
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -1020,20 +1095,102 @@ func sprint3Feishu(t *testing.T, restart, lostReceipt bool) {
 	requireOK(t, err)
 	for _, entry := range entries {
 		if entry.Kind == "gate_receipt" && entry.ProducerRunID == run && entry.Summary == "approve "+digest {
-			var state, digest string
+			var state, digest, entity string
 			var sequence int
-			requireOK(t, a.cockpitDB.QueryRow("SELECT state,sequence,final_digest FROM card_runs WHERE message='reply'").Scan(&state, &sequence, &digest))
+			requireOK(t, a.cockpitDB.QueryRow("SELECT state,sequence,final_digest,card_id FROM card_runs WHERE message=?", mid).Scan(&state, &sequence, &digest, &entity))
+			expectedAttachments, expectedEntity := int32(1), "entity"
 			expectedSequence := 3
+			if legacy {
+				expectedSequence, expectedAttachments, expectedEntity = 1, 2, "replacement"
+			}
 			if lostReceipt {
 				expectedSequence = 2
 			}
-			if state != "finalized" || sequence != expectedSequence || digest != axis.ArtifactDigest(strings.TrimPrefix(finalPut, "PUT ")) || attachments.Load() != 1 {
+			if state != "finalized" || sequence != expectedSequence || digest != axis.ArtifactDigest(strings.TrimPrefix(finalPut, "PUT ")) || attachments.Load() != expectedAttachments || entity != expectedEntity {
 				t.Fatal(state, sequence, digest, attachments.Load())
 			}
 			return
 		}
 	}
 	t.Fatal("Feishu decision lacks Axis gate receipt")
+}
+
+func TestSprint3MissingCardAttachmentHasBoundedQuota(t *testing.T) {
+	cfg := testConfig(t, "prod")
+	a, err := start(cfg)
+	requireOK(t, err)
+	// The entity receipt committed, but the process stopped before the reply POST.
+	_, err = a.cockpitDB.Exec(`INSERT INTO card_runs(tenant,app,run,step,epoch,card_id,state,chat,actor,space,rank,inbound,thread)
+ VALUES('tenant','app','run','step',1,'orphan','streaming','chat','human','owner:personal',1,'in','thread')`)
+	requireOK(t, err)
+	requireOK(t, a.close())
+
+	file := filepath.Join(cfg.dir, "feishu-inbox.db")
+	inbox, err := feishu.OpenDefault(file)
+	requireOK(t, err)
+	defer inbox.Close()
+	db, err := sql.Open("sqlite", file+"?_pragma=busy_timeout(5000)")
+	requireOK(t, err)
+	defer db.Close()
+	const baseline = feishu.DefaultMonthlyLimit - 4
+	month := time.Now().UTC().Format("2006-01")
+	_, err = db.Exec("INSERT INTO card_quota VALUES('tenant',?,?)", month, baseline)
+	requireOK(t, err)
+
+	var lookups atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "tenant_access_token"):
+			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture","expire":7200}`)
+		case r.URL.Path == "/open-apis/im/v1/messages/in":
+			if lookups.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"items":[{"message_id":"in","chat_id":"chat","thread_id":"thread"}]}}`)
+		case r.URL.Path == "/open-apis/im/v1/messages" && r.URL.Query().Get("container_id") == "thread":
+			lookups.Add(1)
+			// A transient error on the last slot must also terminate recovery.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/callback/ws/endpoint":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected recovery call %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+	cfg.feishuConfig = &feishu.Config{AppID: "app", AppSecret: "fixture", TenantKey: "tenant", ChatID: "chat", BaseURL: mock.URL, AllowLoopbackInsecure: true}
+	for _, want := range []string{"streaming", "abandoned", "abandoned"} {
+		func() {
+			a, err := start(cfg)
+			requireOK(t, err)
+			defer func() { requireOK(t, a.close()) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var state string
+				var attempts int
+				requireOK(t, a.cockpitDB.QueryRow("SELECT state,recovery_attempts FROM card_runs WHERE card_id='orphan'").Scan(&state, &attempts))
+				if state == want && attempts == int(lookups.Load()) && attempts > 0 && attempts <= 3 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("expected %s, got %s after %d attempts (%d lookups)", want, state, attempts, lookups.Load())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+	var used int
+	requireOK(t, db.QueryRow("SELECT reserved FROM card_quota WHERE tenant='tenant' AND month=?", month).Scan(&used))
+	if used-baseline != 3 || lookups.Load() != 3 {
+		t.Fatalf("charged %d for %d lookups", used-baseline, lookups.Load())
+	}
+	ack, err := inbox.Receive(t.Context(), []byte(`{"schema":"2.0","header":{"tenant_key":"tenant","event_id":"another","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_id":{"open_id":"human"}},"message":{"message_id":"unrelated","message_type":"text","content":"{\"text\":\"hello\"}"}}}`), time.Now())
+	requireOK(t, err)
+	if !ack.ReplyReserved {
+		t.Fatal("recovery exhausted the unrelated reply reservation")
+	}
 }
 
 func TestSprint3NewDemoMatterExecutesCassette(t *testing.T) {

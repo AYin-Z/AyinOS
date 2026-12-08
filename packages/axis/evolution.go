@@ -287,6 +287,7 @@ func (k *Kernel) EvolutionMatter(ctx context.Context, evolution string) (Matter,
 // Cohort rows are part of the authoritative DispatchStep transaction.
 type CanaryCohort struct {
 	Settled                                                                 bool
+	StepOutcome                                                             string // Empty until the matching strategy event is committed.
 	EvolutionID, MatterID, SpaceID, RunID, StepID, ModelRoute, TreatmentArm string
 	AssignedAt                                                              time.Time
 }
@@ -304,7 +305,7 @@ func (k *Kernel) CanaryCohorts(ctx context.Context, id string) ([]CanaryCohort, 
 	var result []CanaryCohort
 	err := k.submit(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT c.evolution_id,c.matter_id,c.space_id,c.run_id,c.step_id,c.model_route,c.treatment_arm,c.assigned_at,
- s.status IN ('succeeded','failed') AND EXISTS(SELECT 1 FROM strategy_events e WHERE e.run=c.run_id AND e.source=c.step_id AND e.kind=CASE s.status WHEN 'succeeded' THEN 'step_completed' ELSE 'step_failed' END)
+ CASE WHEN s.status IN ('succeeded','failed') AND EXISTS(SELECT 1 FROM strategy_events e WHERE e.run=c.run_id AND e.source=c.step_id AND e.kind=CASE s.status WHEN 'succeeded' THEN 'step_completed' ELSE 'step_failed' END) THEN s.status ELSE '' END
  FROM canary_cohorts c JOIN steps s ON s.id=c.step_id AND s.run_id=c.run_id WHERE c.evolution_id=? ORDER BY c.run_id,c.step_id`, id)
 		if err != nil {
 			return err
@@ -313,9 +314,10 @@ func (k *Kernel) CanaryCohorts(ctx context.Context, id string) ([]CanaryCohort, 
 		for rows.Next() {
 			var c CanaryCohort
 			var at string
-			if err := rows.Scan(&c.EvolutionID, &c.MatterID, &c.SpaceID, &c.RunID, &c.StepID, &c.ModelRoute, &c.TreatmentArm, &at, &c.Settled); err != nil {
+			if err := rows.Scan(&c.EvolutionID, &c.MatterID, &c.SpaceID, &c.RunID, &c.StepID, &c.ModelRoute, &c.TreatmentArm, &at, &c.StepOutcome); err != nil {
 				return err
 			}
+			c.Settled = c.StepOutcome != ""
 			c.AssignedAt, err = time.Parse(time.RFC3339Nano, at)
 			if err != nil {
 				return err

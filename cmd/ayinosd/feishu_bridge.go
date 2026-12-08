@@ -138,21 +138,9 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	default:
 		return err
 	}
-	commands, err := a.kernel.StrategyCommands(ctx, run, 0)
+	step, err := f.cardRunStep(ctx, run)
 	if err != nil {
 		return err
-	}
-	var step axis.DispatchStep
-	for _, cmd := range commands {
-		if cmd.Kind == "DispatchStep" {
-			if err := json.Unmarshal(cmd.Arguments, &step); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	if step.ID == "" {
-		return axis.ErrTransition
 	}
 	a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: m.ID, RunID: run, StepID: step.ID, State: "dispatched"})
 	traceID := surfaceID("dispatch", run)
@@ -176,9 +164,12 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	if claimed {
 		// The deterministic run belongs to this exact inbound message.
 		// A durable card_runs row confirms both the IM reply and its binding.
-		var mid string
-		err = a.cockpitDB.QueryRowContext(ctx, "SELECT message FROM card_runs WHERE tenant=? AND app=? AND run=? AND step=? AND message IS NOT NULL", msg.Tenant, msg.App, run, step.ID).Scan(&mid)
-		if errors.Is(err, sql.ErrNoRows) {
+		var mid, state string
+		err = a.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(message,''),coalesce(state,'') FROM card_runs WHERE tenant=? AND app=? AND run=? AND step=? ORDER BY message IS NULL LIMIT 1", msg.Tenant, msg.App, run, step.ID).Scan(&mid, &state)
+		if err == nil && mid == "" && state == "abandoned" {
+			return feishu.ErrPermanent
+		}
+		if errors.Is(err, sql.ErrNoRows) || err == nil && mid == "" {
 			return errors.New("Feishu reply claim awaits an IM receipt")
 		}
 		if err != nil {
@@ -220,6 +211,28 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		return err
 	}
 }
+
+// The IM binding follows the run from its first dispatch, including gates on later steps.
+func (f *liveFeishu) cardRunStep(ctx context.Context, run string) (axis.DispatchStep, error) {
+	var step axis.DispatchStep
+	commands, err := f.app.kernel.StrategyCommands(ctx, run, 0)
+	if err != nil {
+		return step, err
+	}
+	for _, cmd := range commands {
+		if cmd.Kind == "DispatchStep" {
+			if err := json.Unmarshal(cmd.Arguments, &step); err != nil {
+				return step, err
+			}
+			break
+		}
+	}
+	if step.ID == "" {
+		return step, axis.ErrTransition
+	}
+	return step, nil
+}
+
 func (f *liveFeishu) allowDelivery(ctx context.Context, run, space string, c caller, rank axis.EgressRank, grantEpoch int64) (bool, error) {
 	state, err := f.app.kernel.GetRun(ctx, run)
 	if err != nil {
@@ -477,8 +490,10 @@ func (f *liveFeishu) feedback(ctx context.Context, event feishu.ReworkFeedback) 
 	})
 }
 
-// Older bindings have no CardKit entity ID. Preserve them for callbacks and
-// feedback but do not guess which remote card they could update.
+const maxCardRecoveryAttempts = 3
+
+var errCardRecoveryLimit = errors.New("CardKit recovery limit reached")
+
 func migrateCardRuns(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -492,7 +507,6 @@ func migrateCardRuns(db *sql.DB) error {
 	if !present {
 		_, err = tx.Exec(`ALTER TABLE card_runs ADD COLUMN card_id TEXT;
  ALTER TABLE card_runs ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0;
- ALTER TABLE card_runs ADD COLUMN state TEXT CHECK(state IN ('streaming','finalized'));
  ALTER TABLE card_runs ADD COLUMN final_digest TEXT;
  ALTER TABLE card_runs ADD COLUMN chat TEXT;
  ALTER TABLE card_runs ADD COLUMN inbound TEXT;
@@ -504,10 +518,31 @@ func migrateCardRuns(db *sql.DB) error {
  ALTER TABLE card_runs ADD COLUMN pending_op TEXT;
  ALTER TABLE card_runs ADD COLUMN pending_digest TEXT;
  ALTER TABLE card_runs ADD COLUMN wire_digest TEXT;
- ALTER TABLE card_runs ADD COLUMN needs_disable INTEGER NOT NULL DEFAULT 1;
- CREATE INDEX card_recovery ON card_runs(tenant,app,chat) WHERE state='streaming';`)
+ ALTER TABLE card_runs ADD COLUMN needs_disable INTEGER NOT NULL DEFAULT 1;`)
 		if err != nil {
 			return err
+		}
+	}
+	var current bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('card_runs') WHERE name='recovery_attempts')").Scan(&current); err != nil {
+		return err
+	}
+	if !current {
+		if present {
+			// Replace the previous two-value state CHECK without losing its journal.
+			if _, err := tx.Exec("DROP INDEX card_recovery; ALTER TABLE card_runs RENAME COLUMN state TO old_state"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`ALTER TABLE card_runs ADD COLUMN state TEXT CHECK(state IN ('streaming','finalized','abandoned'));
+ ALTER TABLE card_runs ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0;
+ CREATE INDEX card_recovery ON card_runs(tenant,app,chat) WHERE state='streaming'`); err != nil {
+			return err
+		}
+		if present {
+			if _, err := tx.Exec("UPDATE card_runs SET state=old_state; ALTER TABLE card_runs DROP COLUMN old_state"); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -553,17 +588,20 @@ func (f *liveFeishu) publishAttached(ctx context.Context, session *feishu.CardSe
 }
 
 type attachedCard struct {
-	run, card, message, actor, space, inbound, thread string
-	retryAt                                           time.Time
-	retryDelay                                        time.Duration
-	epoch                                             int64
-	rank                                              axis.EgressRank
+	run, step, card, message, actor, space, inbound, thread string
+	id                                                      int64
+	retryAt                                                 time.Time
+	retryDelay                                              time.Duration
+	epoch                                                   int64
+	rank                                                    axis.EgressRank
 }
 
 // Only rows present at startup have lost their live stream owner. Poll those
 // attachments until a decision is ready, including gates registered later.
 func (f *liveFeishu) resumeCards(ctx context.Context) error {
-	rows, err := f.app.cockpitDB.QueryContext(ctx, `SELECT run,card_id,coalesce(message,''),actor,space,epoch,rank,inbound,thread FROM card_runs WHERE card_id IS NOT NULL AND (state='streaming' OR message IS NULL) AND tenant=? AND app=? AND chat=?`, f.config.TenantKey, f.config.AppID, f.config.ChatID)
+	rows, err := f.app.cockpitDB.QueryContext(ctx, `SELECT rowid,run,step,coalesce(card_id,''),coalesce(message,''),coalesce(actor,''),coalesce(space,''),epoch,coalesce(rank,0),coalesce(inbound,''),coalesce(thread,'')
+ FROM card_runs WHERE tenant=? AND app=? AND state IS NOT 'abandoned' AND
+ ((chat=? AND (state='streaming' OR message IS NULL)) OR (coalesce(card_id,'')='' AND state IS NOT 'finalized' AND (chat IS NULL OR chat=?)))`, f.config.TenantKey, f.config.AppID, f.config.ChatID, f.config.ChatID)
 	if err != nil {
 		return err
 	}
@@ -571,7 +609,7 @@ func (f *liveFeishu) resumeCards(ctx context.Context) error {
 	var pending []attachedCard
 	for rows.Next() {
 		var c attachedCard
-		if err := rows.Scan(&c.run, &c.card, &c.message, &c.actor, &c.space, &c.epoch, &c.rank, &c.inbound, &c.thread); err != nil {
+		if err := rows.Scan(&c.id, &c.run, &c.step, &c.card, &c.message, &c.actor, &c.space, &c.epoch, &c.rank, &c.inbound, &c.thread); err != nil {
 			return err
 		}
 		pending = append(pending, c)
@@ -617,7 +655,7 @@ func (f *liveFeishu) resumeCards(ctx context.Context) error {
 
 // Only a verified remote receipt can clear an uncertain call. A replacement
 // after a mismatch uses a fresh sequence and a separate quota reservation.
-func (f *liveFeishu) reconcileCardWrite(ctx context.Context, c attachedCard) (bool, error) {
+func (f *liveFeishu) reconcileCardWrite(ctx context.Context, c attachedCard, reserve func(context.Context) error) (bool, error) {
 	cfg := f.config
 	var op, digest string
 	if err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(pending_op,''),coalesce(pending_digest,'') FROM card_runs WHERE tenant=? AND app=? AND message=?", cfg.TenantKey, cfg.AppID, c.message).Scan(&op, &digest); err != nil {
@@ -626,13 +664,13 @@ func (f *liveFeishu) reconcileCardWrite(ctx context.Context, c attachedCard) (bo
 	if op == "" {
 		return false, nil
 	}
-	remote, streaming, err := f.bridge.ReadAttachedCard(ctx, c.message)
+	remote, streaming, err := f.bridge.ReadAttachedCard(ctx, c.message, reserve)
 	if err != nil {
 		return false, err
 	}
 	finalized := op == "final" && remote == digest
 	if !finalized && ((op == "disable_streaming" && streaming) || op == "final") {
-		if err := f.bridge.ReserveRecoveryCall(ctx); err != nil {
+		if err := reserve(ctx); err != nil {
 			return false, err
 		}
 	}
@@ -641,22 +679,96 @@ func (f *liveFeishu) reconcileCardWrite(ctx context.Context, c attachedCard) (bo
  WHERE tenant=? AND app=? AND message=? AND pending_op=?`, streaming, finalized, finalized, cfg.TenantKey, cfg.AppID, c.message, op)
 	return finalized, err
 }
-func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (bool, error) {
+
+// Preserve the old IM binding for feedback. Once the replacement entity is
+// journaled, the ordinary lost-receipt path owns it, even across a crash.
+func (f *liveFeishu) replaceLegacyCard(ctx context.Context, c *attachedCard, msg feishu.InboundMessage) error {
+	db := f.app.cockpitDB
+	oldID := c.id
+	var claimed int
+	err := db.QueryRowContext(ctx, `UPDATE card_runs SET pending_op='legacy_create',recovery_attempts=1
+ WHERE rowid=? AND state IS NOT 'finalized' AND state IS NOT 'abandoned' AND pending_op IS NULL RETURNING recovery_attempts`, oldID).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errCardRecoveryLimit
+	}
+	if err != nil {
+		return err
+	}
+	return f.bridge.AttachReplacement(ctx, msg, func(ctx context.Context, card, mid string, seq int, _ feishu.CardUpdate, _ string) error {
+		if mid != "" {
+			if err := f.inbox.TrackReactionTarget(ctx, msg.App, mid, feishu.ThreadAddress{Tenant: msg.Tenant, Chat: msg.ChatID, Key: msg.ThreadKey}); err != nil {
+				return err
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE card_runs SET message=? WHERE rowid=?", mid, c.id); err != nil {
+				return err
+			}
+			c.message = mid
+			return nil
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO card_runs(tenant,app,run,step,epoch,card_id,sequence,chat,actor,space,rank,needs_disable,inbound,thread,state)
+ SELECT tenant,app,run,step,epoch,?,?,?,?,?,?,0,?,?,'streaming' FROM card_runs WHERE rowid=? AND state IS NOT 'finalized' AND state IS NOT 'abandoned' RETURNING rowid`,
+			card, seq, msg.ChatID, c.actor, c.space, c.rank, c.inbound, c.thread, oldID).Scan(&id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE card_runs SET state='finalized',pending_op=NULL WHERE rowid=?", oldID); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		c.id, c.card, c.message = id, card, ""
+		return nil
+	})
+}
+
+func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done bool, err error) {
+	// Debit the durable budget before every charged lookup, including each
+	// page and entity conversion. A crash may consume a slot, never refill it.
+	reserve := func(ctx context.Context) error {
+		var attempts int
+		err := f.app.cockpitDB.QueryRowContext(ctx, `UPDATE card_runs SET recovery_attempts=recovery_attempts+1
+ WHERE rowid=? AND recovery_attempts<? AND state IS NOT 'abandoned' RETURNING recovery_attempts`, c.id, maxCardRecoveryAttempts).Scan(&attempts)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errCardRecoveryLimit
+		}
+		if err != nil {
+			return err
+		}
+		return f.bridge.ReserveRecoveryCall(ctx)
+	}
+	defer func() {
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		definitive := errors.Is(err, feishu.ErrNotFound) || errors.Is(err, errCardRecoveryLimit) || errors.Is(err, feishu.ErrConflict) && c.card == ""
+		result, updateErr := f.app.cockpitDB.ExecContext(ctx, "UPDATE card_runs SET state='abandoned' WHERE rowid=? AND (state IS NOT 'finalized' OR message IS NULL) AND (? OR pending_op='legacy_create' OR recovery_attempts>=?)", c.id, definitive, maxCardRecoveryAttempts)
+		if updateErr == nil {
+			var n int64
+			n, updateErr = result.RowsAffected()
+			done = n == 1
+		}
+		err = errors.Join(err, updateErr)
+	}()
 	cfg := f.config
 	space := cfg.SpaceID
 	if space == "" {
 		space = "owner:personal"
 	}
-	if c.space != space {
+	if c.card != "" && c.space != space {
 		return false, feishu.ErrScope
 	}
 	msg := feishu.InboundMessage{Tenant: cfg.TenantKey, App: cfg.AppID, ChatID: cfg.ChatID, SenderOpenID: c.actor}
 	actor := caller{subject: f.subject(c.actor)}
-	done := false
 	frame, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if c.message == "" {
-		mid, err := f.bridge.ResolveAttachment(frame, c.inbound, c.card)
+	if c.card != "" && c.message == "" {
+		mid, err := f.bridge.ResolveAttachment(frame, c.inbound, c.card, reserve)
 		if err != nil {
 			return false, err
 		}
@@ -664,7 +776,7 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (bool, 
 			return false, err
 		}
 		var state string
-		if err := f.app.cockpitDB.QueryRowContext(frame, "UPDATE card_runs SET message=? WHERE tenant=? AND app=? AND card_id=? AND message IS NULL RETURNING state", mid, cfg.TenantKey, cfg.AppID, c.card).Scan(&state); err != nil {
+		if err := f.app.cockpitDB.QueryRowContext(frame, "UPDATE card_runs SET message=?,recovery_attempts=0 WHERE tenant=? AND app=? AND card_id=? AND message IS NULL RETURNING state", mid, cfg.TenantKey, cfg.AppID, c.card).Scan(&state); err != nil {
 			return false, err
 		}
 		c.message = mid
@@ -672,15 +784,23 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (bool, 
 			return true, nil
 		}
 	}
-	err := f.app.kernel.WithGrantEpoch(frame, func(epoch int64) error {
-		var err error
-		done, err = f.reconcileCardWrite(frame, *c)
-		if err != nil || done {
-			return err
+	err = f.app.kernel.WithGrantEpoch(frame, func(epoch int64) error {
+		if c.card != "" {
+			var err error
+			done, err = f.reconcileCardWrite(frame, *c, reserve)
+			if err != nil || done {
+				return err
+			}
 		}
 		run, err := f.app.kernel.GetRun(frame, c.run)
 		if err != nil {
 			return err
+		}
+		check := func(ctx context.Context) (bool, error) {
+			if cfg.SurfaceMode == "project_group" && c.rank > axis.T2Shareable {
+				return false, nil
+			}
+			return f.allowDelivery(ctx, c.run, c.space, actor, c.rank, c.epoch)
 		}
 		final := feishu.CardFinal{Body: run.State, Summary: run.State}
 		switch run.State {
@@ -693,19 +813,48 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (bool, 
 			if err != nil || len(list) == 0 {
 				return err
 			}
+			if c.card == "" {
+				origin, err := f.cardRunStep(frame, c.run)
+				if err != nil {
+					return err
+				}
+				if origin.ID != c.step {
+					return feishu.ErrConflict
+				}
+				msg, err = f.bridge.LegacyCardOrigin(frame, c.message, func(mid string) bool {
+					return surfaceID("run", cfg.TenantKey, cfg.AppID, cfg.ChatID, mid) == c.run
+				})
+				if err != nil {
+					return err
+				}
+				c.actor, c.space, c.inbound, c.thread = msg.SenderOpenID, msg.SpaceID, msg.MessageID, msg.ThreadKey
+				c.rank = axis.T1OwnerCloud
+				if cfg.SurfaceMode == "project_group" {
+					c.rank = axis.T2Shareable
+				}
+				actor = caller{subject: f.subject(c.actor)}
+				if err := f.replaceLegacyCard(frame, c, msg); err != nil {
+					return err
+				}
+			}
 			final.Body, final.Summary = "Decision requested", "Decision requested"
-			if err := f.prepareFinal(frame, msg, c.run, c.message, actor, m, &final); err != nil {
+			allowed, err := check(frame)
+			if err != nil {
 				return err
 			}
+			if allowed {
+				if err := f.prepareFinal(frame, msg, c.run, c.message, actor, m, &final); err != nil {
+					return err
+				}
+			}
 		case "completed", "succeeded", "failed", "canceled":
+			if c.card == "" {
+				_, err := f.app.cockpitDB.ExecContext(frame, "UPDATE card_runs SET state='finalized' WHERE rowid=?", c.id)
+				done = err == nil
+				return err
+			}
 		default:
 			return nil
-		}
-		check := func(ctx context.Context) (bool, error) {
-			if cfg.SurfaceMode == "project_group" && c.rank > axis.T2Shareable {
-				return false, nil
-			}
-			return f.allowDelivery(ctx, c.run, c.space, actor, c.rank, c.epoch)
 		}
 		session, err := f.bridge.AttachedPublisher(frame, cfg.ChatID, c.card, c.message, check)
 		if err != nil {

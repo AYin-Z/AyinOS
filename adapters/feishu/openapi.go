@@ -121,6 +121,8 @@ var feishuHTTP = &http.Client{
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+var ErrNotFound = errors.New("Feishu resource not found")
+
 // Never return response bodies or URLs that might carry credentials.
 func (c Config) request(ctx context.Context, method, path, token string, body []byte, out any) error {
 	if _, err := endpointURL(c.origin(), "https", c.AllowLoopbackInsecure); err != nil {
@@ -139,6 +141,9 @@ func (c Config) request(ctx context.Context, method, path, token string, body []
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("Feishu HTTP status %d", resp.StatusCode)
 	}
