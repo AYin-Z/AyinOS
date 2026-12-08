@@ -1,4 +1,4 @@
-// Package feishu consumes offline im.message.receive_v1 envelopes.
+// Package feishu handles Feishu events and CardKit projections.
 package feishu
 
 import (
@@ -16,36 +16,20 @@ import (
 
 var ErrConflict = errors.New("delivery or message identity conflict")
 
-type event struct {
-	Schema string
-	Header struct {
-		Tenant string `json:"tenant_key"`
-		App    string `json:"app_id"`
-		ID     string `json:"event_id"`
-		Type   string `json:"event_type"`
-	}
-	Event struct {
-		Sender struct {
-			ID struct {
-				Open string `json:"open_id"`
-			} `json:"sender_id"`
-		}
-		Message struct {
-			ID      string `json:"message_id"`
-			Chat    string `json:"chat_id"`
-			Content string
-			Type    string `json:"message_type"`
-		}
-	}
-}
 type Inbox struct {
-	db    *sql.DB
-	limit int
-	group GroupBinding
+	db         *sql.DB
+	callbackDB *sql.DB
+	limit      int
+	group      GroupBinding
 }
 type ACK struct {
 	Tenant, Message string
 	ReplyReserved   bool
+}
+
+// OpenDefault uses the repository's baseline Feishu quota.
+func OpenDefault(path string) (*Inbox, error) {
+	return Open(path, DefaultMonthlyLimit)
 }
 
 func Open(path string, monthlyLimit int) (*Inbox, error) {
@@ -85,10 +69,9 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages(tenant TEXT, message TEXT, sender TEXT NOT NULL, body TEXT NOT NULL, month TEXT NOT NULL, reserved INTEGER NOT NULL, PRIMARY KEY(tenant,message));
  CREATE INDEX IF NOT EXISTS monthly_replies ON messages(tenant,month) WHERE reserved=1;
- CREATE TABLE IF NOT EXISTS deliveries_seen(tenant TEXT, delivery TEXT, message TEXT NOT NULL, PRIMARY KEY(tenant,delivery));`)
+ CREATE TABLE IF NOT EXISTS deliveries_seen(tenant TEXT, delivery TEXT, message TEXT NOT NULL, PRIMARY KEY(tenant,delivery));` + reactionSchema + cardQuotaSchema + callbackSchema)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	if err = bindScope(db, group); err != nil {
 		if closeErr := db.Close(); closeErr != nil {
@@ -96,18 +79,29 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 		}
 		return nil, err
 	}
-	return &Inbox{db: db, limit: monthlyLimit, group: group}, nil
+	// Keep callback lock waits short without changing legacy ingestion.
+	uri.RawQuery = "_pragma=busy_timeout(100)&_pragma=synchronous(FULL)&_txlock=immediate"
+	callbackDB, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	callbackDB.SetMaxOpenConns(1)
+	return &Inbox{db: db, callbackDB: callbackDB, limit: monthlyLimit, group: group}, nil
 }
-func (i *Inbox) Close() error { return i.db.Close() }
+func (i *Inbox) Close() error { return errors.Join(i.callbackDB.Close(), i.db.Close()) }
 
 // Receive commits the replayable command, both identities and the monthly
 // simulated reply reservation together. Re-delivery never consumes a unit.
 func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, error) {
-	var e event
+	var e wireEnvelope[messageEvent]
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return ACK{}, err
 	}
 	h, m, s := e.Header, e.Event.Message, e.Event.Sender.ID.Open
+	// Legacy offline fixtures omitted sender_type. Live Feishu messages carry it.
+	if typ := e.Event.Sender.Type; typ != "" && typ != "user" {
+		return ACK{}, ErrIgnored
+	}
 	if i.group == (GroupBinding{}) {
 		// The legacy offline fixture has no group routing information.
 		if m.Chat != "" || h.App != "" {
@@ -117,7 +111,7 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 		return ACK{}, ErrScope
 	}
 	var content struct{ Text string }
-	if e.Schema != "2.0" || h.Type != "im.message.receive_v1" || h.Tenant == "" || h.ID == "" || s == "" || m.ID == "" || m.Type != "text" || json.Unmarshal([]byte(m.Content), &content) != nil || content.Text == "" || at.IsZero() {
+	if e.Schema != "2.0" || h.Type != messageEventType || h.Tenant == "" || h.ID == "" || s == "" || m.ID == "" || m.Type != "text" || json.Unmarshal([]byte(m.Content), &content) != nil || content.Text == "" || at.IsZero() {
 		return ACK{}, errors.New("invalid offline text event")
 	}
 	tx, err := i.db.BeginTx(ctx, nil)
@@ -139,9 +133,9 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		month := at.UTC().Format("2006-01")
-		var used int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM messages WHERE tenant=? AND month=? AND reserved=1", h.Tenant, month).Scan(&used); err != nil {
-			return ACK{}, err
+		used, quotaErr := monthlyUsed(ctx, tx, h.Tenant, month)
+		if quotaErr != nil {
+			return ACK{}, quotaErr
 		}
 		reserved = used < i.limit
 		_, err = tx.ExecContext(ctx, "INSERT INTO messages VALUES(?,?,?,?,?,?)", h.Tenant, m.ID, s, content.Text, month, reserved)

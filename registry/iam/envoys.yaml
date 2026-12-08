@@ -1,0 +1,26 @@
+ring_classification: ring0_human_only
+envoys:
+  secretary:
+    iam_projection:
+      surface_cap: T0_TRUSTED_API
+      default_spaces: ["owner:personal", "project:*", "research:*"]
+      max_egress_rank: 2
+      allowed_mcp_tools: [strata.ingest]
+  project-manager:
+    iam_projection:
+      surface_cap: T0_TRUSTED_API
+      default_spaces: ["owner:personal", "project:*", "research:*"]
+      max_egress_rank: 2
+      allowed_mcp_tools: [extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch]
+  architect:
+    iam_projection:
+      surface_cap: T0_TRUSTED_API
+      default_spaces: ["owner:personal", "project:*", "research:*"]
+      max_egress_rank: 2
+      allowed_mcp_tools: [extprod.read.health, extprod.read.logs, extprod.apply.static_bundle]
+  teacher:
+    iam_projection:
+      surface_cap: T0_TRUSTED_API
+      default_spaces: ["owner:personal", "project:*", "research:*"]
+      max_egress_rank: 2
+      allowed_mcp_tools: []
