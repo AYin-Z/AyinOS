@@ -2,21 +2,21 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 21:27:30 +08:00
-- **当前阶段**：**v0.2 Sprint 4 真机常驻部署与 6.5/7 DoD 实测完成**（仅余新飞书机器人真机联调待接入即可打 `v0.2.0`）。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 21:37:30 +08:00
+- **当前阶段**：**`v0.2.0` MVP 7/7 DoD 全部真机达标并正式常驻上线**。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
-- **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
-- **生产部署**：`systemd --user` `ayinosd.service`（`active`，`Delegate=yes` + `DelegateSubgroup=daemon`，`/home/ayin/.local/bin/ayinosd` 21 MB 静态含嵌入 SPA，`/srv/data/ayinos` 四分库 WAL，空载 `VmRSS` ~16.2 MiB；已登记 `/srv/ops/inventory/services/deployment--ayinosd.json`，未改动现役 Hermes/Paseo/MemOS）
+- **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支，tag `v0.2.0`）
+- **生产部署**：`systemd --user` `ayinosd.service`（`active`，`Delegate=yes` + `DelegateSubgroup=daemon`，`/home/ayin/.local/bin/ayinosd` 21 MB 静态含嵌入 SPA，`/srv/data/ayinos` 四分库 WAL + 飞书长连接 `cli_ab92bf7b06b85ce3`，带飞书长连接实测 `VmRSS` **21.9 MiB**；已登记 `/srv/ops/inventory/services/deployment--ayinosd.json`，未改动现役 Hermes/Paseo/MemOS）
 
 ---
 
-## Sprint 4 真机常驻部署与 RFC-0005 §6.2 7 项 DoD 进度
+## Sprint 4 真机常驻部署与 RFC-0005 §6.2 7 项 DoD 终验台账
 
-1. **DoD #1（真进程开机常驻、纯 Go SQLite、RSS 与断电恢复）**：**PASS**。`CGO_ENABLED=0 -tags cockpit_embed` 静态编译 `ayinosd`（21 MB）与 `ayinos`（15 MB），部署为 `systemd --user` `ayinosd.service`（`active`、`Linger=yes`）。空载实测 `VmRSS` **16.2–17.5 MiB**（远低于 `<= 80 MiB` 目标与 `< 150 MiB` 上限）；`axis.db` / `strata-user.db` / `strata-system.db` / `lens.db` 物理四分库均为 `journal_mode=wal`、`integrity_check=ok`；实测 `SIGKILL` 强杀 3 秒内自愈、自动清理残留 `cockpit.sock`/`mcp.sock`、UDS CLI 正常返回 4 位 Envoy。
+1. **DoD #1（真进程开机常驻、纯 Go SQLite、RSS 与断电恢复）**：**PASS**。`CGO_ENABLED=0 -tags cockpit_embed` 静态编译 `ayinosd`（21 MB）与 `ayinos`（15 MB），部署为 `systemd --user` `ayinosd.service`（`active`、`Linger=yes`）。空载实测 `VmRSS` **16.2 MiB**、带飞书长连接常驻实测 **21.9 MiB**（远低于 `<= 80 MiB` 目标与 `< 150 MiB` 上限）；`axis.db` / `strata-user.db` / `strata-system.db` / `lens.db` 物理四分库均为 `journal_mode=wal`、`integrity_check=ok`；实测 `SIGKILL` 强杀 3 秒内自愈、自动清理残留 `cockpit.sock`/`mcp.sock`、UDS CLI 正常返回 4 位 Envoy。
 2. **DoD #2（五层底座与真内核 OS 沙箱）**：**PASS**。Sentinel、MCP Gateway、Bubblewrap `--unshare-net` 与免 root `systemd --user` 委托 cgroup v2（`CLONE_INTO_CGROUP` + `cgroup.freeze` + `cgroup.kill` + `populated 0` + 目录回收）真机实测通过。
 3. **DoD #3（双轨入口、4 Envoy、双向接管与防污点热切）**：**PASS**（Sprint 2 独立 Astra `GO`，离线实跑 `codex`/`dsh` 进真实 bwrap 走 step proxy + `attach`/`adopt`/`handoff` 回归全绿）。
-4. **DoD #4（飞书真机闭环）**：**代码与回环全绿，待新飞书机器人凭据真机终验**（Sprint 3 5 轮独立 Astra `GO`，已验证真实飞书官方 WS 长连接与 `pbbp2` 3 分钟保活；待新建专用 Ayin 飞书机器人写入 `/srv/data/ayinos/secrets/feishu-test.env` 后挂 `--feishu-env` 重启即闭环）。
+4. **DoD #4（飞书真机闭环）**：**PASS**。独立新建 `AyinOS` 飞书应用（`cli_ab92bf7b06b85ce3`，`/srv/data/ayinos/secrets/feishu-test.env` `0600`）真机实测官方 WebSocket 长连接收到 `im.message.receive_v1`、`Typing` → CardKit 2.0 两阶段流式卡片（`PATCH /settings` + `PUT` 终态卡片，`card_id=7716926630308400154`）→ `DONE` 表情零报错全通，现已常驻挂入 `ayinosd.service`。
 5. **DoD #5（嵌入式 Thin SPA 与隔离 `/preview/` 反代）**：**PASS**。`:8780` 实服嵌入 React 19 SPA，`:8781` 未知源 fail-closed `404`，真 Chromium 端到端通过 4 视图、L2 审批、2/3-up 隔离预览与 WS `1008`/SSE 撤权即断。
 6. **DoD #6（Ring-2 闭环自进化试点与日报）**：**PASS**。不可变 `EvolutionContract`、真实 `CanaryRatio` 灰度、Lens `BEGIN IMMEDIATE` 跨连接快照锁、0-LLM 护栏早回滚 + 14 天冷却、晋升改路、6 区块 Markdown 审计日志与按空间隔离日报全绿。
 7. **DoD #7（全仓回归与独立红队）**：**PASS**。9/9 Go 模块 vet + `-race`、3/3 Tier 1 `GOWORK=off -race`、`check_repo.py` 双模式 8/8、Forge 27/27 全绿，Sprint 1–3 独立只读 Astra 审计均获无条件 `GO`。
