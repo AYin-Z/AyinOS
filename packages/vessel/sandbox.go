@@ -340,7 +340,7 @@ func (p *sandboxProcess) releaseCgroup() error {
 	return nil
 }
 
-func sandboxArgs(step S1Step, socketDir string) []string {
+func sandboxArgs(step S1Step, socketDir string, mounts ...string) []string {
 	// Start with bwrap's empty mount namespace. No host /home, /etc, /var,
 	// /run, /srv, service databases, credential environment or parent FDs.
 	args := []string{"--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
@@ -350,12 +350,17 @@ func sandboxArgs(step S1Step, socketDir string) []string {
 		"--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/bin", "/bin",
 		"--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
 		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-		"--bind-fd", "3", "/work", "--sync-fd", "4", "--ro-bind", socketDir, "/run/ayinos/steps/" + step.ID,
-		"--chdir", "/work", "--"}
+		"--bind-fd", "3", "/work", "--sync-fd", "4", "--ro-bind", socketDir, "/run/ayinos/steps/" + step.ID}
+	args = append(args, mounts...)
+	args = append(args, "--chdir", "/work", "--")
 	return append(args, step.Argv...)
 }
 
 func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
+	return s.start(ctx, step, nil)
+}
+
+func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunch) (*S1Handle, error) {
 	if !identifier.MatchString(step.LeaseID) || !identifier.MatchString(step.ID) || !identifier.MatchString(step.Worktree) || len(step.Argv) == 0 {
 		return nil, errors.New("invalid step manifest")
 	}
@@ -419,7 +424,13 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	if err != nil {
 		return nil, errors.Join(err, p.close())
 	}
-	p.cmd = exec.CommandContext(ctx, "/usr/bin/bwrap", sandboxArgs(step, dir)...)
+	if launch != nil {
+		step.Argv, err = launch.supervise(dir, step)
+		if err != nil {
+			return nil, errors.Join(err, p.close())
+		}
+	}
+	p.cmd = exec.CommandContext(ctx, "/usr/bin/bwrap", sandboxArgs(step, dir, launch.mountArgs()...)...)
 	p.cmd.Env = []string{}
 	// bwrap keeps the sync FD open in the sandbox reaper. Waiting for EOF
 	// covers the interval between launcher exit and PID namespace teardown.
@@ -429,6 +440,10 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	}
 	defer hold.Close()
 	p.cmd.ExtraFiles = []*os.File{tree, hold}
+	if launch != nil {
+		p.cmd.Stdin, p.cmd.Stdout = launch.stdin, launch.stdout
+		p.cmd.ExtraFiles = append(p.cmd.ExtraFiles, launch.files...)
+	}
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	p.cgroup = LeaseCgroupPath(step.ID, step.LeaseID)
 	group, err := s.options.CgroupController.Prepare(step.LeaseID, p.cgroup)
@@ -456,6 +471,11 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		} else {
 			return err
 		}
+	}
+	if launch != nil {
+		// os/exec escalates to SIGKILL after grace; Wait then fences the lease cgroup.
+		p.cmd.Cancel = launch.terminate
+		p.cmd.WaitDelay = launch.grace
 	}
 	if err = p.cmd.Start(); err != nil {
 		return nil, errors.Join(err, lifetime.Close(), p.close())
@@ -494,6 +514,10 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		s.mu.Unlock()
 	}()
 	if attachErr != nil {
+		if launch != nil {
+			// The harness joins teardown before releasing its mounts and pipes.
+			return &S1Handle{Taint: taint, process: p}, attachErr
+		}
 		return nil, attachErr
 	}
 	return &S1Handle{Taint: taint, process: p}, nil
