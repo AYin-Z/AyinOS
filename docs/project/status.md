@@ -2,8 +2,8 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 09:27:04 +08:00
-- **当前阶段**：**`Phase 1.5 · 详细架构设计冻结` 进行中**（暂停 v0.2 写码）——已完成全架构 13 项根决策 `/grill-me` 对齐（`Q1–Q13`），并落盘首批两篇详细 RFC 草案（[RFC-0001](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md) 宏观控制面/调度/唤起协议、[RFC-0002](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md) 多编排并存内核与闭环自进化架构），待用户划词批注后起草 `RFC-0003 ~ 0005`；现役生产服务保持零触碰。
+- **最后更新**：2026-12-08 10:04:33 +08:00
+- **当前阶段**：**`Phase 1.5 · 详细架构设计冻结` 进行中**（暂停 v0.2 写码）——已完成 [RFC-0001 (v2)](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md) 与 [RFC-0002 (v2)](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md) 首轮批注收敛（双轨入口 + 多常驻 Envoy 交互层 + 下层直操上行感知 + 活性超时 + 压力准入 + Astra 周期性事故复盘），并落盘 [RFC-0003](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（五层解耦、统一 MCP Gateway、双轨热切与外部 Agent 双向纳新管线）待批注；随后推进 `RFC-0004` / `RFC-0005`；现役生产服务零触碰。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 

@@ -1,6 +1,6 @@
 # RFC-0001：宏观控制面、调度层与执行唤起协议
 
-- **状态**：`Draft`（Phase 1.5 详细架构设计冻结 · 待系统主人批注）
+- **状态**：`Revised Draft (v2)`（已吸收首轮批注：双轨入口[多常驻 Envoy 层 + 重工作直操] + 下层直操上行感知 + 活性超时 + 动态压力水位）
 - **日期**：2026-12-08
 - **关联共识**：`Q1`（Go 单核持久化状态机）、`Q2`（五层对象树）、`Q3`（死规则 + 只读前台按需升级）、`Q4`（统一租约唤起 + 双物理执行器）、`Q6`（黑板句柄）、`Q11`（四档权限心流）、`Q13`（v0.2 极瘦全链路切片）
 - **关联基线**：[ADR-0002](../adr/0002-architectural-principles-and-invariants.md) · [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) · [ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md) · 既有代码 [packages/axis/](../../packages/axis/README.md)
@@ -47,7 +47,7 @@
      axis.db (WAL)         strata.db + CAS          lens.db (WAL)
 ```
 
-- **单写协程纪律**：`axis.db` 由 Go 进程内唯一序列化写通道（或 `BEGIN IMMEDIATE` 短事务 + `_busy_timeout=5000` + `_synchronous=FULL`）独占写入，消除 SQLite 并发 `SQLITE_BUSY` 抖动。
+- **单写协程纪律**：SQLite WAL 允许任意多协程并发只读，但同一时刻仅允许 1 个写事务。`axis.db` 在进程内开设 1 条内存写队列（Go channel）与唯一专属写协程，所有状态变更按序毫秒级短事务提交（`BEGIN IMMEDIATE` + `_busy_timeout=5000` + `_synchronous=FULL`），读请求走独立 WAL 只读连接池，彻底消除多协程抢锁造成的 `SQLITE_BUSY` 抖动并保证事件时序 100% 确定。
 - **物理分库铁律（继承 ADR-0005/0007）**：`axis.db`（控制与事务）、`strata.db`（记忆与 CAS 元数据）、`lens.db`（遥测与审计留痕）、`forge.db`（带外独立进程）保持物理四分库，长查询或满盘绝不卡死控制面审批写入。
 
 ### 2.2 与 v0.1 既有 `packages/axis` 的继承映射（不推翻已验证底座）
@@ -186,13 +186,37 @@ CREATE INDEX idx_sched_pending ON scheduler_events(priority, seq) WHERE processe
 
 ---
 
-## 4. 入口分发器与单调防降级规则引擎（Q3）
+## 4. 双轨入口、多常驻 Envoy 交互层与下层直操上行感知（Q3 & 批注修订）
 
-当任意事件（飞书消息、Web 提交、`chronos` 触发、`env.system.*` 告警）进入 `ayinosd` 时，必须按严格两阶段顺序经过入口分发器：
+> **交互范式定位（“多身份参谋层 + 直操工作台”双层共脊）**：类似把“日常个人助理层”与“重度工程工作台”融合为同源双轨——但上层不是单一聊天框，而是**由多个轻量声明式常驻身份构成的参谋层（Envoy Layer）**；下层则是可直接操盘编排器与解耦手脚的重工作驾驶舱；**上下层共享同一根 `axis` 事件脊柱与 `Matter` 黑板，任何下层直操都会实时回流被上层主脑感知，绝不意图割裂**。
 
-### Stage 0：0-LLM 确定性策略下限引擎（Policy Floor）
+### 4.1 两种一级交互模式（均过 Stage 0 安全底线）
 
-在**任何 LLM 被调用之前**，Go 内核纯代码根据输入元信息计算出不可变结构体 `PolicyFloor`：
+1. **对话式多常驻参谋层（Conversational Multi-Envoy Layer · 飞书 / 轻 Web）**：
+   - 注册在 `registry/envoys/*.yaml` 中的**多个极轻声明式常驻身份**（零独立重进程，共用同一 `ayinosd` 内核与黑板）：
+     - **秘书 / 总控 Envoy**：日常日程、提醒、快问快答、跨事项汇总与兜底分流；
+     - **项目经理 Envoy**：长周期 `Matter` 跟踪、里程碑、阻塞项与多任务推进；
+     - **架构师 Envoy**：系统设计、RFC/ADR 审定、工程 DAG 规划与技术评审；
+     - **老师 / 研学导师 Envoy**：深度原理拆解、论文研读、概念对齐与学习复盘；
+     - **外派硬隔离 Envoy**：拉入外部团队群的独立最小权限 App，物理隔离个人记忆与密钥。
+   - 你可直接对接任一常驻身份（飞书独立单聊 / `@` 提及 / 话题群多身份讨论）；常规主人请求过 Stage 0 后，**不走额外分类小模型**，由目标 Envoy 在 `InProcessThinRunner` 直接响应。前台默认 Token **只有只读工具 + `axis.spawn_run` 原语**，查事直出、写代码或重任务结构性必须 `SpawnRun` 升格。
+2. **重工作直操层（Direct-Drive Workbench · Web 驾驶舱 / CLI）**：
+   - 人类作为总架构师**可直接越过参谋层，直接对接编排器与执行层**：
+     - 手动选择编排策略（`single_agent` / `supervisor_dag` / `reflection_debate`）并自由拼装解耦的 **`Harness × Model × Skill × Scoped MCP`** 组合直接发起 `Run`/`Step`；
+     - 直接对单个执行器（Codex / DSH / Claude / 吸纳进来的 ARTEX 等）直连干活，随时暂停、热切、手动编辑黑板或覆盖门禁；
+     - 仍强制经过 Stage 0 死规则底线与 `lens` 留痕，并享受统一 Sentinel 代理与 MCP Gateway。
+
+### 4.2 下层直操上行感知机制（Human Direct-Drive Echo · 杜绝意图割裂）
+
+为了确保你在重工作模式直接干预下层执行器后，编排层主脑与上层各个常驻 Envoy（秘书 / 项目经理 / 架构师 / 老师）**不会与你的真实意图割裂、也不会用过时计划覆写你的手改结果**，建立强制性的**单一事件脊柱回流机制**：
+
+1. **所有下层直操强制写事件与最高权威黑板条目**：Web 驾驶舱 / CLI 中的任何人工直操（手动派发/取消/热切 `Step`、手动改目标、手动批准/驳回、手动修改黑板），均向 `scheduler_events` 写入一等事件 `human.direct_action`，并在所属 `Matter` 的黑板追加一条 **`kind = 'human_override'`（Tier-1 最高权威、不可截断）** 的不可变条目；
+2. **工作树人工手改自动感知（`human.worktree_delta`）**：哪怕你在终端/IDE 里绕过驾驶舱直接手改了受管 Worktree 文件，内核在为该 `Matter` 派发下一个 `Step` 前，会执行 10ms 级 `git status / diff --stat` 与上一 `checkpoint_seq` 对比，自动把你的手改摘要登记为 `human.worktree_delta` 黑板条目并刷新基线，**严禁 AI 盲目覆写人工改动**；
+3. **编排主脑与参谋层即时对齐**：活跃的 `Supervisor` / `Planner` 与任意常驻 `Envoy` 在下一轮 `OnEvent` 或对话唤醒时，其 `ContextPack` 顶部（Tier-1）必然携带最新的 `human_override` 与 `human.worktree_delta` 列表，自动围绕你的最新直操重新对齐计划与状态认知。
+
+### 4.3 Stage 0：0-LLM 确定性策略下限引擎（Policy Floor）
+
+在**任何 LLM 被调用之前**（无论参谋层对话还是重工作直操），Go 内核纯代码根据输入元信息计算出不可变结构体 `PolicyFloor`：
 
 ```go
 type PolicyFloor struct {
@@ -210,14 +234,7 @@ type PolicyFloor struct {
 2. `event.kind == "system.fault.fatal"` → 直接路由至 **L1 无 LLM 反射弧**（确定性重启/回滚保险丝，不唤醒任何 LLM）；
 3. `scopes` 命中受保护路径（`AyinLink` / `packages/axis` / `ops/scripts/check_repo.py` / `ops/ayin-forge` / `docs/specs`）→ 强制锁定 `MinGovernance = "ring0_protected"` + `MandatoryAuditor = "orthogonal_llm"`；
 4. **单调防降级不变量（Monotonicity Invariant）**：后续任何前台 Envoy 派生子 `Run` 或编排策略切换，内核均校验 `child.Policy >= parent.PolicyFloor` 且 `child.AllowedTools ⊆ parent.AllowedTools`（或显式升级治理档位后经内核授与的受限写权）。**任何模型永远无权把硬规则锁定的治理级别降级。**
-
-### Stage 1：默认只读轻量前台与结构性升格
-
-- 常规主人请求过 Stage 0 后，**不走额外分类小模型**，直接交由 `default_envoy` 在 **`InProcessThinRunner`**（`single_agent` + `l0_auto`）中接手；
-- **权责物理切分**：前台 Envoy 的默认短期 Token **只包含只读工具**（查日历、查记忆、读文件、查系统状态）+ 一个调度原语 `axis.spawn_run`；**它物理上没有写文件、改代码、发外网或动宿主机的工具**；
-- **升格路径（双向触发）**：
-  1. **主动升格**：前台查清现场后，需要改代码/多模块施工/智囊团讨论时，显式调用 `axis.spawn_run(strategy="supervisor_dag", scopes=[...], goal=...)` 由内核校验后派生子 `Run`；
-  2. **内核强制升格**：任意子 `Run` 的同一 `Step` 连续失败 **2 次** → 内核自动将模型从默认主力（如 `gpt-6.2-sol`）升格为高推理审计模型（如 `gpt-6.2-astra`）或自动挂载正交审计子 `Run`；命中 L2 工具 → 暂停执行并向原 `Thread` 推送一键审批卡。
+5. **内核自动升格**：同一 `Step` 连续失败 **2 次** → 自动升格模型（如 `gpt-6.2-sol → gpt-6.2-astra`）或挂载正交审计子 `Run`；命中 L2 工具 → 暂停执行并向原 `Thread` 推送一键审批卡。
 
 ---
 
@@ -233,7 +250,7 @@ type PolicyFloor struct {
 | **P3** | `30` | `ayin-chronos` 定时主动事务（日报、同步巡检） | 受并发上限约束 |
 | **P4** | `40` | 后台整理、前沿研究雷达、非紧急自进化演练 | 仅在宿主机空闲且内存/Swap 安全水位内启动 |
 
-*(防饥饿保护：P2/P3 任务在队列等待超过 10 分钟，有效调度权重每 5 分钟上浮 1 级，最高不超过 P1。)*
+*(防饥饿保护：P2/P3 任务在队列等待超过 10 分钟，有效调度权重每 5 分钟上浮 1 级，最高不超过 P1。**P4 后台压力准入（可配置）**：不再静态一刀切 `4 GiB`，仅当 Linux PSI 内存压力显著升高（`/proc/pressure/memory` `some avg10 > 20%`）或 `MemAvailable < 2 GiB` 时限流；磁盘仅对大对象写入类 P4 任务在 `/` 达到 `85%` 硬告警线时暂停。)*
 
 ### 5.2 四类硬资源租约（`resource_locks`）
 
@@ -294,9 +311,9 @@ type DispatchEnvelope struct {
 
 ### 6.3 双物理执行器实现边界
 
-1. **`InProcessThinRunner`（轻活，1–3 秒）**：
+1. **`InProcessThinRunner`（轻活与交互直通）**：
    - 运行在 `ayinosd` 同进程 goroutine 内，直接以 `ScopedToken` 调用本机 Sentinel（OpenAI/Anthropic 兼容 HTTP）与本机 MCP Gateway（内存直调，零网络开销）；
-   - 硬限制：单次 `Step` 最多 `6` 轮工具调用、超时 `60s`，仅用于只读前台、智囊团发言与轻量摘要，**严禁执行任意本机 Shell 命令**。
+   - **三段式活性超时（取代静态 60s 一刀切）**：① **空闲/卡死超时**：连续 `120s` 无任何 token 输出或工具回执才判卡死（只要在推进就不杀）；② **单次工具调用超时**：常规读工具 `30s`、慢查询/外网检索 `90s`；③ **软提醒与硬预算顶**：累计达 `15` 轮工具或 `5` 分钟仍未收敛时向人类提示“继续 / 升级拆子 Run”，硬顶受 `budget_subcap` 与绝对上限 `15` 分钟约束。**严禁执行任意本机 Shell 命令**。
 2. **`SubprocessHarnessRunner`（重活，1–30 分钟）**：
    - 使用 `SysProcAttr{Setpgid: true}` 在独立进程组拉起 `codex` / `dsh` / `claude` / 确定性验证脚本；
    - 运行目录挂载于隔离临时沙箱或已持锁的 Git Worktree，动态生成只包含本机 `SentinelURL + MCPGatewayURL + ScopedToken` 与选中 `SkillRefs` 的隔离配置；
@@ -326,9 +343,7 @@ type DispatchEnvelope struct {
 
 ---
 
-## 9. 待你批注确认的 4 个细节点
+## 9. 首轮批注收敛状态
 
-1. **进程内轻循环（`InProcessThinRunner`）单步工具轮次与超时上限**：初定最多 `6` 轮工具调用 / `60s` 超时，超出提示升级派单；是否符合你对“轻对话秒回、重活不卡前台”的体感？
-2. **宿主机内存/Swap 准入水位**：调度器对 `P4` 后台任务（整理、研究雷达、非紧急自进化）默认在 `MemAvailable < 4 GiB` 或磁盘 `> 83%` 时自动暂停派发，是否合理？
-3. **单写协程 vs SQLite 短事务并发**：`axis.db` 明确采用单进程单写协程序列化（读走 WAL 并发只读连接池），你是否认可这一极简无锁并发模型？
-4. **命名确认**：主控守护进程二进制暂定名 `ayinosd`（命令客户端 `ayinos`），与带外维护工具 `ayin-forge` 物理区分；是否有更偏好的命名？
+- **已确认锁定**：① 主控二进制命名 `ayinosd`（CLI `ayinos`）；② 双轨入口（多常驻声明式 Envoy 交互层 + 重工作直操层 + 下层直操 `human.direct_action` / `human.worktree_delta` 上行回流感知）；③ 三段式活性超时模型；④ 压力驱动可配置 P4 准入水位；⑤ `axis.db` 单写协程 + WAL 并发只读模型。
+- **下一步**：待全部 5 篇 RFC 定稿后，统一交 GPT-6.2-Astra 做纯架构红队复审再正式标为 `Approved`。

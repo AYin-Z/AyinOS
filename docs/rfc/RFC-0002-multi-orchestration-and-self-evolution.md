@@ -1,6 +1,6 @@
 # RFC-0002：多编排并存内核、黑板数据面与闭环自进化架构
 
-- **状态**：`Draft`（Phase 1.5 详细架构设计冻结 · 待系统主人批注）
+- **状态**：`Revised Draft (v2)`（已吸收首轮批注：黑板定位图、Astra 周期性系统级事故复盘、人类直操 Tier-1 覆盖优先级、成功项每日进化日报与独立落盘）
 - **日期**：2026-12-08
 - **关联共识**：`Q5`（6 原语 + 5 策略并存嵌套 + `ayin-forge` 物理独立）、`Q6`（精炼摘要 + 不可变句柄黑板）、`Q10`（Ring-2/1 高自治灰度 + SLO 自主核验 + 人类可审计日志）、`Q11`（L0–L2/Ring-0 权限心流）、`Q13`（v0.2 极瘦切片）
 - **前置依赖**：[RFC-0001：宏观控制面、调度层与执行唤起协议](RFC-0001-control-plane-scheduler-and-dispatch.md)
@@ -72,11 +72,29 @@ Matter("重构 vessel 适配层") [budget: 50k, trust_zone: owner]
          └─ Join(all) → SpawnRun → Run#3 [reflection_debate] ← 异构 Astra 正交审计 + go test -race 终审
 ```
 
-- **取消与预算级联铁律**：父 `Run` 被人类取消或 `Matter` 预算耗尽时，内核沿 `parent_run_id` 树**自顶向下递归取消所有子 `Run`、毫秒级吊销全部子 `ScopedToken` 并向全部活跃子进程组发终止信号**。
+- **取消与预算级联铁律（防失控僵尸子孙）**：父 `Run` 被人类取消或 `Matter` 预算耗尽时，内核沿 `parent_run_id` 树**自顶向下递归取消所有子 `Run`、毫秒级吊销全部子 `ScopedToken` 并向全部活跃子进程组发终止信号**——避免父任务已停但底下并行子 Agent 继续在后台烧 Token、写文件或推卡片。
 
 ---
 
 ## 4. 数据面黑板协议（Q6）
+
+### 4.0 黑板在系统架构中的精确位置
+
+黑板不是独立新服务，而是**横在控制面（`axis.db`）与数据面（`strata`/CAS/Worktree）之间的共享索引公告栏**，按 `matter_id` 分区：
+
+```text
+   [人类直操 / 编排主脑 / 子 Worker A & B / 常驻 Envoy / Astra 审计]
+              │                                       ▲
+  写摘要+指针(<=800字)                     按需读原文 blackboard.read(ref_id)
+              ▼                                       │
+  ┌──────────────────────────────────────────────────────────┐
+  │ ★ 黑板索引表 axis.db: blackboard_entries (按 Matter 分区) │
+  │   RefID | kind(含 human_override) | 摘要 | URI + SHA-256  │
+  └────────────────────────────┬─────────────────────────────┘
+                               │ 指向真实数据实体（不进控制消息总线）
+                               ▼
+  [数据本体：strata.db / CAS 原件仓 / Git Worktree Diff / 日志文件]
+```
 
 ### 4.1 `blackboard_entries` 数据结构
 
@@ -86,7 +104,7 @@ CREATE TABLE blackboard_entries (
     matter_id       TEXT NOT NULL REFERENCES matters(id),
     producer_run_id TEXT NOT NULL REFERENCES runs(id),
     producer_step   TEXT NOT NULL DEFAULT '',
-    kind            TEXT NOT NULL,                 -- 'summary' | 'artifact' | 'diff' | 'gate_receipt' | 'audit_finding' | 'evolution_log'
+    kind            TEXT NOT NULL,                 -- 'human_override' | 'human_worktree_delta' | 'summary' | 'artifact' | 'diff' | 'gate_receipt' | 'audit_finding' | 'evolution_log'
     summary         TEXT NOT NULL,                 -- 硬约束 <= 800 字符（UTF-8 rune），写入前过脱敏扫描
     content_uri     TEXT NOT NULL DEFAULT '',      -- 'strata://...' | 'cas://sha256/...' | 'git://<repo>@<sha>' | 'file://...'
     content_sha256  TEXT NOT NULL DEFAULT '',
@@ -100,7 +118,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 ### 4.2 0-LLM 确定性 Context Pack 组装算法
 
 调度层构造 `DispatchEnvelope.ContextPack` 时，严格按 **4 档优先级与 Token 硬上限**确定性拼装（零 LLM 摘要调用）：
-1. **Tier 1（必含，不可截断）**：本次 `Step` 的精确目标、作用域白名单 `scopes`、硬验收标准与不可违背红线；
+1. **Tier 1（最高权威，不可截断）**：① 本次 `Step` 的精确目标、作用域白名单 `scopes`、硬验收标准与不可违背红线；② **本 `Matter` 最新的 `human_override` 与 `human_worktree_delta` 条目**（确保编排主脑与所有常驻 Envoy 100% 感知你在下层的直接操作，绝不意图割裂或覆写人工改动）；
 2. **Tier 2（必含，高优先）**：直接上游依赖 `Step/Run` 产出的 `summary`（每条 `≤ 800` 字）及最新失败门禁的精简报错尾部；
 3. **Tier 3（句柄索引）**：本 `Matter` 下其余可用黑板条目的紧凑索引表（仅含 `ref_id | kind | 1 行标题 | content_sha256`）；
 4. **Tier 4（按需拉原文）**：下游子 Agent 如需查阅某份完整报告、大文件或日志，通过统一本机 MCP Gateway 调用只读工具 `blackboard.read(ref_id, offset, limit)`；Gateway 强制核验 `Token.MatterID == entry.matter_id` 与 `Token.TrustZone` 边界。
@@ -108,6 +126,8 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 ---
 
 ## 5. 受控闭环自进化架构（RSI · Q10 & Q11）
+
+> **成熟工程借鉴与诚实边界**：本节组合了三类已验证实践——① 渐进灰度 + 指标对比 + 自动回滚借鉴云原生 **Flagger / Argo Rollouts / Netflix Kayenta**；② 不可篡改考卷与防作弊吸收 **Sakana AI Darwin Gödel Machine (DGM)** 与 **SWE-bench / Inspect AI** 实证教训；③ 流动民主路由借鉴 **RouteLLM / 多臂老虎机（滑动平均限幅 + 探索下限）**。因“全栈代码级闭环自进化”在业界仍属深水区，v0.2 先在零二进制风险的 **Ring-2** 跑通闭环验证，跑稳后再放开 Ring-1 自动灰度。
 
 ### 5.1 三环可变边界与放行矩阵
 
@@ -163,24 +183,31 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
    - `target_slo` 未达标或护栏失败 → 裁决 **`ROLLED_BACK`**（自动还原至 `rollback_target_rev`，写入失败教训防同类提案死循环重试）；
    - `sample_size < min_sample_size` → 裁决 **`INCONCLUSIVE`**（按保守策略自动回退，记录“样本不足，留待后续合并复测”）。
 
-### 5.4 强制人类可审计日志（Evolution Audit Log）
+### 5.4 强制人类可审计日志（Evolution Audit Log · 已按批注锁定策略）
 
-**铁律**：每一次自进化（无论 Ring-2/1/0，无论最终 `PROMOTED` / `ROLLED_BACK` / `INCONCLUSIVE`），除写入 `lens.db` 结构化遥测外，**必须自动生成一份人类可读的 Markdown 审计记录**（落盘 `docs/rfc/evolution-log/EVO-*.md` 或本地归档 + 通过飞书/Web 推送精简卡片），固定包含 6 个区块：
-1. **触发溯源**：是哪批 `trace_id` 报错、人工救火记录或研究雷达简报触发了本次进化；
-2. **改动清单**：环级、涉及文件/Skill/路由权重的精确版本 Diff 与候选 SHA；
-3. **正交审计与确定性门禁回执**：最高法院门禁命令退出码 + 正交审计角色发现与处置；
-4. **量化对照表**：`考前基线 vs 灰度实测 vs 目标 SLO` 精确数字；
-5. **系统自主裁决结论**：`PROMOTED / ROLLED_BACK / INCONCLUSIVE` 及确定性判定依据；
-6. **一键覆盖操作**：给人类保留的**一键回滚（针对已自动生效项）**或**一键批准/驳回（针对 Ring-0 候选）**按钮与精确版本号。
+**铁律**：每一次自进化（无论 Ring-2/1/0，无论最终 `PROMOTED` / `ROLLED_BACK` / `INCONCLUSIVE`），除写入 `lens.db` 结构化遥测外，**必须自动生成一份人类可读的 Markdown 审计记录**，按已确认规则落盘与推送：
+- **存盘策略**：详细日志统一落盘至独立运行目录 `/srv/data/ayinos/evolution-logs/EVO-*.md`（不污染代码仓 Git 历史）；仅重大 Ring-0 / 架构级 RFC 归档进本仓 `docs/rfc/`；
+- **推送策略（静默防打扰）**：仅**失败回滚（`ROLLED_BACK`）**与 **Ring-0 人工审批**实时推送飞书/Web 提醒卡片；**成功生效项（`PROMOTED`）汇总成每日一份《进化审计日报》**（均带一键回滚按钮）。
+- **固定 6 区块结构**：① 触发痛点与 `trace_id` 证据；② 环级、精确文件 Diff 与版本号；③ 确定性门禁回执与正交审计结论；④ 考前基线 vs 灰度实测 vs 目标 SLO 量化对照表；⑤ 系统自主裁决结论与判定依据；⑥ 一键回滚或一键批准/驳回入口。
 
 ---
 
-## 6. 主核 `ayinosd` ↔ 物理独立带外 `ayin-forge` 的投递与救援契约
+## 6. 主核 `ayinosd` ↔ 带外 `ayin-forge` 投递、救援与周期性事故复盘
 
-- **物理边界**：`ayin-forge` 维持独立 Python/Go 运行进程与独立 `.local-state/forge.db`（或未来 `/srv/data/ayinos-oob/forge.db`），绝不与 `ayinosd` 共用进程内存与 `axis.db`；
-- **单向投递协议**：当 `ayinosd` 决定启动一次 Ring-1 / Ring-0 代码自进化 `Matter` 时，仅通过受限单向接口向 `ayin-forge` 提交一份标准目标包（`goal_id`, `evolution_contract`, `scopes`, `gate_id`, `rollback_target_rev`）；
-- **状态回流**：`ayin-forge` 在隔离 Worktree 完成施工、正交审计、确定性门禁与灰度发布后，将 `candidate_sha`、`gate_receipt` 与人类审计日志句柄回传给 `ayinosd` 的 `scheduler_events` 推进 `Matter` 进入观察窗；
-- **带外救援**：当 `ayinosd` 因自身缺陷崩溃或连续健康探针失败时，独立守护的 L1 Watchdog 直接回滚 `ayinosd` 至上一个已验版本，并将崩溃 `trace_id` 直接投递给独立存活的 `ayin-forge` 发起诊断修复，不依赖主核在线。
+### 6.1 单向投递与带外救援
+- **物理边界**：`ayin-forge` 维持独立进程与独立 `forge.db`（未来 `/srv/data/ayinos-oob/forge.db`），绝不与 `ayinosd` 共用进程内存与 `axis.db`；
+- **单向投递协议**：`ayinosd` 启动 Ring-1 / Ring-0 代码自进化 `Matter` 时，仅通过受限单向接口向 `ayin-forge` 提交标准目标包（`goal_id`, `evolution_contract`, `scopes`, `gate_id`, `rollback_target_rev`）；`ayin-forge` 施工验收后回传 `candidate_sha`、`gate_receipt` 与审计日志句柄；
+- **带外 L1 救援**：主核 `ayinosd` 崩溃或健康探针连续失败时，独立 L1 Watchdog 秒级回滚主核至上一个已验版本，并将崩溃 `trace_id` 直接投递给独立存活的 `ayin-forge` 发起诊断修复。
+
+### 6.2 周期性系统级事故复盘（Systemic Postmortem by Astra · 批注新增）
+
+为防止 L1 止血与 `ayin-forge` 单点修补只治标不治本（演变为不断叠创可贴、重蹈旧 `hermes-agent` 229 个脏补丁覆辙），在三速自愈之上设立**系统级高阶事故复盘循环**：
+- **触发条件（满足任一即由 `ayin-chronos` 创建 `system.evolution` 高阶复盘 `Matter`）**：
+  1. **周期节律**：每周或每两周固定触发一次全盘复盘；
+  2. **反复止血告警**：同一模块或同类错误在 7 天内发生 `≥ 3` 次 L1 回滚或 `ayin-forge` 单点补丁；
+  3. **自进化连续受挫**：累计出现 `≥ 5` 次 `ROLLED_BACK` 自进化失败。
+- **执行机制**：强制由高推理异构审计模型（默认 `gpt-6.2-astra`）以**只读全局视角**通读本周期 `lens.db` 全部故障 Trace、自动回滚记录、`ayin-forge` 补丁 Diff 与人类人工救火介入记录；
+- **交付产物**：**禁止产出新的局部创可贴补丁**，必须抽象出高阶根因（例如接口契约缺陷、状态机死角、上游耦合漂移、资源建模不足），产出结构化**《阶段性事故复盘与架构重构 RFC》**直接进入你的批注队列，推动系统性治本重构。
 
 ---
 
@@ -195,9 +222,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 
 ---
 
-## 8. 待你批注确认的 4 个细节点
+## 8. 首轮批注收敛状态
 
-1. **黑板结构化摘要硬上限**：初定每条黑板条目内联摘要上限 `800` 字符（原文全部放数据面靠 `blackboard.read` 按需拉取），这个颗粒度是否合适？
-2. **嵌套深度与防死循环硬顶**：初定 `SpawnRun` 最大嵌套深度 `4` 层、`reflection_debate` 最多 `3` 轮、`envoy_group` 默认最多 `6` 轮；是否有调整偏好？
-3. **人类可审计日志的推送频率**：Ring-2/Ring-1 自动灰度生效时，你是希望**每次进化实时发一条极简飞书/Web 卡片（带一键撤销）**，还是**仅失败回滚/Ring-0 审批实时推送，成功项按每日一份进化日报汇总**？
-4. **进化审计日志存盘位置**：详细人类审计日志存独立运行数据目录（如 `/srv/data/ayinos/evolution-logs/`，不污染代码仓 Git 提交历史），仅重大 Ring-0/架构级 RFC 归档进本仓 `docs/rfc/`，你是否认可？
+- **已确认锁定**：① 黑板位于控制面与数据面之间（索引表 `≤800` 字摘要 + 数据本体按需拉取），`human_override` / `human_worktree_delta` 置 Tier-1 最高权威；② 嵌套与轮次顶（`4` 层 / 辩论 `3` 轮 / 智囊团 `6` 轮）；③ 仅失败回滚与 Ring-0 审批实时推送，成功项汇总为每日进化日报；④ 详细日志独立落盘 `/srv/data/ayinos/evolution-logs/` 不污染 Git；⑤ 新增 Astra 周期性系统级事故复盘抽象高阶根因。
+- **下一步**：待全部 5 篇 RFC 定稿后，统一交 GPT-6.2-Astra 做纯架构红队复审再正式标为 `Approved`。

@@ -6,7 +6,8 @@
 
 ### 2026-12-08
 
-- **`2026-12-08 09:27:04 +08:00`**：正式进入 `Phase 1.5 · 详细架构设计冻结`——完成覆盖调度层、多编排并存、五层解耦、双轨热切、MCP×A2A、闭环自进化与 `AyinLink` Ring-0 边界的 13 项根决策对齐（`Q1–Q13`），起草并登记首批两篇详细架构 RFC 草案：[RFC-0001](docs/rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)（宏观控制面 `ayinosd`、五层对象 DDL、入口分发器、4 类租约与 `DispatchEnvelope/Lease` 协议）与 [RFC-0002](docs/rfc/RFC-0002-multi-orchestration-and-self-evolution.md)（6 原语执行内核、5 种编排并存嵌套、黑板数据面、Ring-0/1/2 闭环自进化 SLO 自主裁决与人类可审计日志、带外 `ayin-forge` 投递契约），同步更新 [docs/rfc/README.md](docs/rfc/README.md) 与 [docs/project/status.md](docs/project/status.md)。
+- **`2026-12-08 10:04:33 +08:00`**：吸收用户对 `RFC-0001`/`RFC-0002` 的首轮批注与 ARTEX 纳新实战压测——① 升级 [RFC-0001](docs/rfc/RFC-0001-control-plane-scheduler-and-dispatch.md) 至 v2（确立“多常驻 Envoy 参谋层 + 重工作直操层”双轨共脊交互、强制下层直操 `human.direct_action` / `human.worktree_delta` 上行回流防意图割裂、三段式活性超时与 PSI 动态压力水位）；② 升级 [RFC-0002](docs/rfc/RFC-0002-multi-orchestration-and-self-evolution.md) 至 v2（补齐黑板架构位置图与 Tier-1 人类直操覆盖、新增 Astra 周期性系统级事故复盘机制、锁定失败实时推/成功每日进化日报与独立落盘）；③ 起草 [RFC-0003](docs/rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（五层正交解耦、Sentinel + 统一本机 MCP Gateway + 单源 Skill/Envoy 物化、双轨热切状态机，及外部功能性 Agent 双向桥接与供应链纳新/二开 4 步管线）。
+- **`2026-12-08 09:27:04 +08:00`**（`e27bea7`）：正式进入 `Phase 1.5 · 详细架构设计冻结`——完成覆盖调度层、多编排并存、五层解耦、双轨热切、MCP×A2A、闭环自进化与 `AyinLink` Ring-0 边界的 13 项根决策对齐（`Q1–Q13`），起草并登记首批两篇详细架构 RFC 草案：[RFC-0001](docs/rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)（宏观控制面 `ayinosd`、五层对象 DDL、入口分发器、4 类租约与 `DispatchEnvelope/Lease` 协议）与 [RFC-0002](docs/rfc/RFC-0002-multi-orchestration-and-self-evolution.md)（6 原语执行内核、5 种编排并存嵌套、黑板数据面、Ring-0/1/2 闭环自进化 SLO 自主裁决与人类可审计日志、带外 `ayin-forge` 投递契约），同步更新 [docs/rfc/README.md](docs/rfc/README.md) 与 [docs/project/status.md](docs/project/status.md)。
 
 ### 2026-12-07
 

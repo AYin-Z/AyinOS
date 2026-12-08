@@ -12,8 +12,8 @@
 
 | 编号 | 文档 | 状态 | 核心覆盖范围 |
 |---|---|---|---|
-| **RFC-0001** | [RFC-0001-control-plane-scheduler-and-dispatch.md](RFC-0001-control-plane-scheduler-and-dispatch.md) | `Draft` | 宏观控制面 `ayinosd`、五层对象 DDL（`Thread/Matter/Run/Step/Action`）、入口分发器、4 类资源租约与 `DispatchEnvelope/Lease` 唤起协议 |
-| **RFC-0002** | [RFC-0002-multi-orchestration-and-self-evolution.md](RFC-0002-multi-orchestration-and-self-evolution.md) | `Draft` | 6 原语执行内核、5 种可插拔编排策略共存与嵌套、黑板数据面、Ring-0/1/2 闭环自进化（SLO 自主核验 + 人类可审计日志）与带外 `ayin-forge` 契约 |
-| **RFC-0003** | *(待起草)* | `Planned` | 五层正交解耦（Sentinel / 统一本机 MCP Gateway / 单源声明式 Skill / Plugin 边界）、双轨热切状态机与横向 A2A 契约 |
+| **RFC-0001** | [RFC-0001-control-plane-scheduler-and-dispatch.md](RFC-0001-control-plane-scheduler-and-dispatch.md) | `Revised Draft (v2)` | 宏观控制面 `ayinosd`、五层对象 DDL、双轨入口（多常驻 Envoy 层 + 重工作直操 + 上行回流感知）、活性超时与 `DispatchEnvelope/Lease` 协议 |
+| **RFC-0002** | [RFC-0002-multi-orchestration-and-self-evolution.md](RFC-0002-multi-orchestration-and-self-evolution.md) | `Revised Draft (v2)` | 6 原语执行内核、5 种可插拔策略共存嵌套、黑板定位与 Tier-1 人类覆盖、Ring-0/1/2 闭环自进化（SLO 裁决 + 进化日报）与 Astra 周期性事故复盘 |
+| **RFC-0003** | [RFC-0003-five-layer-decoupling-handoff-and-onboarding.md](RFC-0003-five-layer-decoupling-handoff-and-onboarding.md) | `Draft` | 五层正交解耦（Sentinel / 统一本机 MCP Gateway / 单源声明式 Skill & Envoy / Plugin 硬切割 / 薄 Adapter）、双轨热切状态机与外部 Agent（如 ARTEX）双向桥接及纳新二开管线 |
 | **RFC-0004** | *(待起草)* | `Planned` | `AyinLink`（Ring-0）向上确定性契约（`status --json` / 抗 1180 MTU 的 R10）、双 Windows 施工顺序与 `Hermesrelay → ayin-node` 演进边界 |
 | **RFC-0005** | *(待起草)* | `Planned` | 飞书长连接/CardKit + Authelia 极简 Web 控制台、四档权限心流协议（含恢复 `ayin-forge` 侧边栏一键批准）与 v0.2 验收标准 |
