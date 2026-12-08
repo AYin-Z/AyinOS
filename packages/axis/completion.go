@@ -14,6 +14,7 @@ CREATE TRIGGER IF NOT EXISTS bump_version AFTER UPDATE OF state ON tasks WHEN ne
 CREATE TABLE IF NOT EXISTS commands(key TEXT PRIMARY KEY,owner TEXT NOT NULL,payload TEXT NOT NULL,task TEXT NOT NULL REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS session_actions(action TEXT PRIMARY KEY REFERENCES actions(id),session TEXT NOT NULL REFERENCES sessions(id),executor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_actions(action TEXT PRIMARY KEY REFERENCES actions(id), run TEXT NOT NULL REFERENCES runs(id));
+` + actionRunSchema + `
 CREATE TABLE IF NOT EXISTS action_versions(action TEXT PRIMARY KEY REFERENCES actions(id), revision INTEGER NOT NULL);
 INSERT OR IGNORE INTO action_versions SELECT id,1 FROM actions;
 CREATE TRIGGER IF NOT EXISTS register_action_version AFTER INSERT ON actions BEGIN

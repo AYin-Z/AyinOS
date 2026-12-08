@@ -124,7 +124,7 @@ func scan(row interface{ Scan(...any) error }) (Action, error) {
 }
 
 const columns = `id,business_key,hash,principal,actor_type,source,authorization,epoch,amount,policy,level,decision,state,receipt`
-const readColumns = columns + `,coalesce((select run from run_actions where action=actions.id),''),coalesce((select session from session_actions where action=actions.id),''),coalesce((select executor from session_actions where action=actions.id),''),(select revision from action_versions where action=actions.id)`
+const readColumns = columns + `,coalesce((select run from action_run_bindings where action=actions.id),''),coalesce((select session from session_actions where action=actions.id),''),coalesce((select executor from session_actions where action=actions.id),''),(select revision from action_versions where action=actions.id)`
 
 func (l *Ledger) Get(ctx context.Context, key string) (Action, error) {
 	return scan(l.db.QueryRowContext(ctx, `SELECT `+readColumns+` FROM actions WHERE business_key=?`, key))
@@ -200,7 +200,11 @@ func (l *Ledger) prepare(ctx context.Context, a Action, binding ReferenceBinding
 			return Action{}, err
 		}
 		if n != 1 {
-			return Action{}, ErrTransition
+			err = changed(tx.ExecContext(ctx, `INSERT INTO orchestration_actions(action,run) SELECT ?,r.id FROM v2_runs r
+ WHERE r.id=? AND r.state='running' AND r.writer_epoch=? AND NOT EXISTS(SELECT 1 FROM runs WHERE id=r.id)`, a.ID, a.Run, a.Epoch))
+			if err != nil {
+				return Action{}, err
+			}
 		}
 	}
 	if a.Session != "" || a.Executor != "" {
@@ -218,7 +222,7 @@ func (l *Ledger) prepare(ctx context.Context, a Action, binding ReferenceBinding
 	}
 	if binding.QueryActionID != "" {
 		res, err := tx.ExecContext(ctx, `INSERT INTO action_references(action,query_action,digest)
- SELECT ?,a.id,? FROM actions a JOIN run_actions ra ON ra.action=a.id
+ SELECT ?,a.id,? FROM actions a JOIN action_run_bindings ra ON ra.action=a.id
  WHERE a.id=? AND ra.run=? AND a.state='confirmed' AND a.receipt!='' AND a.level='L1' AND a.authorization='local-search'`,
 			a.ID, binding.Digest, binding.QueryActionID, a.Run)
 		if err != nil {

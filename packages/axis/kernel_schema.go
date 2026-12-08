@@ -21,6 +21,9 @@ func migrateAxis(db *sql.DB) error {
 		return fmt.Errorf("unsupported axis schema version %d", version)
 	}
 	if version == 3 {
+		if _, err = tx.Exec(orchestrationSchema); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
 	if version < 2 {
@@ -29,6 +32,9 @@ func migrateAxis(db *sql.DB) error {
 		}
 	}
 	if _, err = tx.Exec(`CREATE TABLE run_writers(run_id TEXT PRIMARY KEY REFERENCES v2_runs(id), principal TEXT NOT NULL CHECK(principal!=''), lease_id TEXT NOT NULL REFERENCES leases(id)) STRICT`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(orchestrationSchema); err != nil {
 		return err
 	}
 	var violations int
@@ -167,4 +173,53 @@ END;
 CREATE TRIGGER legacy_run_update AFTER UPDATE OF state ON runs BEGIN
  UPDATE v2_runs SET state=(SELECT state FROM legacy_run_projection WHERE id=new.id),updated_at=CURRENT_TIMESTAMP WHERE id=new.id;
 END;
+`
+
+// Additive orchestration tables share the v3 ledger format with older clients.
+const actionRunSchema = `
+CREATE TABLE IF NOT EXISTS orchestration_actions(action TEXT PRIMARY KEY REFERENCES actions(id),run TEXT NOT NULL REFERENCES v2_runs(id)) STRICT;
+CREATE VIEW IF NOT EXISTS action_run_bindings AS
+ SELECT action,run FROM run_actions UNION ALL SELECT action,run FROM orchestration_actions;
+`
+
+const orchestrationSchema = actionRunSchema + `
+CREATE TABLE IF NOT EXISTS strategy_runs(
+ run TEXT PRIMARY KEY REFERENCES v2_runs(id), plan TEXT NOT NULL CHECK(json_valid(plan)),
+ ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 0 AND 3),
+ money INTEGER NOT NULL CHECK(money>=0), tokens INTEGER NOT NULL CHECK(tokens>=0)
+) STRICT;
+CREATE TABLE IF NOT EXISTS strategy_commands(
+ run TEXT NOT NULL REFERENCES strategy_runs(run), seq INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+ kind TEXT NOT NULL, args TEXT NOT NULL CHECK(json_valid(args)), lease TEXT REFERENCES leases(id),
+ PRIMARY KEY(run,seq,ordinal)
+) STRICT;
+CREATE TABLE IF NOT EXISTS strategy_events(
+ run TEXT NOT NULL REFERENCES strategy_runs(run), kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL,
+ PRIMARY KEY(run,kind,source)
+) STRICT;
+CREATE TABLE IF NOT EXISTS strategy_joins(
+ run TEXT PRIMARY KEY REFERENCES strategy_runs(run), join_id TEXT NOT NULL, members TEXT NOT NULL CHECK(json_valid(members)), needed INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS strategy_gates(
+ run TEXT PRIMARY KEY REFERENCES strategy_runs(run), gate TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS context_pack_inputs(
+ run TEXT NOT NULL REFERENCES v2_runs(id),step TEXT NOT NULL,pack_sha256 TEXT NOT NULL,refs TEXT NOT NULL CHECK(json_valid(refs)),
+ PRIMARY KEY(run,step,pack_sha256)
+) STRICT;
+CREATE TABLE IF NOT EXISTS run_cancellations(run TEXT PRIMARY KEY REFERENCES v2_runs(id),reason TEXT NOT NULL) STRICT;
+CREATE TRIGGER IF NOT EXISTS orchestration_action_dispatch BEFORE UPDATE OF state ON actions
+ WHEN new.state='dispatched' AND EXISTS(SELECT 1 FROM orchestration_actions a JOIN v2_runs r ON r.id=a.run
+ WHERE a.action=new.id AND (r.state!='running' OR r.writer_epoch!=new.epoch))
+ BEGIN SELECT RAISE(ABORT,'stale run action'); END;
+CREATE TABLE IF NOT EXISTS worktree_baselines(ref TEXT PRIMARY KEY REFERENCES blackboard_entries(ref_id), manifest TEXT NOT NULL CHECK(json_valid(manifest))) STRICT;
+CREATE TABLE IF NOT EXISTS blackboard_sequence(seq INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE REFERENCES blackboard_entries(ref_id)) STRICT;
+INSERT INTO blackboard_sequence(ref) SELECT b.ref_id FROM blackboard_entries b WHERE NOT EXISTS
+ (SELECT 1 FROM blackboard_sequence s WHERE s.ref=b.ref_id) ORDER BY julianday(b.created_at),b.created_at,b.ref_id;
+CREATE TRIGGER IF NOT EXISTS blackboard_sequence_insert AFTER INSERT ON blackboard_entries BEGIN
+ INSERT INTO blackboard_sequence(ref) VALUES(new.ref_id);
+END;
+CREATE TRIGGER IF NOT EXISTS strategy_taint_ceiling BEFORE UPDATE OF taint_egress_rank ON v2_runs
+ WHEN new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
+ BEGIN SELECT RAISE(ABORT,'run egress ceiling exceeded'); END;
 `

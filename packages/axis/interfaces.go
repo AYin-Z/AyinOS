@@ -22,6 +22,9 @@ type Command struct {
 	Arguments json.RawMessage
 }
 
+// OrchestrationStrategy callbacks are trusted pure functions of their arguments.
+// They run inside the single-writer transaction and must not perform I/O, call
+// back into Kernel, retain input slices, or consult a live clock.
 type OrchestrationStrategy interface {
 	Name() string
 	Init(StrategyReadView, RunInput) (json.RawMessage, []Command, error)

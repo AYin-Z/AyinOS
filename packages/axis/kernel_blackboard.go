@@ -31,6 +31,12 @@ func (k *Kernel) PublishDeclassified(ctx context.Context, actor Identity, entry 
 }
 
 func (k *Kernel) writeBlackboard(ctx context.Context, actor Identity, b BlackboardEntry, receipt string) error {
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
+	return k.submit(ctx, func(tx *sql.Tx) error { return k.writeBlackboardTx(ctx, tx, actor, b, receipt) })
+}
+
+func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identity, b BlackboardEntry, receipt string) error {
 	if !actor.valid() || !b.EgressRank.valid() {
 		return ErrAccessDenied
 	}
@@ -54,64 +60,61 @@ func (k *Kernel) writeBlackboard(ctx context.Context, actor Identity, b Blackboa
 			return ErrAccessDenied
 		}
 	}
-	k.delivery.Lock()
-	defer k.delivery.Unlock()
-	return k.submit(ctx, func(tx *sql.Tx) error {
-		var matterSpace string
-		var cap EgressRank
-		err := tx.QueryRowContext(ctx, `SELECT space_id,max_egress_rank FROM matters WHERE id=?`, b.MatterID).Scan(&matterSpace, &cap)
+
+	var matterSpace string
+	var cap EgressRank
+	err := tx.QueryRowContext(ctx, `SELECT space_id,max_egress_rank FROM matters WHERE id=?`, b.MatterID).Scan(&matterSpace, &cap)
+	if err != nil {
+		return err
+	}
+	if matterSpace != b.SpaceID {
+		return ErrAccessDenied
+	}
+	if b.ProducerRunID != "" {
+		if actor.id != "run:"+b.ProducerRunID && !(actor.human() && (b.Kind == "human_override" || b.Kind == "human_worktree_delta")) {
+			return ErrAccessDenied
+		}
+		var taint EgressRank
+		var mixed bool
+		err = tx.QueryRowContext(ctx, `SELECT taint_egress_rank,EXISTS(SELECT 1 FROM run_input_spaces WHERE run_id=r.id AND space_id!=?)
+			 FROM v2_runs r WHERE id=? AND matter_id=? AND state='running'`, b.SpaceID, b.ProducerRunID, b.MatterID).Scan(&taint, &mixed)
 		if err != nil {
 			return err
 		}
-		if matterSpace != b.SpaceID {
+		if mixed {
 			return ErrAccessDenied
 		}
-		if b.ProducerRunID != "" {
-			if actor.id != "run:"+b.ProducerRunID && !(actor.human() && (b.Kind == "human_override" || b.Kind == "human_worktree_delta")) {
-				return ErrAccessDenied
-			}
-			var taint EgressRank
-			var mixed bool
-			err = tx.QueryRowContext(ctx, `SELECT taint_egress_rank,EXISTS(SELECT 1 FROM run_input_spaces WHERE run_id=r.id AND space_id!=?)
-			 FROM v2_runs r WHERE id=? AND matter_id=? AND state='running'`, b.SpaceID, b.ProducerRunID, b.MatterID).Scan(&taint, &mixed)
-			if err != nil {
-				return err
-			}
-			if mixed {
-				return ErrAccessDenied
-			}
-			b.EgressRank = max(b.EgressRank, taint)
-		}
-		if err := validateBlackboardSources(ctx, tx, actor, &b, receipt != ""); err != nil {
+		b.EgressRank = max(b.EgressRank, taint)
+	}
+	if err := validateBlackboardSources(ctx, tx, actor, &b, receipt != ""); err != nil {
+		return err
+	}
+	if b.EgressRank > cap {
+		return ErrAccessDenied
+	}
+	if err := requireGrant(ctx, tx, GrantKey{actor.id, b.SpaceID, "write"}, b.EgressRank); err != nil {
+		return err
+	}
+	if b.ProducerRunID != "" {
+		if err := k.promote(ctx, tx, b.ProducerRunID, b.EgressRank); err != nil {
 			return err
 		}
-		if b.EgressRank > cap {
-			return ErrAccessDenied
-		}
-		if err := requireGrant(ctx, tx, GrantKey{actor.id, b.SpaceID, "write"}, b.EgressRank); err != nil {
-			return err
-		}
-		if b.ProducerRunID != "" {
-			if err := k.promote(ctx, tx, b.ProducerRunID, b.EgressRank); err != nil {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO blackboard_entries
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO blackboard_entries
 		 (ref_id,matter_id,producer_run_id,kind,space_id,egress_rank,summary,content_uri,content_sha256,supersedes_ref,created_at)
 		 VALUES(?,?,nullif(?,''),?,?,?,?,?,?,nullif(?,''),?)`, b.RefID, b.MatterID, b.ProducerRunID, b.Kind, b.SpaceID, b.EgressRank,
-			b.Summary, b.ContentURI, b.ContentSHA256, b.SupersedesRef, k.timestamp())
-		if err != nil {
-			return err
-		}
-		if receipt != "" {
-			for _, ref := range b.SourceRefs {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO declassification_sources VALUES(?,?,?,?)`, b.RefID, ref, actor.id, receipt); err != nil {
-					return err
-				}
+		b.Summary, b.ContentURI, b.ContentSHA256, b.SupersedesRef, k.timestamp())
+	if err != nil {
+		return err
+	}
+	if receipt != "" {
+		for _, ref := range b.SourceRefs {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO declassification_sources VALUES(?,?,?,?)`, b.RefID, ref, actor.id, receipt); err != nil {
+				return err
 			}
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func validateBlackboardSources(ctx context.Context, tx *sql.Tx, actor Identity, b *BlackboardEntry, declassifying bool) error {
