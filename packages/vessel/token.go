@@ -1,0 +1,139 @@
+package vessel
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"maps"
+	"sync"
+	"time"
+)
+
+var errUnauthorized = errors.New("step authorization is no longer valid")
+
+// GrantEpochProvider holds the Axis grant-change fence until visit returns.
+// The epoch is the live committed value. Lookup failures must skip visit.
+type GrantEpochProvider interface {
+	WithGrantEpoch(context.Context, func(int64) error) error
+}
+
+type TokenScope struct {
+	Subject, MatterID, RunID, StepID string
+	DestClearance                    EgressRank
+	AllowedSpaces                    map[string]EgressRank
+	AllowedTools                     map[string]struct{}
+	GrantEpoch                       int64
+	ExpiresAt                        time.Time
+}
+
+func (s TokenScope) clone() TokenScope {
+	s.AllowedSpaces = maps.Clone(s.AllowedSpaces)
+	s.AllowedTools = maps.Clone(s.AllowedTools)
+	return s
+}
+
+type ScopedToken struct {
+	JTI string
+	TokenScope
+}
+
+type tokenEntry struct {
+	scope    TokenScope
+	delivery sync.RWMutex
+	revoked  bool
+}
+
+type TokenRegistry struct {
+	mu      sync.Mutex
+	entries map[string]*tokenEntry
+	epochs  GrantEpochProvider
+}
+
+func NewTokenRegistry(epochs GrantEpochProvider) *TokenRegistry {
+	return &TokenRegistry{epochs: epochs, entries: make(map[string]*tokenEntry)}
+}
+
+func (r *TokenRegistry) Issue(scope TokenScope) (ScopedToken, error) {
+	if r.epochs == nil || scope.Subject == "" || scope.MatterID == "" || scope.RunID == "" || scope.StepID == "" ||
+		!scope.DestClearance.valid() || scope.GrantEpoch < 0 || !time.Now().Before(scope.ExpiresAt) {
+		return ScopedToken{}, errUnauthorized
+	}
+	for space, cap := range scope.AllowedSpaces {
+		if space == "" || !cap.valid() {
+			return ScopedToken{}, errUnauthorized
+		}
+	}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return ScopedToken{}, err
+	}
+	jti := base64.RawURLEncoding.EncodeToString(key[:])
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	for id, e := range r.entries {
+		if !now.Before(e.scope.ExpiresAt) {
+			delete(r.entries, id)
+		}
+	}
+	r.entries[jti] = &tokenEntry{scope: scope.clone()}
+	return ScopedToken{jti, scope.clone()}, nil
+}
+
+func (r *TokenRegistry) entry(jti string) *tokenEntry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.entries[jti]
+}
+
+func (e *tokenEntry) revoke() {
+	e.delivery.Lock()
+	defer e.delivery.Unlock()
+	e.revoked = true
+}
+
+func (r *TokenRegistry) Revoke(jti string) {
+	r.mu.Lock()
+	e := r.entries[jti]
+	delete(r.entries, jti)
+	r.mu.Unlock()
+	if e != nil {
+		e.revoke()
+	}
+}
+
+func (r *TokenRegistry) RevokeByRun(runID string) {
+	var removed []*tokenEntry
+	r.mu.Lock()
+	for id, e := range r.entries {
+		if e.scope.RunID == runID {
+			delete(r.entries, id)
+			removed = append(removed, e)
+		}
+	}
+	r.mu.Unlock()
+	for _, e := range removed {
+		e.revoke()
+	}
+}
+
+// withScope never holds the registry lock during I/O. Tool execution takes
+// place between two visits, outside both the epoch and token delivery fences.
+func (r *TokenRegistry) withScope(ctx context.Context, jti string, visit func(TokenScope) error) error {
+	e := r.entry(jti)
+	if e == nil {
+		return errUnauthorized
+	}
+	return r.epochs.WithGrantEpoch(ctx, func(epoch int64) error {
+		e.delivery.RLock()
+		defer e.delivery.RUnlock()
+		if ctx.Err() != nil || e.revoked || epoch != e.scope.GrantEpoch || !time.Now().Before(e.scope.ExpiresAt) {
+			return errUnauthorized
+		}
+		if step, bound := ctx.Value(socketStepKey{}).(string); bound && e.scope.StepID != step {
+			return errUnauthorized
+		}
+		return visit(e.scope.clone())
+	})
+}
