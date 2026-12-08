@@ -68,13 +68,24 @@ var ErrConflict = errors.New("immutable event conflict")
 func (s *Store) Close() error { return s.db.Close() }
 func validTime(v string) bool { _, err := time.Parse(time.RFC3339Nano, v); return err == nil }
 func (s *Store) Put(ctx context.Context, e Envelope, text string) error {
-	if e.SchemaVersion != "1.0" || e.SpaceID == "" || !uuid7.MatchString(e.EventID) || !strings.HasPrefix(e.EventType, "env."+s.domain+".") || e.Source.Instance == "" || e.Source.Epoch < 0 || e.Source.Key == "" || e.Source.Version == "" || e.PrivacyTier == "" || e.Modality == "" || e.Blobs == nil || !validTime(e.OccurredAt) || !validTime(e.ReceivedAt) || !validTime(e.CommittedAt) || (e.Span != nil && (e.Span.Start == "" || e.Span.End == "")) {
+	if e.SchemaVersion != "1.0" || e.PrivacyTier == "" || !s.validEnvelope(e) {
 		return errors.New("invalid envelope")
 	}
 	body, err := json.Marshal(e)
 	if err != nil {
 		return err
 	}
+	return s.put(ctx, e, body, text, nil)
+}
+
+func (s *Store) validEnvelope(e Envelope) bool {
+	return e.SpaceID != "" && uuid7.MatchString(e.EventID) && strings.HasPrefix(e.EventType, "env."+s.domain+".") &&
+		e.Source.Instance != "" && e.Source.Epoch >= 0 && e.Source.Key != "" && e.Source.Version != "" &&
+		e.Modality != "" && e.Blobs != nil && validTime(e.OccurredAt) && validTime(e.ReceivedAt) && validTime(e.CommittedAt) &&
+		(e.Span == nil || e.Span.Start != "" && e.Span.End != "")
+}
+
+func (s *Store) put(ctx context.Context, e Envelope, body []byte, text string, v2 *EnvelopeV2) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -122,6 +133,12 @@ func (s *Store) Put(ctx context.Context, e Envelope, text string) error {
 	if err != nil {
 		return err
 	}
+	if v2 != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO event_meta(space,id,egress_rank,authority_rank,corrects_version)
+			VALUES (?,?,?,?,?)`, e.SpaceID, e.EventID, v2.EgressRank, v2.AuthorityRank, e.CorrectsVersion); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 func scan(row interface{ Scan(...any) error }) (Record, error) {
@@ -133,14 +150,19 @@ func scan(row interface{ Scan(...any) error }) (Record, error) {
 	}
 	return r, err
 }
+
+// Get looks up a legacy record by ID, retaining explicit reads of superseded
+// versions for provenance. Use QueryActive for current records of either version.
 func (s *Store) Get(ctx context.Context, space, id string) (Record, error) {
-	return scan(s.db.QueryRowContext(ctx, "SELECT body,text FROM events WHERE space=? AND id=?", space, id))
+	return scan(s.db.QueryRowContext(ctx, `SELECT e.body,e.text FROM events e WHERE e.space=? AND e.id=?`+
+		legacyEnvelope+notRevoked, space, id))
 }
 func (s *Store) Search(ctx context.Context, space, query string, limit int) ([]Record, error) {
 	if limit <= 0 {
 		return nil, errors.New("invalid limit")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.body,e.text FROM search f JOIN events e ON e.space=f.space AND e.id=f.id WHERE search MATCH ? AND e.space=? ORDER BY e.id LIMIT ?`, query, space, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT e.body,e.text FROM search f JOIN events e ON e.space=f.space AND e.id=f.id
+		WHERE search MATCH ? AND e.space=?`+legacyEnvelope+activeEvent+` ORDER BY e.id LIMIT ?`, query, space, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -155,8 +177,11 @@ func (s *Store) Search(ctx context.Context, space, query string, limit int) ([]R
 	}
 	return result, rows.Err()
 }
+
+// Versions lists the unrevoked legacy history of a source.
 func (s *Store) Versions(ctx context.Context, space, instance string, epoch int64, key string) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT body,text FROM events WHERE space=? AND instance=? AND epoch=? AND source_key=? ORDER BY version,id`, space, instance, epoch, key)
+	rows, err := s.db.QueryContext(ctx, `SELECT e.body,e.text FROM events e WHERE e.space=? AND e.instance=? AND e.epoch=? AND e.source_key=?`+
+		legacyEnvelope+notRevoked+` ORDER BY e.version,e.id`, space, instance, epoch, key)
 	if err != nil {
 		return nil, err
 	}

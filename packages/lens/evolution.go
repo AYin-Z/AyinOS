@@ -1,0 +1,201 @@
+package lens
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+)
+
+const evolutionSchema = `
+	CREATE TABLE IF NOT EXISTS step_signals(
+		signal_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, step_id TEXT NOT NULL,
+		context_bucket TEXT NOT NULL, model_route TEXT NOT NULL, proxy_signals_json TEXT,
+		rework_delay_sec INTEGER, rework_kind TEXT,
+		security_veto INTEGER NOT NULL CHECK(security_veto IN (0,1)), recorded_at TEXT NOT NULL,
+		step_signal_id TEXT,
+		CHECK((step_signal_id IS NULL AND proxy_signals_json IS NOT NULL AND rework_delay_sec IS NULL AND rework_kind IS NULL)
+			OR (step_signal_id IS NOT NULL AND proxy_signals_json IS NULL AND rework_delay_sec IS NOT NULL AND rework_delay_sec>=0 AND rework_kind IS NOT NULL)));
+	CREATE INDEX IF NOT EXISTS step_signals_bucket_time ON step_signals(context_bucket,recorded_at,signal_id);
+	CREATE TABLE IF NOT EXISTS evolution_lessons(
+		lesson_id TEXT PRIMARY KEY NOT NULL, hypothesis_hash TEXT NOT NULL UNIQUE, ring INTEGER NOT NULL,
+		verdict TEXT NOT NULL CHECK(verdict IN ('PROMOTED','ROLLED_BACK','INCONCLUSIVE','REJECTED')),
+		summary TEXT NOT NULL, cooldown_until TEXT, created_at TEXT NOT NULL);`
+
+// Fixed-width UTC timestamps keep SQLite range scans correct at subsecond precision.
+const evolutionTimestamp = "2006-01-02T15:04:05.000000000Z"
+
+// StepSignal is a raw proxy observation or a delayed rework observation. On
+// rework rows StepSignalID identifies the originating proxy observation, and a
+// non-nil ReworkDelaySec distinguishes a measured zero from absent feedback.
+type StepSignal struct {
+	SignalID         string
+	RunID            string
+	StepID           string
+	ContextBucket    string
+	ModelRoute       string
+	ProxySignalsJSON json.RawMessage
+	SecurityVeto     bool
+	RecordedAt       time.Time
+	StepSignalID     string
+	ReworkDelaySec   *int64
+	ReworkKind       string
+}
+
+type ReworkSignal struct {
+	SignalID       string
+	StepSignalID   string
+	ReworkDelaySec int64
+	ReworkKind     string
+	RecordedAt     time.Time
+}
+
+func validEvolutionTime(at time.Time) bool {
+	return !at.IsZero() && at.UTC().Year() >= 0 && at.UTC().Year() <= 9999
+}
+
+func (s *Store) RecordStepSignal(ctx context.Context, signal StepSignal) error {
+	proxy := string(signal.ProxySignalsJSON)
+	if signal.SignalID == "" || signal.RunID == "" || signal.StepID == "" || signal.ContextBucket == "" ||
+		signal.ModelRoute == "" || !strings.HasPrefix(strings.TrimSpace(proxy), "{") || !json.Valid(signal.ProxySignalsJSON) ||
+		signal.StepSignalID != "" || signal.ReworkDelaySec != nil || signal.ReworkKind != "" || !validEvolutionTime(signal.RecordedAt) {
+		return errors.New("invalid step signal")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO step_signals
+		(signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,security_veto,recorded_at)
+		VALUES (?,?,?,?,?,?,?,?)`, signal.SignalID, signal.RunID, signal.StepID, signal.ContextBucket, signal.ModelRoute,
+		proxy, signal.SecurityVeto, signal.RecordedAt.UTC().Format(evolutionTimestamp))
+	return err
+}
+
+// RecordReworkSignal appends a delayed observation using the bucket and route
+// recorded on the original step. Multiple rework observations can reference it.
+func (s *Store) RecordReworkSignal(ctx context.Context, signal ReworkSignal) error {
+	if signal.SignalID == "" || signal.StepSignalID == "" || signal.ReworkDelaySec < 0 ||
+		signal.ReworkKind == "" || !validEvolutionTime(signal.RecordedAt) {
+		return errors.New("invalid rework signal")
+	}
+	at := signal.RecordedAt.UTC().Format(evolutionTimestamp)
+	var id string
+	return s.db.QueryRowContext(ctx, `INSERT INTO step_signals
+		(signal_id,run_id,step_id,context_bucket,model_route,rework_delay_sec,rework_kind,security_veto,recorded_at,step_signal_id)
+		SELECT ?,run_id,step_id,context_bucket,model_route,?,?,0,?,signal_id FROM step_signals
+		WHERE signal_id=? AND step_signal_id IS NULL AND recorded_at<=? RETURNING signal_id`,
+		signal.SignalID, signal.ReworkDelaySec, signal.ReworkKind, at, signal.StepSignalID, at).Scan(&id)
+}
+
+// QueryBucketSignals returns proxy and rework observations in recording order
+// at or after since. A zero since selects the entire bucket.
+func (s *Store) QueryBucketSignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
+	if bucket == "" || (!since.IsZero() && !validEvolutionTime(since)) {
+		return nil, errors.New("invalid signal query")
+	}
+	cutoff := ""
+	if !since.IsZero() {
+		cutoff = since.UTC().Format(evolutionTimestamp)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,
+		rework_delay_sec,coalesce(rework_kind,''),security_veto,recorded_at,coalesce(step_signal_id,'')
+		FROM step_signals WHERE context_bucket=? AND recorded_at>=? ORDER BY recorded_at,signal_id`, bucket, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var signals []StepSignal
+	for rows.Next() {
+		var signal StepSignal
+		var proxy sql.NullString
+		var at string
+		if err := rows.Scan(&signal.SignalID, &signal.RunID, &signal.StepID, &signal.ContextBucket, &signal.ModelRoute, &proxy,
+			&signal.ReworkDelaySec, &signal.ReworkKind, &signal.SecurityVeto, &at, &signal.StepSignalID); err != nil {
+			return nil, err
+		}
+		signal.RecordedAt, err = time.Parse(evolutionTimestamp, at)
+		if err != nil {
+			return nil, err
+		}
+		if proxy.Valid {
+			signal.ProxySignalsJSON = json.RawMessage(proxy.String)
+		}
+		signals = append(signals, signal)
+	}
+	return signals, rows.Err()
+}
+
+type LessonVerdict string
+
+const (
+	LessonPromoted     LessonVerdict = "PROMOTED"
+	LessonRolledBack   LessonVerdict = "ROLLED_BACK"
+	LessonInconclusive LessonVerdict = "INCONCLUSIVE"
+	LessonRejected     LessonVerdict = "REJECTED"
+)
+
+const DefaultLessonCooldown = 14 * 24 * time.Hour
+
+// ErrLessonConflict identifies a competing lesson recorded during cooldown or
+// an attempt to replace the verdict with older evidence.
+var ErrLessonConflict = errors.New("hypothesis already has an active or newer lesson")
+
+type EvolutionLesson struct {
+	LessonID       string
+	HypothesisHash string
+	Ring           int
+	Verdict        LessonVerdict
+	Summary        string
+	CooldownUntil  time.Time
+	CreatedAt      time.Time
+}
+
+// RecordLesson keeps one verdict per hypothesis. Identical writes are
+// idempotent. A later verdict can replace the row after its cooldown expires.
+// Rejections and rollbacks default to a 14-day cooldown from CreatedAt.
+func (s *Store) RecordLesson(ctx context.Context, lesson EvolutionLesson) error {
+	if lesson.LessonID == "" || lesson.HypothesisHash == "" || lesson.Ring < 0 || lesson.Ring > 2 || !validEvolutionTime(lesson.CreatedAt) {
+		return errors.New("invalid evolution lesson")
+	}
+	switch lesson.Verdict {
+	case LessonRolledBack, LessonRejected:
+		if lesson.CooldownUntil.IsZero() {
+			lesson.CooldownUntil = lesson.CreatedAt.Add(DefaultLessonCooldown)
+		}
+	case LessonPromoted, LessonInconclusive:
+	default:
+		return errors.New("invalid lesson verdict")
+	}
+	var until sql.NullString
+	if !lesson.CooldownUntil.IsZero() {
+		if !validEvolutionTime(lesson.CooldownUntil) || lesson.CooldownUntil.Before(lesson.CreatedAt) {
+			return errors.New("invalid cooldown deadline")
+		}
+		until = sql.NullString{String: lesson.CooldownUntil.UTC().Format(evolutionTimestamp), Valid: true}
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, `INSERT INTO evolution_lessons(lesson_id,hypothesis_hash,ring,verdict,summary,cooldown_until,created_at)
+		VALUES (?,?,?,?,?,?,?) ON CONFLICT(hypothesis_hash) DO UPDATE SET
+		lesson_id=excluded.lesson_id, ring=excluded.ring, verdict=excluded.verdict, summary=excluded.summary,
+		cooldown_until=excluded.cooldown_until, created_at=excluded.created_at
+		WHERE (evolution_lessons.created_at<excluded.created_at AND
+			(evolution_lessons.cooldown_until IS NULL OR evolution_lessons.cooldown_until<=excluded.created_at))
+		OR (evolution_lessons.lesson_id=excluded.lesson_id AND evolution_lessons.created_at=excluded.created_at
+			AND evolution_lessons.ring=excluded.ring AND evolution_lessons.verdict=excluded.verdict
+			AND evolution_lessons.summary=excluded.summary AND evolution_lessons.cooldown_until IS excluded.cooldown_until)
+		RETURNING lesson_id`, lesson.LessonID, lesson.HypothesisHash, lesson.Ring, lesson.Verdict, lesson.Summary, until,
+		lesson.CreatedAt.UTC().Format(evolutionTimestamp)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrLessonConflict
+	}
+	return err
+}
+
+func (s *Store) IsHypothesisCoolingDown(ctx context.Context, hypothesisHash string, now time.Time) (bool, error) {
+	if hypothesisHash == "" || !validEvolutionTime(now) {
+		return false, errors.New("hypothesis hash and current time required")
+	}
+	var cooling bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM evolution_lessons WHERE hypothesis_hash=? AND cooldown_until>?)`,
+		hypothesisHash, now.UTC().Format(evolutionTimestamp)).Scan(&cooling)
+	return cooling, err
+}
