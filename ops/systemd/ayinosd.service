@@ -1,0 +1,15 @@
+[Unit]
+Description=AyinOS daemon
+
+[Service]
+ExecStart=/home/ayin/.local/bin/ayinosd --data-dir /srv/data/ayinos --registry-dir /home/ayin/Current_Works/AyinOS/registry --listen 127.0.0.1:8780 --preview-listen 127.0.0.1:8781
+# To enable Feishu, append to ExecStart: --feishu-env /srv/data/ayinos/secrets/feishu-test.env
+Delegate=yes
+DelegateSubgroup=daemon
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

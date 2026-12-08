@@ -31,11 +31,11 @@ func requireOK(t *testing.T, err error) {
 	}
 }
 
-func testConfig(t *testing.T, profile string) config {
+func testConfig(t *testing.T, profile string, extraArgs ...string) config {
 	t.Helper()
 	dir := t.TempDir()
 	requireOK(t, os.Chmod(dir, 0700))
-	c, err := parseArgs([]string{"--profile", profile, "--data-dir", dir, "--registry-dir", "../../registry", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"})
+	c, err := parseArgs(append([]string{"--profile", profile, "--data-dir", dir, "--registry-dir", "../../registry", "--listen", "127.0.0.1:0", "--preview-listen", "127.0.0.1:0"}, extraArgs...))
 	requireOK(t, err)
 	return c
 }
@@ -823,8 +823,21 @@ func (g *recoveryCgroup) FreezeKillAndConfirmEmpty(ctx context.Context, path str
 	return nil
 }
 
+func TestInvalidCgroupRootLeavesInstanceEmpty(t *testing.T) {
+	c := testConfig(t, "eval", "--cgroup-root", "/sys/fs/cgroup/../leases")
+	if _, err := start(c); err == nil || !strings.Contains(err.Error(), "cgroup root") {
+		t.Fatalf("invalid cgroup root: %v", err)
+	}
+	entries, err := os.ReadDir(c.dir)
+	requireOK(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("invalid configuration initialized instance: %v", entries)
+	}
+}
+
 func TestRestartReconcilesBeforeRevoke(t *testing.T) {
-	c := testConfig(t, "prod")
+	const root = "/sys/fs/cgroup/ayinos-test.service/leases"
+	c := testConfig(t, "prod", "--cgroup-root", root)
 	group := &recoveryCgroup{populated: true, fail: true}
 	c.sandboxOptions.CgroupController = group
 	a, err := start(c)
@@ -849,6 +862,9 @@ func TestRestartReconcilesBeforeRevoke(t *testing.T) {
 		if step == "prior" || step == "expired" {
 			requireOK(t, k.MarkCgroupPrepared(ctx, l.ID))
 		}
+		if l.CgroupPath == nil || filepath.Dir(filepath.Dir(*l.CgroupPath)) != root || *l.CgroupPath != a.sandbox.LeaseCgroupPath(step, l.ID) {
+			t.Fatalf("ledger and sandbox disagree on lease under %s: %+v", root, l)
+		}
 		group.path = *l.CgroupPath
 	}
 	reserve("unstarted", time.Hour)
@@ -867,6 +883,11 @@ func TestRestartReconcilesBeforeRevoke(t *testing.T) {
 	}
 	reserve("prior", time.Hour)
 	requireOK(t, a.close())
+	otherRoot := c
+	otherRoot.sandboxOptions.CgroupRoot = vessel.DefaultCgroupRoot
+	if _, err := start(otherRoot); err == nil || !strings.Contains(err.Error(), "invalid cgroup for stale lease") || group.calls != 0 {
+		t.Fatalf("restart at a different root touched stale lease: %v, calls %d", err, group.calls)
+	}
 	// An unusable listener address distinguishes a cleanup failure before bind.
 	bad := c
 	bad.listen = "invalid"

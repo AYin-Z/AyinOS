@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // ReadOnlyStep is a trusted, context-aware query adapter (e.g. Lookup).
@@ -60,6 +61,8 @@ type S1Step struct {
 }
 
 type S1SandboxOptions struct {
+	// CgroupRoot is the trusted cgroup v2 directory for lease subtrees.
+	CgroupRoot string
 	// CgroupPrepared records successful physical preparation before launch.
 	CgroupPrepared   func(ctx context.Context, leaseID string) error
 	CgroupController CgroupController
@@ -69,16 +72,18 @@ type S1SandboxOptions struct {
 }
 
 type S1Sandbox struct {
-	options   S1SandboxOptions
-	admission sync.RWMutex
-	minEpoch  int64
-	floors    map[string]EgressRank
-	worktrees string
-	taint     MountTaintRecorder
-	mu        sync.Mutex
-	admitting map[string]bool
-	active    map[string]*sandboxProcess
-	revoked   map[string]bool
+	cgroupRoot      string
+	leaseCgroupPath *regexp.Regexp
+	options         S1SandboxOptions
+	admission       sync.RWMutex
+	minEpoch        int64
+	floors          map[string]EgressRank
+	worktrees       string
+	taint           MountTaintRecorder
+	mu              sync.Mutex
+	admitting       map[string]bool
+	active          map[string]*sandboxProcess
+	revoked         map[string]bool
 }
 
 // worktrees is a host-controlled directory containing only approved worktrees.
@@ -88,8 +93,16 @@ func NewS1Sandbox(worktrees string, taint MountTaintRecorder) (*S1Sandbox, error
 }
 
 func NewS1SandboxWithOptions(worktrees string, taint MountTaintRecorder, opts S1SandboxOptions) (*S1Sandbox, error) {
+	if opts.CgroupRoot == "" {
+		opts.CgroupRoot = DefaultCgroupRoot
+	}
+	cgRoot := opts.CgroupRoot
+	if err := ValidateCgroupRoot(cgRoot); err != nil {
+		return nil, err
+	}
+	leasePath := regexp.MustCompile("^" + regexp.QuoteMeta(cgRoot) + `/[a-f0-9]{64}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	if opts.CgroupController == nil {
-		opts.CgroupController = linuxCgroupController{}
+		opts.CgroupController = linuxCgroupController{root: cgRoot}
 	}
 	if taint == nil || !filepath.IsAbs(worktrees) {
 		return nil, errors.New("trusted worktree root and taint recorder required")
@@ -101,7 +114,7 @@ func NewS1SandboxWithOptions(worktrees string, taint MountTaintRecorder, opts S1
 	if root == "/" {
 		return nil, errors.New("invalid worktree root")
 	}
-	return &S1Sandbox{options: opts, worktrees: root, floors: make(map[string]EgressRank), taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
+	return &S1Sandbox{cgroupRoot: cgRoot, leaseCgroupPath: leasePath, options: opts, worktrees: root, floors: make(map[string]EgressRank), taint: taint, admitting: map[string]bool{}, active: map[string]*sandboxProcess{}, revoked: map[string]bool{}}, nil
 }
 
 // ProcessIdentity is captured before the launcher can be reaped or its PID reused.
@@ -219,19 +232,79 @@ type CgroupController interface {
 	FreezeKillAndConfirmEmpty(ctx context.Context, path string) error
 }
 
-type linuxCgroupController struct{}
+type linuxCgroupController struct{ root string }
 
-const cgroupRoot = "/sys/fs/cgroup/ayinos"
+const (
+	cgroupMount       = "/sys/fs/cgroup"
+	cgroup2SuperMagic = 0x63677270
+	// DefaultCgroupRoot is the legacy root for subprocess leases.
+	DefaultCgroupRoot = cgroupMount + "/ayinos"
+)
 
-// LeaseCgroupPath binds one step and one attempt to its delegated subtree.
-func LeaseCgroupPath(stepID, leaseID string) string {
-	return filepath.Join(cgroupRoot, fmt.Sprintf("%x", sha256.Sum256([]byte(stepID))), leaseID)
+// ValidateCgroupRoot checks a resolved root without requiring it to exist yet.
+func ValidateCgroupRoot(root string) error {
+	if !strings.HasPrefix(root, cgroupMount+"/") || filepath.Clean(root) != root ||
+		strings.Contains(root, "..") || strings.ContainsRune(root, 0) || !utf8.ValidString(root) || len(root) >= syscall.PathMax {
+		return errors.New("cgroup root must be a clean absolute path below " + cgroupMount)
+	}
+	return nil
 }
 
-var leaseCgroupPath = regexp.MustCompile("^" + regexp.QuoteMeta(cgroupRoot) + `/[a-f0-9]{64}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+// DiscoverDelegatedCgroupRoot finds the leases sibling of systemd's daemon subgroup.
+func DiscoverDelegatedCgroupRoot() (string, bool) {
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return "", false
+	}
+	return delegatedCgroupRoot(string(data))
+}
+
+func delegatedCgroupRoot(membership string) (string, bool) {
+	for line := range strings.Lines(membership) {
+		rel, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "0::")
+		if !ok {
+			continue
+		}
+		if !filepath.IsAbs(rel) || filepath.Clean(rel) != rel || strings.Contains(rel, "..") || filepath.Base(rel) != "daemon" {
+			return "", false
+		}
+		parent := filepath.Join(cgroupMount, filepath.Dir(rel))
+		var stat syscall.Stat_t
+		if syscall.Stat(parent, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || requireCgroup2(parent) != nil {
+			return "", false
+		}
+		return filepath.Join(parent, "leases"), true
+	}
+	return "", false
+}
+
+func requireCgroup2(path string) error {
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(path, &fs); err != nil {
+		return fmt.Errorf("delegated cgroup v2 required: %w", err)
+	}
+	if fs.Type != cgroup2SuperMagic {
+		return errors.New("delegation is not a cgroup v2 filesystem")
+	}
+	return nil
+}
+
+// LeaseCgroupPath returns a lease path under DefaultCgroupRoot.
+func LeaseCgroupPath(stepID, leaseID string) string {
+	return leasePathUnder(DefaultCgroupRoot, stepID, leaseID)
+}
+
+// LeaseCgroupPath binds one step and attempt to this sandbox's delegated subtree.
+func (s *S1Sandbox) LeaseCgroupPath(stepID, leaseID string) string {
+	return leasePathUnder(s.cgroupRoot, stepID, leaseID)
+}
+
+func leasePathUnder(root, stepID, leaseID string) string {
+	return filepath.Join(root, fmt.Sprintf("%x", sha256.Sum256([]byte(stepID))), leaseID)
+}
 
 func (s *S1Sandbox) ReconcileStaleCgroup(ctx context.Context, path string) error {
-	if !leaseCgroupPath.MatchString(path) {
+	if !s.leaseCgroupPath.MatchString(path) {
 		return errors.New("invalid stale lease cgroup")
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
@@ -242,26 +315,38 @@ func (s *S1Sandbox) ReconcileStaleCgroup(ctx context.Context, path string) error
 // RetireEmptyCgroup removes the native directory after the ledger records the
 // release. Until then cgroup.events remains available across a crash or retry.
 func (s *S1Sandbox) RetireEmptyCgroup(path string) error {
-	if !leaseCgroupPath.MatchString(path) {
+	if !s.leaseCgroupPath.MatchString(path) {
 		return errors.New("invalid lease cgroup")
 	}
 	if _, native := s.options.CgroupController.(linuxCgroupController); native {
+		if err := requireCgroup2(path); err != nil {
+			return err
+		}
 		return os.Remove(path)
 	}
 	return nil
 }
 
-func (linuxCgroupController) Prepare(leaseID, path string) (_ *os.File, err error) {
+func (c linuxCgroupController) Prepare(leaseID, path string) (_ *os.File, err error) {
 	if !identifier.MatchString(leaseID) || filepath.Base(path) != leaseID {
 		return nil, errors.New("invalid lease cgroup")
 	}
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(cgroupRoot, &fs); err != nil {
-		return nil, fmt.Errorf("delegated cgroup v2 required: %w", err)
+	if filepath.Dir(filepath.Dir(path)) != c.root || filepath.Clean(path) != path {
+		return nil, errors.New("lease outside configured cgroup root")
 	}
-	const cgroup2SuperMagic = 0x63677270
-	if fs.Type != cgroup2SuperMagic {
-		return nil, errors.New("delegation is not a cgroup v2 filesystem")
+	if err := requireCgroup2(c.root); err != nil {
+		if !errors.Is(err, os.ErrNotExist) || filepath.Base(c.root) != "leases" {
+			return nil, err
+		}
+		if err := requireCgroup2(filepath.Dir(c.root)); err != nil {
+			return nil, err
+		}
+		if err := os.Mkdir(c.root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		if err := requireCgroup2(c.root); err != nil {
+			return nil, err
+		}
 	}
 	parent := filepath.Dir(path)
 	if err := os.Mkdir(parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -336,6 +421,9 @@ func waitCgroup(ctx context.Context, path, event string) error {
 
 // Keep the frozen empty subtree available as evidence until ledger release.
 func (linuxCgroupController) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
+	if err := requireCgroup2(path); err != nil {
+		return err
+	}
 	if err := writeControl(path, "cgroup.freeze", "1"); err != nil {
 		return err
 	}
@@ -449,7 +537,7 @@ func (s *S1Sandbox) start(ctx context.Context, step S1Step, launch *harnessLaunc
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(ctx, socketStepKey{}, step.ID))
 	p := &sandboxProcess{dir: dir, run: step.RunID, cancel: cancel, done: make(chan struct{})}
-	p.cgroup = LeaseCgroupPath(step.ID, step.LeaseID)
+	p.cgroup = s.LeaseCgroupPath(step.ID, step.LeaseID)
 	group, err := s.prepareCgroup(step, p)
 	if err != nil {
 		return nil, errors.Join(err, p.close())

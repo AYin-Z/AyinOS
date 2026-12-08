@@ -41,6 +41,7 @@ AyinOS 不是凭空拍脑袋画出来的蓝图，而是从过去半年多真实�
 
 | 时间 | 阶段 | 真实落地的探索与积木 |
 |---|---|---|
+| **2026.12.08** | **v0.2 Sprint 4 S1 委托** | 用户级 systemd 单元可将守护进程放入 `daemon`，将 S1 租约放入同级 `leases`。真实内核已验证原子入组、清空与回收。[模板与验收](docs/project/status.md#sprint-4-s1-cgroup-v2) |
 | **2026.12.08** | **v0.2 Sprint 3 第二轮加固** | 灰度晋级要求 Axis 步骤已结算。跨空间 L2 决定仅写审批账本。隔离飞书测试覆盖重启后补发按钮及不确定回执对账。[九项 P1 与联调边界](docs/project/status.md#v02-sprint-3-hardening-pass-2) |
 | **2026.12.08** | **v0.2 Sprint 3C 端到端集成** | 已在隔离实例验证嵌入式 Cockpit 的实时事件与撤权、飞书 ACK 后的任务重放、绑定 Axis 等待门的审批，以及依据持久灰度组遥测的策略晋级及回滚。[验收与部署边界](docs/project/status.md#v02-sprint-3c-integration) |
 | **2026.12.08** | **v0.2 Sprint 1C 本地装配** | `ayinosd` 已装配 Axis、Strata 双库、Lens 和 Vessel。Cockpit 与逐 Run 预览分别绑定回环端口 8780、8781，`ayinos` 可检查实例配置与健康。运行边界见[项目进度](docs/project/status.md#v02-sprint-1c-assembly)。 |

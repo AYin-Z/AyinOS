@@ -29,6 +29,8 @@ type DispatchRoute struct {
 }
 
 type KernelOptions struct {
+	// CgroupRoot is the host sandbox root recorded when reserving subprocess leases.
+	CgroupRoot      string
 	SelectDispatch  DispatchSelector
 	Repositories    map[string]RepositoryBinding
 	Profile         InstanceProfile
@@ -48,6 +50,7 @@ type kernelRequest struct {
 
 // Kernel serializes control decisions and owns its database until Close.
 type Kernel struct {
+	cgroupRoot         string
 	selectDispatch     DispatchSelector
 	repositories       map[string]RepositoryBinding
 	db                 *sql.DB
@@ -87,7 +90,10 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Kernel{selectDispatch: opts.SelectDispatch, repositories: maps.Clone(opts.Repositories), profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
+	if opts.CgroupRoot == "" {
+		opts.CgroupRoot = "/sys/fs/cgroup/ayinos"
+	}
+	k := &Kernel{cgroupRoot: opts.CgroupRoot, selectDispatch: opts.SelectDispatch, repositories: maps.Clone(opts.Repositories), profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
 		bootID: bootID, instanceID: instance, requests: make(chan kernelRequest), done: make(chan struct{})}
 	if k.clock == nil {
 		k.clock = SystemDomainClock{}

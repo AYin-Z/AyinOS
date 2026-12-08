@@ -34,7 +34,7 @@ func (k *Kernel) reserveLeaseTx(ctx context.Context, tx *sql.Tx, step, kind stri
 	}
 	l := Lease{ID: leaseID, StepID: step, Kind: kind, State: "reserved", BootID: k.bootID, OwnerInstanceID: k.instanceID}
 	if kind == "subprocess" {
-		p := path.Join("/sys/fs/cgroup/ayinos", ArtifactDigest(step), leaseID)
+		p := path.Join(k.cgroupRoot, ArtifactDigest(step), leaseID)
 		l.CgroupPath = &p
 	}
 

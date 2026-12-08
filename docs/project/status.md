@@ -2,14 +2,20 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 20:56:09 +08:00
-- **当前阶段**：v0.2 Sprint 3 第四轮复审的飞书旧卡恢复 P1 已通过本地回环验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 21:25:57 +08:00
+- **当前阶段**：v0.2 Sprint 4 S1 子进程已在 systemd 用户单元中通过真实内核委托验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## Sprint 4 S1 cgroup v2
+
+`ayinosd --cgroup-root` 可指定租约根。缺省时读取 `/proc/self/cgroup`，仅在统一层级的 `daemon` 子组、父组属主为当前有效 UID 且挂载为 cgroup v2 时选用同级 `leases`。其他环境沿用 `/sys/fs/cgroup/ayinos`。S1 首次在委托父组下以 0700 创建缺失的 `leases`。Axis 在预留事务写入完整路径，启动恢复及撤权按同一根复核。同次开机仍有旧根租约时，恢复报错并保留账本供对账。
+
+在 `ayin-server` 的临时用户单元中，真实 Bubblewrap 进入独立网络命名空间，启动器经 `CLONE_INTO_CGROUP` 出现在目标 `cgroup.procs`。冻结与清除后实读 `populated 0`，随后成功删除租约目录。九模块 vet/race、嵌入 SPA 的 race、无 CGO 静态构建、仓库双模式各八项与 Forge 27 项测试均通过。用户单元模板通过 `systemd-analyze --user verify` 验证，生产部署仍为空。[真实内核测试](../../packages/vessel/sandbox_cgroup_test.go) · [用户单元模板](../../ops/systemd/ayinosd.service)
 
 ## Sprint 3 第四轮飞书恢复验收
 

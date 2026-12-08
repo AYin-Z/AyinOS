@@ -647,7 +647,7 @@ func (a *application) checkpoint(ctx context.Context, c caller, run axis.RunSnap
 		if err != nil {
 			return err
 		}
-		if current.CgroupPath == nil || *current.CgroupPath != vessel.LeaseCgroupPath(l.StepID, l.ID) {
+		if current.CgroupPath == nil || *current.CgroupPath != a.sandbox.LeaseCgroupPath(l.StepID, l.ID) {
 			return axis.ErrTransition
 		}
 		if current.PreCgroup {
@@ -838,7 +838,7 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 				signalErr = a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "exit-" + e.LeaseID, RunID: e.RunID, StepID: e.StepID, ContextBucket: matter.SpaceID, ModelRoute: step.Model, RecordedAt: at, ProxySignalsJSON: data})
 			}
 			a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, State: string(kind)})
-			err := a.sandbox.RetireEmptyCgroup(vessel.LeaseCgroupPath(e.StepID, e.LeaseID))
+			err := a.sandbox.RetireEmptyCgroup(a.sandbox.LeaseCgroupPath(e.StepID, e.LeaseID))
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}

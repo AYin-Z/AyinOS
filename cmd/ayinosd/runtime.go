@@ -115,6 +115,16 @@ func start(c config) (_ *application, err error) {
 	if err = c.profile.ValidateDataDir(c.dir); err != nil {
 		return nil, err
 	}
+	if c.sandboxOptions.CgroupRoot == "" {
+		root, ok := vessel.DiscoverDelegatedCgroupRoot()
+		if !ok {
+			root = vessel.DefaultCgroupRoot
+		}
+		c.sandboxOptions.CgroupRoot = root
+	}
+	if err := vessel.ValidateCgroupRoot(c.sandboxOptions.CgroupRoot); err != nil {
+		return nil, err
+	}
 	if (c.feishuConfig != nil || c.feishuEnv != "") && (c.profile == axis.ProfileDemo || c.profile == axis.ProfilePrivateBench) {
 		return nil, errors.New("Feishu unavailable in offline profile")
 	}
@@ -161,7 +171,7 @@ func start(c config) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
-	a.kernel, err = axis.OpenKernel(axis.KernelOptions{DomainClock: c.domainClock, SelectDispatch: a.selectDispatch, Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
+	a.kernel, err = axis.OpenKernel(axis.KernelOptions{CgroupRoot: c.sandboxOptions.CgroupRoot, DomainClock: c.domainClock, SelectDispatch: a.selectDispatch, Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +333,7 @@ func (a *application) reconcileStaleLeases(ctx context.Context) error {
 		if lease.PreviousBoot || lease.Kind != "subprocess" {
 			continue
 		}
-		if lease.CgroupPath == nil || filepath.Base(*lease.CgroupPath) != lease.ID || *lease.CgroupPath != vessel.LeaseCgroupPath(lease.StepID, lease.ID) {
+		if lease.CgroupPath == nil || filepath.Base(*lease.CgroupPath) != lease.ID || *lease.CgroupPath != a.sandbox.LeaseCgroupPath(lease.StepID, lease.ID) {
 			failures = errors.Join(failures, fmt.Errorf("invalid cgroup for stale lease %s", lease.ID))
 			continue
 		}

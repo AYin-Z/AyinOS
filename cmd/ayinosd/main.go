@@ -37,6 +37,7 @@ func parseArgs(args []string) (config, error) {
 	flags.StringVar(&c.registryDir, "registry-dir", "", "Envoy, IAM and skill registry directory (default ./registry or <data-dir>/registry)")
 	flags.StringVar(&c.offlineHarness, "offline-s1-harness", "", "eval-only fixture executable inside S1 for committed harness commands")
 	flags.StringVar(&c.repositoryFile, "adopt-repositories", "", "host-owned JSON map keyed by canonical worktree root, requiring canonical absolute git_dir, source_space_id and min_egress_rank")
+	flags.StringVar(&c.sandboxOptions.CgroupRoot, "cgroup-root", "", "lease cgroup v2 root (default: discover systemd delegation, then "+vessel.DefaultCgroupRoot+")")
 	flags.StringVar(&c.policy, "egress-policy", "", "Ring-0 policy path")
 	flags.StringVar(&c.listen, "listen", "127.0.0.1:8780", "Cockpit loopback address")
 	flags.StringVar(&c.previewListen, "preview-listen", "127.0.0.1:8781", "Preview loopback address")
