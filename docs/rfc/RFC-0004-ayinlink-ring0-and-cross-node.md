@@ -1,6 +1,6 @@
 # RFC-0004：`AyinLink`（Ring-0）架构定位、向上确定性契约与跨机施工蓝图
 
-- **状态**：`Draft`（Phase 1.5 详细架构设计冻结 · 待系统主人批注）
+- **状态**：`Revised Draft (v2)`（已新增「移动端跳板按需子网路由 On-Demand Subnet Router」，解决目标内网不在 aTrust VPN 覆盖段时的跨网协作场景）
 - **日期**：2026-12-08
 - **关联共识**：`Q12`（纯净 Ring-0 边界 + 独立仓施工）、用户批注校准（全机统一智能代理客户端 + 多域分流 + 校网 aTrust 隧道 + 多机聚合）
 - **实盘基线**：`/home/ayin/Current_Works/AyinLink`（`main@ea83406`）、`AyinLink` [ADR-0001](file:///home/ayin/Current_Works/AyinLink/docs/adr/0001-scope-and-repo-boundary.md) & [ADR-0002](file:///home/ayin/Current_Works/AyinLink/docs/adr/0002-management-ingress-and-client-strategy.md)、AyinOS [ADR-0004](../adr/0004-on-demand-local-gpu-and-v1-primary-subordinate-topology.md) & [ADR-0006](../adr/0006-personal-asset-graph-and-topology-governance.md)
@@ -82,6 +82,15 @@
 
 ### 3.4 原语 4：受限 SSH / 逃生通路
 - 统一使用 `AyinLink` 核验过主机密钥指纹的 `0600` SSH 配置；始终独立于 `ayinosd` 运行，主控面崩溃时可直接经 EasyTier SSH 或应急入口进入宿主机救援。
+
+### 3.5 原语 5：按需子网路由（On-Demand Subnet Router · 移动端物理跳板）
+
+> **真实场景驱动**：某些校内或企业内网服务器位于独立物理网段，连校园 `aTrust` VPN 也无法路由到达，但你携带笔记本（例如 `ayin-win2`）身处校内物理网口/Wi-Fi 现场时可以直接访问该服务器。
+
+- **机制**：`AyinLink` 在 EasyTier 节点侧支持显式、限时、最小范围的 **On-Demand Subnet Proxy**（子网路由广播）：
+  1. 你在现场笔记本上执行受控命令（或经 `ayinlink` 开关）临时宣告**仅限目标单个主机或极窄 CIDR**（例如 `--expose-subnet 10.x.y.z/32 --ttl 4h`），绝不整段盲目暴露整个校园网；
+  2. `ayin-server` 经 EasyTier 私网自动把访问 `10.x.y.z` 的路由指向 `ayin-win2` 跳板，使 `ayinosd` 沙箱/工具链无需把代码搬来搬去，即可在获得 L2 确认后安全完成只读审计、热更新或数据导入；
+  3. **自动撤回与零常驻风险**：TTL 到期、笔记本离开现场网络或手动关闭开关时，EasyTier 自动撤销该子网宣告，且所有跨子网流量均记入 `ayinlink status --json` 的 `advertised_subnets[]` 供 `axis` / `lens` 感知当前可达性（不可达时自动降级为离线打包交付模式，而非死等超时）。
 
 ---
 

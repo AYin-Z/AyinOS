@@ -1,7 +1,7 @@
 # AyinOS 统一架构命名字典与一页全景图（Canonical Glossary & Mental Map）
 
 > **目的**：消除前期讨论中不断累积的近义词与概念重叠，把整套 AyinOS 架构压缩为 **6 块物理积木 + 4 组运行时核心概念**。后续所有 `RFC-0001 ~ RFC-0006`、代码模块与人类视图均以此表为唯一命名准绳，不再另造平行术语。
-> **状态**：`Draft`（供系统主人完整消化与批注改名；确认后再继续落盘 `RFC-0005` 与 `RFC-0006`）
+> **状态**：`Converged Draft (v2)`（已补全 `lens` 双向反馈环、Cockpit API 与 `ayin-node` 租约闭环；与 `RFC-0001 ~ RFC-0006` 保持 100% 同源术语）
 
 ---
 
@@ -20,20 +20,21 @@ flowchart TB
         AXIS <--> STRATA
         AXIS --> LENS
         VESSEL --> LENS
+        LENS -.->|"快环实时限流/熔断 + 慢环 SLO/Bandit/Astra 复盘反馈"| AXIS
     end
 
     REG["积木 5：registry/（单一声明式资产库 · Git 管理）<br/>参谋身份(Envoys) · 技能(Skills) · 外部 Agent 能力卡 · 设备资产图"]
     OPS["积木 4：Ops Surface（无 LLM 宿主机操作面）<br/>白名单只读诊断 + 受控写运维 + 自动回滚"]
     FORGE["积木 3：ayin-forge（带外维护厂 · 独立进程与库）<br/>专管改 AyinOS 自身代码与主核故障带外修复"]
     NODE["积木 6：ayin-node / 过渡期 Hermesrelay<br/>跑在 win1/win2 上的登录态浏览器、桌面与 CUA 手脚"]
-    LINK["积木 1：AyinLink（Ring-0 独立仓 · 零向上依赖）<br/>全机智能代理(国内直连/海外智能/SG严格池/校网aTrust) · EasyTier私网 · 抗1180 MTU R10传输 · 40s自动回滚"]
+    LINK["积木 1：AyinLink（Ring-0 独立仓 · 零向上依赖）<br/>全机智能代理(国内直连/海外智能/SG严格池/校网aTrust) · EasyTier私网与按需子网跳板 · R10传输 · 40s回滚"]
 
-    HUMAN <--> CORE
+    HUMAN <-->|"飞书/CardKit · IDE侧边栏 · 二开Web驾驶舱 (统一 Cockpit API)"| CORE
     HUMAN -.->|"等 forge 修断点时的应急手动逃生口(裸开 codex/claude)"| FORGE
     CORE <--> REG
     VESSEL --> OPS
     CORE -.->|"Ring-1/0 代码演进与故障投递"| FORGE
-    VESSEL <-->|"跨机 CUA / 浏览器 / 桌面"| NODE
+    VESSEL <-->|"跨机 CUA/浏览器/桌面（带租约与失败重试）"| NODE
     VESSEL --> LINK
     NODE <--> LINK
 ```
@@ -84,10 +85,11 @@ flowchart TB
 
 ---
 
-## 三、请你先消化与批注（暂停写新 RFC，等你拍板）
+## 三、与六篇详细 RFC 的映射索引
 
-1. **命名检查**：上面 **6 块物理积木 + 4 组运行时概念** 里，有没有任何名字你觉得依然拗口、重叠或想直接改名的？请直接划词批注。
-2. **新增两项架构修正核对**：
-   - 项目经理等参谋身份支持 **`人格 × 信任域` 解耦搭配**（同一项目经理既有对内版，也可派驻外部群生成硬隔离分身）；
-   - 沙箱拆出 **`S2-VM` 内核级微虚拟机档**承接网安样本与动态逆向，并明确**暴露面由上级节点按层级动态裁剪**（高层宽视野、一线 Worker 极窄视野）。
-3. **消化完本页后下一步**：确认这套统一命名总图与 `RFC-0004`（`AyinLink`）无误，我再按完全一致的标准术语起草最后两篇 **`RFC-0005`（飞书/Web 交互面与直操驾驶舱）** 和 **`RFC-0006`（`ayin-strata` 采集→处理→入库→消费全链路）**。
+- **总控与调度**：[RFC-0001](../rfc/RFC-0001-control-plane-scheduler-and-dispatch.md)（`axis` 五级对象树、双轨入口、活性超时与租约协议）
+- **编排与自进化**：[RFC-0002](../rfc/RFC-0002-multi-orchestration-and-self-evolution.md)（6 原语、5 策略、黑板、`lens` 双向闭环与 Contextual Bandit + 5 步 RSI）
+- **底座与沙箱**：[RFC-0003](../rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（五层解耦、S0–S3 + S2-VM 沙箱、层级暴露面收窄、双向接管与 ARTEX 纳新）
+- **Ring-0 网络**：[RFC-0004](../rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)（`AyinLink` 全机智能代理、R10 续传与按需子网跳板）
+- **交互与权限**：[RFC-0005](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)（`Cockpit API`、飞书/IDE/二开 Web 驾驶舱、`/preview` 实时反代、四档权限心流与外部生产最小护栏）
+- **记忆与数据面**：[RFC-0006](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)（`strata` 采集→处理→入库→消费全链路、MemOS 20,975 资产迁徙与 GB 级业务 ETL 暂存区）

@@ -1,6 +1,6 @@
 # RFC-0002：多编排并存内核、黑板数据面与闭环自进化架构
 
-- **状态**：`Revised Draft (v2)`（已吸收首轮批注：黑板定位图、Astra 周期性系统级事故复盘、人类直操 Tier-1 覆盖优先级、成功项每日进化日报与独立落盘）
+- **状态**：`Revised Draft (v3)`（已吸收二轮校准：补全 `lens` 快/慢双环反馈、Contextual Bandit 流动民主路由与 `human_override` 返工信号、5 步受控 RSI 闭环与 `lessons-learned` 经验库，并对齐 RFC-0001 v2 活性超时与统一命名词表）
 - **日期**：2026-12-08
 - **关联共识**：`Q5`（6 原语 + 5 策略并存嵌套 + `ayin-forge` 物理独立）、`Q6`（精炼摘要 + 不可变句柄黑板）、`Q10`（Ring-2/1 高自治灰度 + SLO 自主核验 + 人类可审计日志）、`Q11`（L0–L2/Ring-0 权限心流）、`Q13`（v0.2 极瘦切片）
 - **前置依赖**：[RFC-0001：宏观控制面、调度层与执行唤起协议](RFC-0001-control-plane-scheduler-and-dispatch.md)
@@ -55,7 +55,7 @@ type OrchestrationStrategy interface {
 
 | 编排策略 | 对应范式 | 内部状态机（`state_blob`） | 防失控 / 防病灶硬护栏 | 典型适用场景 |
 |---|---|---|---|---|
-| **`single_agent`** | 单 Agent 自治 | `{turn, max_turns, model_route}` | 轻循环最多 `6` 轮工具 / `60s`；重 Runner 受 `budget_subcap` 约束；只读前台无写权，必须靠 `SpawnRun` 升格 | 日常问答、日程/记忆查询、简单单文件修改 |
+| **`single_agent`** | 单 Agent 自治 | `{turn, max_turns, model_route}` | 轻循环遵循 RFC-0001 v2 活性超时（`120s` 无输出才断、单步工具 `30–90s`、`15` 轮/`5m` 软提示）；重 `Worker` 受 `budget_subcap` 约束；只读前台无写权，必须靠 `SpawnRun` 升格 | 日常问答、日程/记忆查询、简单单文件修改 |
 | **`supervisor_dag`** | 层级监督 + 有向循环图 | `{nodes: map[id]NodeState, deps, max_retries, active_parallel}` | 强制 DAG 无环检测（重用 `forge` 校验思路）；单节点最大重试 `2` 次（第 2 次自动升格模型）；子 Worker 严格上下文隔离只看显式 `context_refs`；每个写节点必过 `deterministic_gate` | 跨文件工程施工、多路并行调研汇总 |
 | **`envoy_group`** | 受控接力与群聊 | `{roster[], speaker_idx, round, max_rounds, consensus_state}` | **防乒乓**：内核 `SpeakerSelector` 禁同一 Envoy 连续发言、设硬上限（默认 `max_rounds = 6`）；**防污染**：各 Envoy 只读共享黑板压缩摘要，不互相吞全量历史长文本；飞书侧仅按 Envoy App ID 渲染，严禁 Bot-to-Bot 事件驱动 | 飞书智囊团多视角讨论、方案头脑风暴 |
 | **`event_actor`** | 事件驱动异步 Actor | `{subscriptions[], cursor, cooldown_until, pending_batch[]}` | 休眠 0 CPU；订阅主题白名单隔离；同类事件自带冷却防抖（防告警风暴，复用 `packages/lens/faults.go`） | 跨天监控采集漂移、长周期等待外部回执、前沿研究雷达 |
@@ -137,13 +137,48 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 | **Ring-1 受控代码外环** | Harness/频道/采集 Adapter、编排 Strategy 参数与模板、记忆检索/索引策略、开源生态 L1 包装 | **投递给物理独立的带外 `ayin-forge`** 在独立 Worktree 施工 | 最高法院确定性全量回归（含 50 题记忆黄金核）+ 目标正交独立审计（异构模型） | **自动灰度发布** + 观察窗 SLO 自主核验 + 必交人类可审计日志 | 带外 `Ops Surface` 保留上一已验二进制/配置快照，护栏击穿秒级自动回滚 |
 | **Ring-0 不可变核** | `AyinLink`、`ayin-axis` 核心状态机与权限矩阵、最高法院验证器与评测核、`ayin-forge` 自身 | 带外 `ayin-forge` 独立 Worktree 仅产出候选 SHA | 全量确定性门禁 + 正交独立审计 + 完整 `candidate_sha` 绑定 | **严禁自动生效**；你在**侧边栏 MCP App / 飞书卡片一键批准**（Q11）后才可发布 | 双快照 + 独立应急通路人工/定时回滚 |
 
-### 5.2 流动民主模型路由权重（Ring-2 自动调权防抖动规则）
+### 5.2 `lens` 双向反馈闭环（打破“只记账不反哺”的开环）
 
-针对不同任务领域（如 `go_coding` / `architecture_audit` / `zh_writing` / `log_triage`），`ayin-lens` 持续统计各模型在**确定性门禁一次通过率、重试次数、延迟与成本**上的历史表现：
-- 权重每 24 小时或每累计 ≥20 条样本重算一次（指数滑动平均，衰减系数 `α = 0.2`）；
-- **防抖动硬护栏**：单次调权幅度不超过 `±15%`，任何已启用主力模型保留最低探索权重 `≥ 0.10`，连续失败自动触发熔断降权并记入进化审计日志。
+`lens` 不只是只写日志的黑匣子，而是向 `axis` 与 RSI 闭环提供一手运行证据的**双速反馈传感器**：
 
-### 5.3 不可篡改的前置 SLO 自主核验协议（解决 Q10 硬约束）
+```text
+  axis / vessel ──(OTLP / 结构化运行事件)──→ lens.db (唯一一手证据源)
+        ▲                                          │
+        │  [快环 · 秒级] 连续失败/429/超时/越权      ├─→ 实时限流 / 模型路由熔断降权 / 告警防抖
+        └──────────────────────────────────────────┤
+        ▲  [慢环 · 小时/日/周级] SLO 实测 + 返工信号  └─→ Bandit 权重重算 / SLOEvaluator 终裁 /
+        └────────────────────────────────────────────── 每日进化日报 / Astra 周期性事故复盘
+```
+
+- **快环（秒级实时保护）**：`lens` 聚合单模型连续失败、上游限流、沙箱 OOM 与脱敏拦截；当 5 分钟窗口内某模型/路由错误率超阈值时，直接向 `axis` 下发**临时熔断降权信号**（TTL 自动恢复探测），防止整个 DAG 集体撞墙；
+- **慢环（小时/日/周级进化闭环）**：将客观门禁指标与人类接管/覆盖记录聚合成结构化样本，驱动下方 Contextual Bandit 路由重算、5 步 RSI 进化与 `gpt-6.2-astra` 周期性复盘。
+
+### 5.3 流动民主模型路由：Contextual Bandit 完整机制（Ring-2 自动调权）
+
+针对不同上下文桶 **`context_bucket = (task_class, repo_lang, complexity_tier)`**（例如 `(go_coding, go, medium)`、`(architecture_audit, docs, high)`、`(log_triage, ops, low)`），`lens` 维护各候选模型/Adapter 的后验表现，替代拍脑袋静态写死模型：
+
+1. **客观奖励函数（杜绝主观自评）**：每个已完结 `Step/Run` 按纯确定性指标计算标量得分 $R \in [0, 1]$：
+   - **正项**：确定性门禁一次通过率（权重 `0.55`）+ 延迟与 Token 成本相对基线效率（权重 `0.25`）；
+   - **关键隐式负反馈（人类真实满意度）**：若该任务完结后 24 小时内触发了 **`human_override` / `ayinos attach` 人工返工**或用户在飞书点了 👎 纠错，直接扣减返工惩罚（权重 `0.20`），迫使路由向“真省心”而非“仅糊弄过单测”的模型收敛；
+   - **安全一票否决**：凡出现脱敏失败、越权或崩溃，该样本奖励强制归 `0` 并触发熔断计数。
+2. **探索与利用平衡（防过早锁死）**：
+   - 默认 **85% 利用（按当前桶内滑动加权得分路由）+ 15% 受控探索**（对同桶内合规备选模型做低比例灰度试跑，使新发布强模型能自然浮出水面）；
+   - 权重每 24 小时或同桶累计 `≥ 20` 条有效样本重算一次（指数滑动平均 `α = 0.2`）；
+   - **防抖动硬护栏**：单次调权幅度硬限 **`±15%`**，任一已启用主力模型保底探索权重 **`≥ 0.10`**，所有调权快照写入 `/srv/data/ayinos/evolution-logs/` 可随时一键回退。
+
+### 5.4 五步受控 RSI 闭环工程流程与 `lessons-learned` 经验库
+
+闭环自进化不是“放任模型随便改自己代码”，而是严格走 **5 步确定性状态机**（以 `domain = 'system.evolution'` 的标准 `Matter` 落盘）：
+
+1. **Step 1 · 证据归因（Evidence Mining）**：`lens` 定时扫描最近 7 天 Trace，按错误签名、重试热点、超时分布与 `human_override` 返工率聚类出 Top-N 高痛点候选题（必须附具体 `trace_id` 证据链）；
+2. **Step 2 · 经验查重（Lessons-Learned Gate）**：先检索持久化经验表 **`lens.db: evolution_lessons`**（记录历史上所有被回滚/驳回的假设、根因与冷却期），**同一已证伪假设在冷却期内（默认 14 天）严禁重复提案**，彻底堵死“改了回滚→明天又提同样改法”的死循环；
+3. **Step 3 · 冻结考卷（Freeze `EvolutionContract`）**：由主核/评测核在施工前冻结不可变 `EvolutionContract`（写入 `matters.evolution_json`，含基线指标、目标 SLO、零容忍护栏与回滚目标版本）；施工方对此只读；
+4. **Step 4 · 分环施工与正交审计（Scoped Build & Orthogonal Audit）**：
+   - **Ring-2**（Skill / Envoy 模板 / Bandit 路由参数）：在 `ayinosd` 版本化分支产出变更，过确定性冒烟 + 异构轻审；
+   - **Ring-1 / Ring-0**（Adapter / 策略代码 / 内核）：单向投递给独立带外 **`ayin-forge`** 在隔离 Worktree 施工，过最高法院全量测试 + 异构 `gpt-6.2-astra` 正交找茬（Ring-0 停在人工一键批准门禁）；
+5. **Step 5 · 灰度观察与无 LLM 终裁（Canary & Deterministic Verdict）**：按 `canary_ratio` 切流 → 观察窗内 `SLOEvaluator` 实时巡检护栏（击穿即秒级回滚）→ 窗满终判 `PROMOTED` / `ROLLED_BACK` / `INCONCLUSIVE` → 结果双向回写 **`evolution_lessons`** 与每日进化日报。
+
+### 5.5 不可篡改的前置 SLO 自主核验协议（解决 Q10 硬约束）
 
 为了确保**自进化效果可量化核验、系统能自主判断本轮进化是否达到目标、且彻底堵死 Reward Hacking**，任何 `domain = 'system.evolution'` 的 `Matter` 在进入施工前，必须由主核/评测核冻结不可变结构体 `EvolutionContract`（写入 `matters.evolution_json`，**执行工蜂与优化模型对其只读、无权修改**）：
 
@@ -183,7 +218,7 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
    - `target_slo` 未达标或护栏失败 → 裁决 **`ROLLED_BACK`**（自动还原至 `rollback_target_rev`，写入失败教训防同类提案死循环重试）；
    - `sample_size < min_sample_size` → 裁决 **`INCONCLUSIVE`**（按保守策略自动回退，记录“样本不足，留待后续合并复测”）。
 
-### 5.4 强制人类可审计日志（Evolution Audit Log · 已按批注锁定策略）
+### 5.6 强制人类可审计日志（Evolution Audit Log · 已按批注锁定策略）
 
 **铁律**：每一次自进化（无论 Ring-2/1/0，无论最终 `PROMOTED` / `ROLLED_BACK` / `INCONCLUSIVE`），除写入 `lens.db` 结构化遥测外，**必须自动生成一份人类可读的 Markdown 审计记录**，按已确认规则落盘与推送：
 - **存盘策略**：详细日志统一落盘至独立运行目录 `/srv/data/ayinos/evolution-logs/EVO-*.md`（不污染代码仓 Git 历史）；仅重大 Ring-0 / 架构级 RFC 归档进本仓 `docs/rfc/`；
@@ -224,5 +259,5 @@ CREATE INDEX idx_bb_matter ON blackboard_entries(matter_id, created_at);
 
 ## 8. 首轮批注收敛状态
 
-- **已确认锁定**：① 黑板位于控制面与数据面之间（索引表 `≤800` 字摘要 + 数据本体按需拉取），`human_override` / `human_worktree_delta` 置 Tier-1 最高权威；② 嵌套与轮次顶（`4` 层 / 辩论 `3` 轮 / 智囊团 `6` 轮）；③ 仅失败回滚与 Ring-0 审批实时推送，成功项汇总为每日进化日报；④ 详细日志独立落盘 `/srv/data/ayinos/evolution-logs/` 不污染 Git；⑤ 新增 Astra 周期性系统级事故复盘抽象高阶根因。
-- **下一步**：待全部 5 篇 RFC 定稿后，统一交 GPT-6.2-Astra 做纯架构红队复审再正式标为 `Approved`。
+- **已确认锁定**：① 黑板位于控制面与数据面之间（索引表 `≤800` 字摘要 + 数据本体按需拉取），`human_override` / `human_worktree_delta` 置 Tier-1 最高权威；② 嵌套与轮次顶（`4` 层 / 辩论 `3` 轮 / 智囊团 `6` 轮）；③ `lens` 快/慢双环反向反馈闭环 + Contextual Bandit（85/15、±15% 限幅、`human_override` 返工惩罚）+ 5 步 RSI 状态机与 `evolution_lessons` 查重防循环；④ 仅失败回滚与 Ring-0 审批实时推送，成功项汇总为每日进化日报，详细日志落 `/srv/data/ayinos/evolution-logs/`；⑤ Astra 周期性系统级事故复盘抽象高阶根因。
+- **下一步**：待全部 6 篇 RFC（`RFC-0001 ~ RFC-0006`）批注收敛后，统一交 `gpt-6.2-astra` 做纯架构红队复审再正式标为 `Approved`。
