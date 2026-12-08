@@ -1,0 +1,445 @@
+package feishu
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	DefaultMonthlyLimit = 10_000
+	MaxCardPayload      = 28 * 1024
+	cardWindow          = 300 * time.Millisecond
+	streamTimeout       = 10 * time.Minute
+	compactTextBytes    = 1024
+)
+
+var (
+	ErrCardQuota     = errors.New("Feishu monthly API quota exhausted")
+	ErrCardTooLarge  = errors.New("CardKit fixed content exceeds payload limit")
+	ErrStreamTimeout = errors.New("CardKit stream reached its time limit")
+)
+
+const cardQuotaSchema = `
+CREATE TABLE IF NOT EXISTS card_quota(
+ tenant TEXT NOT NULL, month TEXT NOT NULL, reserved INTEGER NOT NULL,
+ PRIMARY KEY(tenant,month)
+);`
+
+type quotaReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func monthlyUsed(ctx context.Context, db quotaReader, tenant, month string) (int, error) {
+	var used int
+	err := db.QueryRowContext(ctx, `
+SELECT (SELECT count(*) FROM messages WHERE tenant=? AND month=? AND reserved=1)
+     + coalesce((SELECT reserved FROM card_quota WHERE tenant=? AND month=?),0)`,
+		tenant, month, tenant, month).Scan(&used)
+	return used, err
+}
+
+// Reserve the whole initial path atomically. Streaming uses create, disable
+// and final update. Compact mode uses create and final update or, with one
+// unit left, a single terminal create. Progress spends one unit below 80%.
+func (i *Inbox) reserveCardCalls(ctx context.Context, tenant string, at time.Time, initial bool) (int, error) {
+	tx, err := i.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	month := at.UTC().Format("2006-01")
+	used, err := monthlyUsed(ctx, tx, tenant, month)
+	if err != nil {
+		return 0, err
+	}
+	remaining := i.limit - used
+	belowThreshold := used < i.compactThreshold()
+	var count int
+	switch {
+	case initial && i.compactThreshold()-used >= 3:
+		count = 3
+	case initial && remaining > 0:
+		count = min(2, remaining)
+	case initial:
+		return 0, ErrCardQuota
+	case remaining > 0 && belowThreshold:
+		count = 1
+	default:
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO card_quota VALUES(?,?,?)
+ON CONFLICT(tenant,month) DO UPDATE SET reserved=reserved+excluded.reserved`, tenant, month, count); err != nil {
+		return 0, err
+	}
+	return count, tx.Commit()
+}
+
+func (i *Inbox) compactThreshold() int {
+	return i.limit - i.limit/5 // ceil(80% of the limit)
+}
+
+type CardOperation string
+
+const (
+	CardCreate           CardOperation = "create"
+	CardReplace          CardOperation = "replace"
+	CardDisableStreaming CardOperation = "disable_streaming"
+)
+
+// CardUpdate carries the complete CardKit API request body for an operation.
+// StatusOnlyJSON is a version with fixed public status text and no actions.
+type CardUpdate struct {
+	Operation      CardOperation
+	Sequence       int
+	JSON           []byte
+	StatusOnlyJSON []byte
+}
+
+// CardPublisher must synchronously deliver one CardKit API call and confirm
+// success, honoring ctx. Select JSON only while holding the controller's
+// delivery fence with current destination, space and taint checks. Use
+// StatusOnlyJSON if the content or actions are unauthorized. The caller
+// separately sends the created card message with its Inbox reply reservation.
+type CardPublisher func(ctx context.Context, update CardUpdate) error
+
+type CardOptions struct {
+	Tenant, App, Chat string
+	BlackboardURL     string // Optional cleared link. Omission uses a text placeholder.
+	ForgeOrigin       string // Trusted HTTPS origin of the independent ayin-forge service.
+}
+
+// Send deltas in order. Close the channel for a text-only finish or send one
+// Final event. The caller owns the producer and stops it when RunCard returns.
+type CardEvent struct {
+	Delta string
+	Final *CardFinal
+}
+
+type CardFinal struct {
+	Body, Summary string
+	Actions       []CardAction
+	// ForgeURL selects a read-only Ring-0 card displaying Summary and the link.
+	ForgeURL string
+}
+
+type cardRenderer struct {
+	options   CardOptions
+	publish   CardPublisher
+	streaming bool
+	created   bool
+	sequence  int
+}
+
+func (i *Inbox) RunCard(ctx context.Context, options CardOptions, events <-chan CardEvent, publish CardPublisher) error {
+	return i.runCard(ctx, options, events, publish, cardWindow, streamTimeout)
+}
+
+func (i *Inbox) runCard(ctx context.Context, o CardOptions, events <-chan CardEvent, publish CardPublisher, window, timeout time.Duration) (result error) {
+	if o.Tenant == "" || o.App == "" || o.Chat == "" || events == nil || publish == nil ||
+		(o.BlackboardURL != "" && httpsLink(o.BlackboardURL) == nil) {
+		return ErrInvalidEvent
+	}
+	if g := i.group; g != (GroupBinding{}) && (g.Tenant != o.Tenant || g.App != o.App || g.Chat != o.Chat) {
+		return ErrScope
+	}
+	budget, err := i.reserveCardCalls(ctx, o.Tenant, time.Now(), true)
+	if err != nil {
+		return err
+	}
+	r := cardRenderer{options: o, publish: publish}
+	compact := budget < 3
+	finish := func(f CardFinal, clipped bool) error {
+		if !compact {
+			month := time.Now().UTC().Format("2006-01")
+			used, err := monthlyUsed(ctx, i.db, o.Tenant, month)
+			if err != nil {
+				return err
+			}
+			compact = used >= i.compactThreshold()
+		}
+		return r.finish(ctx, f, compact, clipped)
+	}
+	active, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if budget >= 2 {
+		if err := r.send(active, "处理中", !compact, false, nil); err != nil {
+			return err
+		}
+	}
+	defer func() {
+		if r.streaming {
+			// Close a confirmed stream on cancellation or failed progress. This
+			// sends a new operation and never retries an uncertain mutation.
+			cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer stop()
+			result = errors.Join(result, r.disable(cleanup))
+		}
+	}()
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	var accumulated strings.Builder
+	var clipped, dirty bool
+	for {
+		if active.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errors.Join(ErrStreamTimeout, r.finish(ctx, CardFinal{
+				Body: "进度更新已超时", Summary: "进度更新已超时",
+			}, true, true))
+		}
+		select {
+		case <-active.Done():
+			continue // The deadline takes precedence over pending deltas.
+		case event, ok := <-events:
+			if active.Err() != nil {
+				continue
+			}
+			if !ok {
+				return finish(CardFinal{Body: accumulated.String()}, clipped)
+			}
+			if event.Final != nil {
+				return finish(*event.Final, false)
+			}
+			n := min(len(event.Delta), MaxCardPayload-accumulated.Len())
+			accumulated.WriteString(event.Delta[:n])
+			clipped = clipped || n < len(event.Delta)
+			dirty = dirty || n > 0
+		case <-timer.C:
+			if !compact && dirty && active.Err() == nil {
+				count, err := i.reserveCardCalls(active, o.Tenant, time.Now(), false)
+				if err != nil && active.Err() == nil {
+					return err
+				}
+				if active.Err() != nil {
+					continue
+				}
+				if count == 0 {
+					if err := r.disable(ctx); err != nil {
+						return err
+					}
+					compact = true
+				} else if err := r.send(active, accumulated.String(), true, clipped, nil); err != nil {
+					if active.Err() != nil {
+						continue
+					}
+					return err
+				}
+				dirty = false
+			}
+			if !compact {
+				timer.Reset(window)
+			}
+		}
+	}
+}
+
+func (r *cardRenderer) finish(ctx context.Context, f CardFinal, compact, clipped bool) error {
+	if err := r.disable(ctx); err != nil {
+		return err
+	}
+	if f.ForgeURL != "" {
+		forge, origin := httpsLink(f.ForgeURL), httpsLink(r.options.ForgeOrigin)
+		if forge == nil || origin == nil || !strings.EqualFold(forge.Host, origin.Host) ||
+			!strings.HasPrefix(forge.Path, "/") || forge.Path == "/" || len(f.Actions) != 0 {
+			return ErrScope
+		}
+		link := linkElement("在 Forge 查看审批", f.ForgeURL)
+		return r.send(ctx, utf8Prefix(f.Summary, compactTextBytes), false, false, []cardElement{link})
+	}
+	body := f.Body
+	if compact && f.Summary != "" {
+		body = f.Summary
+	}
+	if compact && len(body) > compactTextBytes {
+		body = utf8Prefix(body, compactTextBytes)
+		clipped = true
+	}
+	elements := make([]cardElement, 0, len(f.Actions))
+	for _, action := range f.Actions {
+		b := action.binding
+		if !r.created || b.Tenant != r.options.Tenant || b.App != r.options.App || b.Chat != r.options.Chat ||
+			action.value.Token == "" {
+			return ErrScope
+		}
+		elements = append(elements, cardElement{
+			Tag: "button", Text: plainText(b.Kind.label()),
+			Behaviors: []cardBehavior{{Type: "callback", Value: action.value}},
+		})
+	}
+	return r.send(ctx, body, false, clipped, elements)
+}
+
+func (r *cardRenderer) disable(ctx context.Context) error {
+	if !r.streaming {
+		return nil
+	}
+	r.streaming = false // An uncertain result must not be retried blindly.
+	r.sequence++
+	settings, err := json.Marshal(cardSettings{Config: cardConfig{Streaming: false}})
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(cardRequest{Settings: string(settings), Sequence: r.sequence})
+	if err != nil {
+		return err
+	}
+	return r.publish(ctx, CardUpdate{CardDisableStreaming, r.sequence, payload, payload})
+}
+
+func (r *cardRenderer) send(ctx context.Context, body string, streaming, clipped bool, extras []cardElement) error {
+	op := CardCreate
+	if r.created {
+		op = CardReplace
+		r.sequence++
+	}
+	placeholder := cardElement{Tag: "div", Text: plainText("完整正文见黑板（链接待提供）")}
+	if r.options.BlackboardURL != "" {
+		placeholder = linkElement("查看黑板", r.options.BlackboardURL)
+	}
+	payload, err := cappedCard(op, r.sequence, body, streaming, clipped, extras, placeholder)
+	if err != nil {
+		return err
+	}
+	status := "状态已更新"
+	if streaming {
+		status = "处理中"
+	}
+	safe, err := marshalCard(op, r.sequence, status, streaming, nil)
+	if err != nil {
+		return err
+	}
+	if err := r.publish(ctx, CardUpdate{op, r.sequence, payload, safe}); err != nil {
+		return err
+	}
+	r.created, r.streaming = true, streaming
+	return nil
+}
+
+type cardConfig struct {
+	Streaming bool `json:"streaming_mode"`
+}
+
+type cardSettings struct {
+	Config cardConfig `json:"config"`
+}
+
+type card struct {
+	Schema string `json:"schema"`
+	cardSettings
+	Body struct {
+		Elements []cardElement `json:"elements"`
+	} `json:"body"`
+}
+
+type cardText struct {
+	Tag     string `json:"tag"`
+	Content string `json:"content"`
+}
+
+type cardElement struct {
+	Tag       string         `json:"tag"`
+	Text      *cardText      `json:"text,omitempty"`
+	Content   string         `json:"content,omitempty"`
+	Behaviors []cardBehavior `json:"behaviors,omitempty"`
+}
+
+type cardBehavior struct {
+	Type  string      `json:"type"`
+	Value actionValue `json:"value"`
+}
+
+type cardData struct {
+	Type string `json:"type"`
+	Data string `json:"data"`
+}
+
+type cardRequest struct {
+	Card     *cardData `json:"card,omitempty"`
+	Sequence int       `json:"sequence"`
+	Settings string    `json:"settings,omitempty"`
+}
+
+func plainText(s string) *cardText { return &cardText{Tag: "plain_text", Content: s} }
+
+func linkElement(label, link string) cardElement {
+	return cardElement{Tag: "markdown", Content: "[" + label + "](" + link + ")"}
+}
+
+func httpsLink(raw string) *url.URL {
+	if len(raw) > 2048 || strings.ContainsAny(raw, " \t\r\n()<>\\") {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	return u
+}
+
+func marshalCard(op CardOperation, seq int, text string, streaming bool, extras []cardElement) ([]byte, error) {
+	c := card{Schema: "2.0", cardSettings: cardSettings{Config: cardConfig{Streaming: streaming}}}
+	c.Body.Elements = append([]cardElement{{Tag: "div", Text: plainText(text)}}, extras...)
+	data, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	wire := cardData{Type: "card_json", Data: string(data)}
+	if op == CardCreate {
+		return json.Marshal(wire)
+	}
+	return json.Marshal(cardRequest{Card: &wire, Sequence: seq})
+}
+
+func utf8Prefix(s string, limit int) string {
+	n := min(len(s), limit)
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func cappedCard(op CardOperation, seq int, text string, streaming, clipped bool, extras []cardElement, link cardElement) ([]byte, error) {
+	if len(text) > MaxCardPayload {
+		text, clipped = utf8Prefix(text, MaxCardPayload), true
+	}
+	text = strings.ToValidUTF8(text, "�")
+	render := func(text string, extra []cardElement) ([]byte, error) {
+		return marshalCard(op, seq, text, streaming, extra)
+	}
+	if !clipped {
+		payload, err := render(text, extras)
+		if err != nil || len(payload) <= MaxCardPayload {
+			return payload, err
+		}
+	}
+	extras = append([]cardElement{link}, extras...)
+	best, err := render("", extras)
+	if err != nil {
+		return nil, err
+	}
+	if len(best) > MaxCardPayload {
+		return nil, ErrCardTooLarge
+	}
+	// Search the serialized wire size, including JSON escaping at both layers.
+	for lo, hi := 1, len(text); lo <= hi; {
+		mid := lo + (hi-lo)/2
+		data, err := render(utf8Prefix(text, mid), extras)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) <= MaxCardPayload {
+			best, lo = data, mid+1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, nil
+}
