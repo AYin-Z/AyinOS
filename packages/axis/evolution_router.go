@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// The ten-percent minimum exploration share bounds the size of a bucket.
+const MaxBucketModels = 10
+
 type BanditSample struct {
 	ModelID, ContextBucket               string
 	FirstPass, SecurityVeto, HumanRework bool
@@ -62,7 +65,7 @@ type WeightSnapshot struct {
 // Return a new, independent snapshot. Retaining the previous snapshot lets
 // the host atomically swap its policy pointer back without recomputation.
 func RecomputeBucketWeights(prev WeightSnapshot, samples []BanditSample, enabledModels []string, now time.Time, nextRev string) (WeightSnapshot, error) {
-	if len(enabledModels) == 0 || now.IsZero() || strings.TrimSpace(nextRev) == "" || nextRev == prev.Rev {
+	if len(enabledModels) == 0 || len(enabledModels) > MaxBucketModels || now.IsZero() || strings.TrimSpace(nextRev) == "" || nextRev == prev.Rev {
 		return WeightSnapshot{}, errors.New("invalid weight revision")
 	}
 	models := slices.Clone(enabledModels)
@@ -89,7 +92,7 @@ func RecomputeBucketWeights(prev WeightSnapshot, samples []BanditSample, enabled
 		}
 		rewards[s.ModelID] = append(rewards[s.ModelID], ComputeStepReward(s))
 	}
-	floor := min(0.10, 1/float64(len(models)))
+	const floor = 0.10
 	type bound struct{ target, low, high float64 }
 	bounds := make([]bound, len(models))
 	var sumLow, sumHigh float64
@@ -168,6 +171,9 @@ func (r ContextualBanditRouter) Select(view StrategyReadView, input RunInput, ca
 	}
 	now := view.Clock.Now()
 	weights := r.Buckets[input.ContextBucket].Weights
+	if len(weights) > MaxBucketModels || len(candidates) > MaxBucketModels {
+		return RouteCandidate{}, ErrNoRouteCandidate
+	}
 	var eligible []RouteCandidate
 	seen := map[string]bool{}
 	for _, c := range candidates {

@@ -48,7 +48,7 @@ func (k *Kernel) writeBlackboardTx(ctx context.Context, tx *sql.Tx, actor Identi
 		return ErrTransition
 	}
 	switch b.Kind {
-	case "evolution_log":
+	case "evolution_log", "gate_receipt":
 		return ErrAccessDenied // Reserved for the kernel verdict writer.
 	case "declassification":
 		if receipt == "" {

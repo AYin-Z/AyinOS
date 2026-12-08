@@ -2,14 +2,23 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 19:39:10 +08:00
-- **当前阶段**：v0.2 Sprint 3C 本地集成完成。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 20:06:04 +08:00
+- **当前阶段**：v0.2 Sprint 3 加固已通过本地验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## v0.2 Sprint 3 Hardening
+
+- Axis 为 Ring-2 契约盖冻结时间戳，按 `canary_ratio` 为同空间的自动路由 Run 分组，在派发事务中记录每个步骤的组别与实际模型。裁决按原始 Lens 回执的写入顺序重放累计观测；即使后续成功拉低了平均失败率，先前的越线仍会触发回滚。回滚恢复前序策略，写入 14 天冷却教训及六段审计。缺少计量的步骤不能支持晋级。[崩溃恢复回归](../../cmd/ayinosd/rsi_canary_test.go)
+- 基线、显式模型、Envoy 默认模型和 Bandit 在提交步骤前共同检查输入清关与 Lens 熔断期限。每桶最多 10 个启用模型，选择、观测窗及熔断采用同一领域时钟。[路由与重启回归](../../cmd/ayinosd/routing_test.go)
+- 飞书消息、审批与反应在去重事务内登记持久任务。ACK 后重启可恢复；未知 IM 写入保留待对账。L2 审批将原始摘要绑定到 Axis 等待门修订和 writer epoch。应用决策、推进策略及写入黑板回执共用一个事务。旧版缺少门绑定的待审批须重新登记。[飞书适配器](../../adapters/feishu/README.md) · [审批原子性回归](../../packages/axis/gate_approval_test.go)
+- Forge 对交付的 Web 包及审批源文件、飞书收件及投递、Lens 遥测及审计执行逐路径人工审批门禁。此处验收使用隔离实例、真实 Bubblewrap 和回环飞书服务。生产接入仍需提供模型计量回执与真实租户验证。[Forge 回归](../../ops/ayin-forge/tests/test_forge.py)
+
+九个 Go 模块通过 vet 与真实 Bubblewrap 环境下的 race 套件。Axis、Strata、Lens 的独立模块 race、嵌入 SPA 的 race 与无 CGO 静态构建通过。普通与优化 Python 模式各通过 8 项仓库检查，Forge 27 项均通过，迁移用例使用本地升级前备份的临时副本。
 
 ## v0.2 Sprint 3C Integration
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -37,7 +38,33 @@ const pressureFixtureBytes = 72 * 1024
 
 var pressureFixture = strings.Repeat("pressure ", pressureFixtureBytes/len("pressure "))
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db       *sql.DB
+	signalMu sync.Mutex
+	onSignal func(context.Context) error
+}
+
+// ObserveSignals installs a post-commit observer. Writers wait for the observer
+// before admitting another signal, preserving even short-lived guardrail breaches.
+func (s *Store) ObserveSignals(f func(context.Context) error) {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	s.onSignal = f
+}
+
+// WithSignalSnapshot serializes a window-close decision with signal commits.
+// It holds no database connection while the coordinator checks other ledgers.
+func (s *Store) WithSignalSnapshot(f func() error) error {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	return f()
+}
+func (s *Store) signalCommitted(ctx context.Context, err error) error {
+	if err != nil || s.onSignal == nil {
+		return err
+	}
+	return s.onSignal(ctx)
+}
 
 func Open(path string) (*Store, error) {
 	if path == "" || path == ":memory:" {
@@ -202,6 +229,8 @@ func (s *Store) RecordRunRework(ctx context.Context, trace Trace, step string) e
 	if err := validateTrace(trace); err != nil {
 		return err
 	}
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
 	if trace.Domain != "run.rework" || step == "" {
 		return ErrInvalidTrace
 	}
@@ -230,8 +259,12 @@ func (s *Store) RecordRunRework(ctx context.Context, trace Trace, step string) e
 		return tx.Commit()
 	}
 	var id, stamp string
-	err = tx.QueryRowContext(ctx, "SELECT signal_id,recorded_at FROM step_signals WHERE run_id=? AND step_id=? AND step_signal_id IS NULL AND recorded_at<=? ORDER BY recorded_at DESC,signal_id LIMIT 1", trace.Reference, step, trace.RecordedAt.UTC().Format(evolutionTimestamp)).Scan(&id, &stamp)
+	err = tx.QueryRowContext(ctx, "SELECT signal_id,recorded_at FROM step_signals WHERE run_id=? AND step_id=? AND step_signal_id IS NULL ORDER BY recorded_at DESC,signal_id LIMIT 1", trace.Reference, step).Scan(&id, &stamp)
 	if errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.ExecContext(ctx, "INSERT INTO pending_step_rework(signal_id,run_id,step_id,recorded_at) VALUES(?,?,?,?)", trace.ID, trace.Reference, step, trace.RecordedAt.UTC().Format(evolutionTimestamp))
+		if err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
 	if err != nil {
@@ -241,10 +274,14 @@ func (s *Store) RecordRunRework(ctx context.Context, trace Trace, step string) e
 	if err != nil {
 		return err
 	}
-	if err := recordRework(ctx, tx, ReworkSignal{SignalID: trace.ID, StepSignalID: id, ReworkDelaySec: int64(trace.RecordedAt.Sub(original) / time.Second), ReworkKind: "thumbs_down", RecordedAt: trace.RecordedAt}); err != nil {
+	observed := trace.RecordedAt
+	if observed.Before(original) {
+		observed = original
+	}
+	if err := recordRework(ctx, tx, ReworkSignal{SignalID: trace.ID, StepSignalID: id, ReworkDelaySec: int64(observed.Sub(original) / time.Second), ReworkKind: "thumbs_down", RecordedAt: observed}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.signalCommitted(ctx, tx.Commit())
 }
 
 type PassRate struct {

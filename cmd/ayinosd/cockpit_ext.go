@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -62,14 +63,31 @@ func (a *application) initCockpit(c config, policy *vessel.EgressPolicy) error {
 	a.cockpitDB = db
 	a.closeStores = append(a.closeStores, db.Close)
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,run TEXT NOT NULL,level TEXT NOT NULL CHECK(level IN ('L1','L2')),digest TEXT NOT NULL,title TEXT NOT NULL,host TEXT NOT NULL,path TEXT NOT NULL,rollback TEXT NOT NULL,expires INTEGER NOT NULL,decision TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL DEFAULT '');
+ UPDATE approvals SET decision='stale_unbound' WHERE level='L2' AND decision='';
  CREATE TABLE IF NOT EXISTS card_runs(tenant TEXT,app TEXT,message TEXT,run TEXT NOT NULL,step TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(tenant,app,message));
+ CREATE TABLE IF NOT EXISTS pilot_active(space TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, matter TEXT NOT NULL, contract BLOB NOT NULL, prior BLOB NOT NULL, candidate BLOB NOT NULL, diff TEXT NOT NULL, gate TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS canary_receipts(evolution_id TEXT NOT NULL,signal_id TEXT NOT NULL,breach TEXT NOT NULL,PRIMARY KEY(evolution_id,signal_id));
+ CREATE TABLE IF NOT EXISTS canary_observations(evolution_id TEXT NOT NULL, run_id TEXT NOT NULL, step_id TEXT NOT NULL, sample BLOB NOT NULL, PRIMARY KEY(evolution_id,run_id,step_id));
  CREATE TABLE IF NOT EXISTS pilot_heads(space TEXT PRIMARY KEY,snapshot BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS pilot_outcomes(id TEXT,verdict TEXT,matter TEXT NOT NULL,space TEXT NOT NULL,before BLOB NOT NULL,after BLOB NOT NULL,audit BLOB NOT NULL,projected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,verdict));`)
 	if err != nil {
 		return err
 	}
-	a.rsi = &rsiController{app: a, routes: policy.ProviderClearances()}
-	return a.rsi.reconcile(context.Background())
+	routes := policy.ProviderClearances()
+	for id := range routes {
+		if _, err := a.sentinel.DestinationClearance(id); err != nil {
+			delete(routes, id)
+		}
+	}
+	if c.profile == axis.ProfileDemo {
+		routes["cassette"] = vessel.T2Shareable
+	}
+	if len(routes) > axis.MaxBucketModels {
+		return errors.New("enabled routes exceed ten-percent exploration floor")
+	}
+	a.rsi = &rsiController{app: a, routes: routes}
+	a.traces.ObserveSignals(a.rsi.evaluateSignals)
+	return a.rsi.EvaluateCanaries(context.Background())
 }
 
 func privateDirectory(path string) error {
@@ -119,17 +137,7 @@ func (p *previewRequests) withRegistration(id string, visit func() error) error 
 	return visit()
 }
 
-type approvalItem struct {
-	ID       string    `json:"approval_id"`
-	Run      string    `json:"-"`
-	Digest   string    `json:"action_digest"`
-	Level    string    `json:"level"`
-	Title    string    `json:"title"`
-	Host     string    `json:"target_host"`
-	Path     string    `json:"target_path"`
-	Rollback string    `json:"rollback_plan"`
-	Expires  time.Time `json:"expires_at"`
-}
+type approvalItem = axis.GateApproval
 
 // Trusted action producers register the exact approved content digest. The
 // Cockpit accepts decisions only and cannot mint or change an intent.
@@ -138,23 +146,43 @@ func (a *application) requestApproval(ctx context.Context, item approvalItem) er
 	if err != nil || len(raw) != 32 || item.ID == "" || item.Host == "" || item.Path == "" || item.Rollback == "" || item.Level != "L2" && item.Level != "L1" {
 		return badRequest
 	}
-	if item.Expires.IsZero() {
-		item.Expires = time.Now().Add(30 * time.Minute)
+	now := time.Now()
+	if item.Level == "L2" {
+		now = a.kernel.DomainClock().Now()
 	}
-	if !item.Expires.After(time.Now()) {
+	if item.Expires.IsZero() {
+		item.Expires = now.Add(30 * time.Minute)
+	}
+	if !item.Expires.After(now) {
 		return badRequest
 	}
 	run, err := a.kernel.GetRun(ctx, item.Run)
 	if err != nil {
 		return err
 	}
-	_, err = a.cockpitDB.ExecContext(ctx, `INSERT INTO approvals(id,run,level,digest,title,host,path,rollback,expires) VALUES(?,?,?,?,?,?,?,?,?)`, item.ID, item.Run, item.Level, item.Digest, item.Title, item.Host, item.Path, item.Rollback, item.Expires.UnixMilli())
+	if item.Level == "L2" {
+		// Do not reuse an ID from the legacy unbound authority, including a
+		// previously acknowledged card which may still be delivered.
+		var exists bool
+		if err := a.cockpitDB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?)", item.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return axis.ErrTransition
+		}
+		err = a.kernel.RegisterGateApproval(ctx, item)
+	} else {
+		_, err = a.cockpitDB.ExecContext(ctx, `INSERT INTO approvals(id,run,level,digest,title,host,path,rollback,expires) VALUES(?,?,?,?,?,?,?,?,?)`, item.ID, item.Run, item.Level, item.Digest, item.Title, item.Host, item.Path, item.Rollback, item.Expires.UnixMilli())
+	}
 	if err == nil {
 		a.stream.Publish(web.StreamEvent{Type: "approval.pending", MatterID: run.MatterID, RunID: run.ID})
 	}
 	return err
 }
 func (a *application) pending(ctx context.Context, level string) ([]approvalItem, error) {
+	if level == "L2" {
+		return a.kernel.PendingGateApprovals(ctx, "")
+	}
 	rows, err := a.cockpitDB.QueryContext(ctx, `SELECT id,run,digest,level,title,host,path,rollback,expires FROM approvals WHERE level=? AND decision='' AND expires>? ORDER BY expires,id`, level, time.Now().UnixMilli())
 	if err != nil {
 		return nil, err
@@ -211,7 +239,7 @@ func (a *application) readMatter(ctx context.Context, c caller, m axis.Matter) e
 	return nil
 }
 func (a *application) decideApproval(ctx context.Context, c caller, id, digest, level, decision, space string) error {
-	if !(level == "L2" && (decision == "approve" || decision == "reject") || level == "L1" && decision == "undo") {
+	if level != "L1" || decision != "undo" {
 		return axis.ErrAccessDenied
 	}
 	var runID string
@@ -258,6 +286,71 @@ func (a *application) decideApproval(ctx context.Context, c caller, id, digest, 
 	return nil
 }
 
+// The kernel holds the exclusive delivery fence during the ACL checks and
+// strategy transition. The token or card binding is verified at that epoch.
+func (a *application) decideL2(ctx context.Context, c caller, d axis.GateApprovalDecision, authorize func(run string, epoch int64, visit func() error) error) error {
+	d.Actor = c.actor()
+	return a.kernel.DecideGateApproval(ctx, d, func(runID string, epoch int64, commit func() error) error {
+		return authorize(runID, epoch, func() error {
+			run, err := a.kernel.GetRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			if err := a.readInputs(ctx, c, run.ID, run.TaintEgressRank); err != nil {
+				return err
+			}
+			m, err := a.kernel.GetMatter(ctx, run.MatterID)
+			if err != nil {
+				return err
+			}
+			if _, err := a.writable(ctx, c, m); err != nil {
+				return err
+			}
+			if err := commit(); err != nil {
+				return err
+			}
+			a.stream.Publish(web.StreamEvent{Type: "approval.decided", MatterID: m.ID, RunID: run.ID, State: d.Decision})
+			return nil
+		})
+	})
+}
+
+func (a *application) decideWebApproval(w http.ResponseWriter, r *http.Request, c caller) error {
+	var q struct {
+		ID       string `json:"approval_id"`
+		Digest   string `json:"action_digest"`
+		Decision string `json:"decision"`
+	}
+	if body(r, &q) != nil || q.ID != r.PathValue("id") {
+		return badRequest
+	}
+	err := a.decideL2(r.Context(), c, axis.GateApprovalDecision{ID: q.ID, Digest: q.Digest, Decision: q.Decision}, func(_ string, epoch int64, apply func() error) error {
+		if c.scope == nil {
+			return apply()
+		}
+		cookie, err := r.Cookie("__Host-ayinos")
+		if err != nil {
+			return axis.ErrAccessDenied
+		}
+		checked := false
+		err = a.tokens.WithScopeAtEpoch(r.Context(), cookie.Value, epoch, func(scope vessel.TokenScope) error {
+			if _, ok := scope.AllowedTools["cockpit.decide"]; !ok || !scope.HumanSession || scope.Subject != c.subject {
+				return axis.ErrAccessDenied
+			}
+			checked = true
+			return apply()
+		})
+		if !checked {
+			return axis.ErrAccessDenied
+		}
+		return err
+	})
+	if err == nil {
+		w.WriteHeader(http.StatusNoContent)
+	}
+	return err
+}
+
 type provenanceDelivery struct {
 	body map[string]any
 	ref  strata.VersionRef
@@ -295,10 +388,9 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 			return nil, a.requestApproval(ctx, item)
 		}
 		var q struct {
-			Contract axis.EvolutionContract `json:"contract"`
-			Samples  []pilotSample          `json:"samples"`
-			Diff     string                 `json:"diff_summary"`
-			Gate     string                 `json:"gate_summary"`
+			Contract json.RawMessage `json:"contract"`
+			Diff     string          `json:"diff_summary"`
+			Gate     string          `json:"gate_summary"`
 		}
 		if body(r, &q) != nil {
 			return nil, badRequest
@@ -310,7 +402,14 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 		if _, err := a.writable(ctx, c, m); err != nil {
 			return nil, err
 		}
-		_, err = a.rsi.ProposeAndEvaluateRing2(ctx, id, q.Contract, q.Samples, q.Diff, q.Gate, time.Now())
+		contract, err := axis.DecodeEvolutionProposal(q.Contract)
+		if err != nil {
+			return nil, badRequest
+		}
+		_, err = a.rsi.ProposeAndEvaluateRing2(ctx, id, contract, q.Diff, q.Gate)
+		if errors.Is(err, axis.ErrObservationWindowOpen) {
+			return nil, nil
+		}
 		return nil, err
 	case "tree", "trace":
 		var m axis.Matter
@@ -393,16 +492,6 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 			out = append(out, item)
 		}
 		return map[string]any{"approvals": out}, nil
-	case "decide":
-		var q struct {
-			ID       string `json:"approval_id"`
-			Digest   string `json:"action_digest"`
-			Decision string `json:"decision"`
-		}
-		if body(r, &q) != nil || id != q.ID {
-			return nil, badRequest
-		}
-		return nil, a.decideApproval(ctx, c, id, q.Digest, "L2", q.Decision, "")
 	case "rollback":
 		if body(r, &struct{}{}) != nil {
 			return nil, badRequest
@@ -414,7 +503,7 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 		if _, err := a.writable(ctx, c, m); err != nil {
 			return nil, err
 		}
-		return nil, a.rsi.RollbackEvolution(ctx, id, c.subject, time.Now())
+		return nil, a.rsi.RollbackEvolution(ctx, id, c.subject)
 	case "previews", "preview.decide":
 		return a.previewOperation(r, c, op)
 	}

@@ -267,26 +267,35 @@ FROM card_actions WHERE tenant=? AND token_hash=?`, b.Tenant, hash[:]).Scan(
 		eventID, b.Tenant, hash[:]); err != nil {
 		return nil, err
 	}
+	stored.EventID = eventID
+	if err := enqueue(ctx, tx, "approval", b.Tenant, b.App, b.Chat, b.MessageID, eventID, stored, true); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	stored.EventID = eventID
 	return &stored, nil
 }
 
 // LookupActionIntent recovers a committed intent by a known delivery ID.
 // A replay alias resolves to the same downstream identity as the first click.
 func (i *Inbox) LookupActionIntent(ctx context.Context, tenant, eventID string) (ActionIntent, error) {
+	intent, _, err := i.lookupAction(ctx, tenant, eventID)
+	return intent, err
+}
+
+func (i *Inbox) lookupAction(ctx context.Context, tenant, eventID string) (ActionIntent, int64, error) {
+	var expires int64
 	if i.group != (GroupBinding{}) {
-		return ActionIntent{}, ErrScope
+		return ActionIntent{}, 0, ErrScope
 	}
 	intent := ActionIntent{ActionBinding: ActionBinding{Tenant: tenant}}
 	err := i.db.QueryRowContext(ctx, `
-SELECT app,chat,message,actor,approval_id,action_digest,kind,first_event
+SELECT app,chat,message,actor,approval_id,action_digest,kind,first_event,expires_ms
 FROM card_actions JOIN card_action_events USING(tenant,token_hash)
 WHERE tenant=? AND event_id=?`, tenant, eventID).Scan(
 		&intent.App, &intent.Chat, &intent.MessageID, &intent.Actor,
-		&intent.ApprovalID, &intent.ActionDigest, &intent.Kind, &intent.EventID)
+		&intent.ApprovalID, &intent.ActionDigest, &intent.Kind, &intent.EventID, &expires)
 	intent.Level = intent.Kind.callbackLevel()
-	return intent, err
+	return intent, expires, err
 }

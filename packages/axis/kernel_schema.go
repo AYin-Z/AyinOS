@@ -218,6 +218,22 @@ CREATE TABLE IF NOT EXISTS strategy_joins(
 CREATE TABLE IF NOT EXISTS strategy_gates(
  run TEXT PRIMARY KEY REFERENCES strategy_runs(run), gate TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS l2_approvals(
+ id TEXT PRIMARY KEY, run TEXT NOT NULL, matter TEXT NOT NULL, gate TEXT NOT NULL, step TEXT NOT NULL,
+ revision INTEGER NOT NULL, writer_epoch INTEGER NOT NULL, digest TEXT NOT NULL, title TEXT NOT NULL,
+ host TEXT NOT NULL,path TEXT NOT NULL,rollback TEXT NOT NULL,expires_ms INTEGER NOT NULL,
+ decision TEXT NOT NULL DEFAULT '' CHECK(decision IN ('','approve','reject')),
+ actor TEXT NOT NULL DEFAULT '',delivery_id TEXT NOT NULL DEFAULT '',receipt TEXT REFERENCES blackboard_entries(ref_id), applied_at_ms INTEGER,
+ FOREIGN KEY(run,matter) REFERENCES v2_runs(id,matter_id),
+ CHECK((decision='')=(receipt IS NULL) AND (decision='')=(applied_at_ms IS NULL))
+) STRICT;
+CREATE VIEW IF NOT EXISTS current_approval_gates AS
+ SELECT r.id AS run,r.matter_id AS matter,g.gate,r.checkpoint_seq AS revision,r.writer_epoch,
+ coalesce(json_extract(c.args,'$.step_id'),json_extract(r.state_blob,'$.step_id'),json_extract(r.state_blob,'$.blocked')) AS step
+ FROM v2_runs r JOIN strategy_gates g ON g.run=r.id
+ JOIN strategy_commands c ON c.run=r.id AND c.kind='RequestGate' AND json_extract(c.args,'$.id')=g.gate
+ AND c.seq=(SELECT max(seq) FROM strategy_commands WHERE run=r.id AND kind='RequestGate')
+ WHERE r.state='waiting_gate';
 CREATE TABLE IF NOT EXISTS context_pack_inputs(
  run TEXT NOT NULL REFERENCES v2_runs(id),step TEXT NOT NULL,pack_sha256 TEXT NOT NULL,refs TEXT NOT NULL CHECK(json_valid(refs)),
  PRIMARY KEY(run,step,pack_sha256)

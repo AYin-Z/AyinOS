@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/lens"
 	"ayinos/strata"
 	"ayinos/vessel"
 	"ayinos/web"
@@ -194,6 +195,9 @@ func sendOrchestrationJSON(w http.ResponseWriter, data any) {
 // Run the read projection (or reauthorize the previously assembled handoff)
 // and flush the last byte while both the session and IAM fences are held.
 func (a *application) deliverOrchestration(w http.ResponseWriter, r *http.Request, c caller, op string, data any) error {
+	if op == "decide" {
+		return a.decideWebApproval(w, r, c)
+	}
 	controller := http.NewResponseController(w)
 	deliver := func(epoch int64) error {
 		if r.Method == http.MethodGet || extendedMutation(op) {
@@ -494,20 +498,10 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		return nil, badRequest
 	}
 	in := axis.StartRunInput{RunInput: axis.RunInput{ID: q.ID, MatterID: m.ID, Strategy: q.Strategy, TaintEgressRank: rank}, Plan: q.Plan}
-	if in.Strategy == "single_agent" && in.Plan.Single.Model == "" {
-		routing := in.RunInput
-		if in.Plan.MaxEgressRank != nil {
-			routing.MaxEgressRank = *in.Plan.MaxEgressRank
-		}
-		model, err := a.rsi.selectModel(ctx, routing, m.SpaceID)
-		if err != nil {
-			return nil, err
-		}
-		if model != "" {
-			in.Plan.Single.Model = model
-			in.ContextBucket = m.SpaceID
-		}
+	if err := a.rsi.EvaluateCanaries(ctx); err != nil {
+		return nil, err
 	}
+	in.ContextBucket = m.SpaceID
 	if adopt {
 		var known bool
 		for _, e := range a.registry.Envoys {
@@ -795,6 +789,7 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 	}
 	env.ContextPackText = pack.Text
 	runner.Sandbox = a.sandbox
+	started := a.kernel.DomainClock().Now()
 	return runner.Run(ctx, env, vessel.EventStream{Write: func(ctx context.Context, e vessel.ExecutionEvent) error {
 		switch e.Kind {
 		case vessel.Progress:
@@ -824,11 +819,23 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 			if err := a.kernel.SettleStrategyStep(ctx, e.RunID, e.StepID, e.LeaseID, e.WriterEpoch, kind); err != nil {
 				return err
 			}
+			// Process exit alone cannot attest model cost or first-pass quality.
+			// Record a confirmed failure even when metering is unavailable.
+			var signalErr error
+			if e.Kind == vessel.Failed {
+				at := a.kernel.DomainClock().Now()
+				data, err := json.Marshal(map[string]any{"crash_or_timeout": true, "latency_ms": float64(at.Sub(started)) / float64(time.Millisecond)})
+				if err != nil {
+					return err
+				}
+				signalErr = a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "exit-" + e.LeaseID, RunID: e.RunID, StepID: e.StepID, ContextBucket: matter.SpaceID, ModelRoute: step.Model, RecordedAt: at, ProxySignalsJSON: data})
+			}
 			a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, State: string(kind)})
 			err := a.sandbox.RetireEmptyCgroup(vessel.LeaseCgroupPath(e.StepID, e.LeaseID))
-			if !errors.Is(err, os.ErrNotExist) {
-				return err
+			if errors.Is(err, os.ErrNotExist) {
+				err = nil
 			}
+			return errors.Join(err, signalErr)
 		}
 		return nil
 	}})

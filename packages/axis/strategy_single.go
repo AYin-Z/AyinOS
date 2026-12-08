@@ -131,13 +131,13 @@ func (SingleAgentStrategy) OnEvent(_ StrategyReadView, blob json.RawMessage, e S
 		}
 		if result.Continue {
 			if s.Turn%s.Config.SoftPromptTurns == 0 {
-				return checkpoint(s, command("RequestGate", RequestGate{ID: s.StepID + "/continue", Reason: "soft turn threshold: continue or stop"}))
+				return checkpoint(s, command("RequestGate", RequestGate{StepID: s.StepID, ID: s.StepID + "/continue", Reason: "soft turn threshold: continue or stop"}))
 			}
 			return s.dispatch()
 		}
 		if s.Config.RequireGate {
 			s.AwaitingVerification = true
-			return checkpoint(s, command("RequestGate", RequestGate{ID: s.StepID + "/verify", Reason: "deterministic_gate"}))
+			return checkpoint(s, command("RequestGate", RequestGate{StepID: s.StepID, ID: s.StepID + "/verify", Reason: "deterministic_gate"}))
 		}
 		s.Outcome = "succeeded"
 	case GateDecided:

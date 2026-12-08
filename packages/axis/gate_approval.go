@@ -1,0 +1,147 @@
+package axis
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+// GateApproval binds one human-reviewed digest to the Axis checkpoint which
+// requested it. StepID is the dispatch step (or blocked DAG node) at that gate.
+type GateApproval struct {
+	ID       string    `json:"approval_id"`
+	Run      string    `json:"-"`
+	Digest   string    `json:"action_digest"`
+	Level    string    `json:"level"`
+	Title    string    `json:"title"`
+	Host     string    `json:"target_host"`
+	Path     string    `json:"target_path"`
+	Rollback string    `json:"rollback_plan"`
+	Expires  time.Time `json:"expires_at"`
+}
+
+func (k *Kernel) RegisterGateApproval(ctx context.Context, a GateApproval) error {
+	if a.Level != "L2" || !validDigest(a.Digest) || a.ID == "" || a.Host == "" || a.Path == "" || a.Rollback == "" {
+		return ErrTransition
+	}
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		if a.Expires.UnixMilli() <= k.clock.Now().UnixMilli() {
+			return ErrTransition
+		}
+		// Older built-in checkpoints predate RequestGate.StepID. Their state blob
+		// contains the same single-agent step ID or blocked DAG node.
+		return changed(tx.ExecContext(ctx, `INSERT INTO l2_approvals(id,run,matter,gate,step,revision,writer_epoch,digest,title,host,path,rollback,expires_ms)
+ SELECT ?,g.run,g.matter,g.gate,g.step,g.revision,g.writer_epoch,?,?,?,?,?,? FROM current_approval_gates g
+ WHERE g.run=? AND length(g.step)>0 AND NOT EXISTS (SELECT 1 FROM l2_approvals a WHERE a.run=g.run AND a.gate=g.gate
+ AND a.revision=g.revision AND a.writer_epoch=g.writer_epoch AND a.decision='' AND a.expires_ms>?)`,
+			a.ID, a.Digest, a.Title, a.Host, a.Path, a.Rollback, a.Expires.UnixMilli(), a.Run, k.clock.Now().UnixMilli()))
+	})
+}
+
+func (k *Kernel) PendingGateApprovals(ctx context.Context, run string) ([]GateApproval, error) {
+	var out []GateApproval
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT a.id,a.run,a.digest,a.title,a.host,a.path,a.rollback,a.expires_ms
+ FROM l2_approvals a JOIN current_approval_gates g USING (run,matter,gate,step,revision,writer_epoch)
+ WHERE a.decision='' AND a.expires_ms>? AND (?='' OR a.run=?) ORDER BY a.expires_ms,a.id`, k.clock.Now().UnixMilli(), run, run)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			a := GateApproval{Level: "L2"}
+			var ms int64
+			if err := rows.Scan(&a.ID, &a.Run, &a.Digest, &a.Title, &a.Host, &a.Path, &a.Rollback, &ms); err != nil {
+				return err
+			}
+			a.Expires = time.UnixMilli(ms).UTC()
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+type GateApprovalDecision struct {
+	ID, Digest, Decision, DeliveryID string
+	Actor                            Identity
+}
+
+// DecideGateApproval takes the exclusive delivery fence because advancing a
+// strategy may promote taint. The caller checks transport authority under that
+// fence and holds its live session until commit returns.
+func (k *Kernel) DecideGateApproval(ctx context.Context, d GateApprovalDecision, authorize func(run string, epoch int64, commit func() error) error) error {
+	if !d.Actor.human() || (d.Decision != "approve" && d.Decision != "reject") || authorize == nil {
+		return ErrAccessDenied
+	}
+	k.delivery.Lock()
+	defer k.delivery.Unlock()
+	var run string
+	var epoch int64
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT a.run,i.grant_epoch FROM l2_approvals a,iam_meta i WHERE a.id=? AND a.digest=? AND i.singleton=1", d.ID, d.Digest).Scan(&run, &epoch)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrAccessDenied
+	}
+	if err != nil {
+		return err
+	}
+	return authorize(run, epoch, func() error {
+		return k.orchestrationWithinDelivery(ctx, func(t transition) error {
+			return t.applyGateApproval(run, d)
+		})
+	})
+}
+
+func (t transition) applyGateApproval(run string, d GateApprovalDecision) error {
+	ctx, k := t.ctx, t.k
+	var gate, matter, step, decision, actor, delivery string
+	var rev, writer, expires int64
+	err := t.tx.QueryRowContext(ctx, `SELECT gate,matter,step,revision,writer_epoch,decision,actor,delivery_id,expires_ms FROM l2_approvals WHERE id=? AND run=? AND digest=?`, d.ID, run, d.Digest).Scan(&gate, &matter, &step, &rev, &writer, &decision, &actor, &delivery, &expires)
+	if err != nil {
+		return err
+	}
+	var space string
+	var rank EgressRank
+	if err := t.tx.QueryRowContext(ctx, "SELECT space_id,max_egress_rank FROM matters WHERE id=?", matter).Scan(&space, &rank); err != nil {
+		return err
+	}
+	if err := requireGrant(ctx, t.tx, GrantKey{PrincipalID: d.Actor.id, SpaceID: space, Role: "write"}, rank); err != nil {
+		return err
+	}
+	if decision != "" {
+		if d.DeliveryID != "" && delivery == d.DeliveryID && decision == d.Decision && actor == d.Actor.id {
+			return nil
+		}
+		return ErrTransition
+	}
+	if expires <= k.clock.Now().UnixMilli() {
+		return ErrTransition
+	}
+	var live bool
+	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM current_approval_gates WHERE run=? AND matter=? AND revision=? AND writer_epoch=? AND gate=? AND step=? AND NOT EXISTS (SELECT 1 FROM strategy_events WHERE run=? AND kind='gate_decided' AND source=?))`, run, matter, rev, writer, gate, step, run, gate).Scan(&live); err != nil {
+		return err
+	}
+	if !live {
+		return ErrTransition
+	}
+	payload, err := json.Marshal(GateDecision{Approved: d.Decision == "approve"})
+	if err != nil {
+		return err
+	}
+	if err := t.event(run, StrategyEvent{Kind: GateDecided, SourceID: gate, Payload: payload}, false); err != nil {
+		return err
+	}
+	ref := "gate-receipt-" + ArtifactDigest(d.ID)
+	// A kernel receipt contains only the human decision and digest. Its rank
+	// preserves the approval's matter clearance and final checkpoint taint.
+	_, err = t.tx.ExecContext(ctx, `INSERT INTO blackboard_entries(ref_id,matter_id,producer_run_id,kind,space_id,egress_rank,summary,created_at)
+ SELECT ?,r.matter_id,r.id,'gate_receipt',m.space_id,max(m.max_egress_rank,r.taint_egress_rank),?,? FROM v2_runs r JOIN matters m ON m.id=r.matter_id WHERE r.id=?`, ref, d.Decision+" "+d.Digest, k.timestamp(), run)
+	if err != nil {
+		return err
+	}
+	return changed(t.tx.ExecContext(ctx, `UPDATE l2_approvals SET decision=?,actor=?,delivery_id=?,receipt=?,applied_at_ms=? WHERE id=? AND decision=''`, d.Decision, d.Actor.id, d.DeliveryID, ref, k.clock.Now().UnixMilli(), d.ID))
+}

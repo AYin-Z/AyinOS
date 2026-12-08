@@ -7,9 +7,10 @@ import (
 
 // StrategyReadView contains the immutable inputs to a single state transition.
 type StrategyReadView struct {
-	Clock         DomainClock
-	CheckpointSeq int64
-	Inputs        []BlackboardEntry
+	Clock                   DomainClock
+	CheckpointSeq           int64
+	Inputs                  []BlackboardEntry
+	unreadableDispatchInput bool
 }
 
 type StrategyEvent struct {

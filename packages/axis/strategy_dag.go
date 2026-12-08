@@ -235,7 +235,7 @@ func (s SupervisorDAGStrategy) schedule(d *dagState) (json.RawMessage, []Command
 		d.Outcome = "failed"
 	} else if blocked != "" {
 		d.Blocked = blocked
-		cmds = append(cmds, command("RequestGate", RequestGate{ID: d.RunID + "/escalation/" + blocked, Reason: "no escalation route clears current taint; retry original route?"}))
+		cmds = append(cmds, command("RequestGate", RequestGate{StepID: blocked, ID: d.RunID + "/escalation/" + blocked, Reason: "no escalation route clears current taint; retry original route?"}))
 	} else {
 		d.Outcome = "succeeded"
 	}

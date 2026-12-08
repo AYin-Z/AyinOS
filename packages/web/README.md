@@ -7,12 +7,15 @@
 | 路径（统一前缀 `/api/v1`） | 行为 |
 | --- | --- |
 | `GET /matters/{id}/tree`、`GET /runs/{id}/trace` | 读取可见的编排节点、黑板消息和运行事件。 |
-| `GET /approvals?state=pending`、`POST /approvals/{id}/decide` | 读取 L2 意图，提交 `approval_id`、`action_digest`、`decision`。决定须在 TTL 内，并复核当前运行输入及事项写权。 |
+| `GET /approvals?state=pending`、`POST /approvals/{id}/decide` | 读取 L2 意图，提交 `approval_id`、`action_digest`、`decision`。决定须在 TTL 内，并复核当前运行输入及事项写权。Axis 在同一事务推进对应的等待门、写入黑板回执并登记已应用状态。门已推进或 writer epoch 已变化时返回 409。 |
 | `GET /evolutions/daily-digest`、`POST /evolutions/{id}/rollback` | 按 UTC 日和可见空间投影。对当前晋级修订提交空对象即可恢复前序快照。 |
 | `GET /previews`、`POST /runs/{id}/preview/decide` | 列举活跃候选，父页面提交 `{"decision":"adopt"}` 或 `{"decision":"discard"}`。 |
 | `GET /lens/summary`、`GET /assets/nodes`、`GET /strata/provenance/{id}` | 返回可见的预算、Run 与指标，本机节点，以及按当前版本和出口等级清关的来源。 |
 
-同 UID 的私有 UDS 另接受两种生产者请求。`POST /runs/{id}/approval-intents` 登记精确意图、SHA-256 摘要和过期时间，默认 30 分钟。`POST /matters/{id}/evaluate-ring2` 接受已有 `system.evolution` 事项的 `contract`、带 `model_id` 的 `samples`、`diff_summary` 与 `gate_summary`。成功的当前修订用于后续未指定模型的 single_agent Run。策略收据持久化至 `cockpit.db`，可在重启后重放。
+同 UID 的私有 UDS 接受两种生产者请求。
+
+- `POST /runs/{id}/approval-intents` 登记精确意图、SHA-256 摘要和过期时间，默认 30 分钟。L2 登记时 Run 必须已进入等待门。Axis 将意图绑定到事项、Run、步骤、门、检查点修订及 writer epoch。升级前缺少门绑定的待批 L2 标为 `stale_unbound`，生产者需在当前等待门重新登记。
+- `POST /matters/{id}/evaluate-ring2` 接受已有 `system.evolution` 事项的 `contract`、`diff_summary` 与 `gate_summary`。首次冻结时间由 Axis 产生。请求中的 `samples` 会返回 400。观察期内接受提案返回 204。自动路由按空间和 Run 确定性分配实验组或对照组，显式指定模型仍执行清关和熔断检查。步级观测来自与派发记录匹配的 Lens 原始遥测。晋级需要观测窗结束、样本达标及护栏通过。缺少模型计量的成功退出不能作为晋级证据。
 
 `--evolution-log-dir` 默认为实例目录的 `evolution-logs/`，创建权限 0700。首次裁决写入 `EVO-*.md`，后续人工回滚写入 `rollbacks/EVO-*.md`。隔离配置使用实例内的审计目录。`--feishu-env` 读取私有凭据文件，demo 与 private-bench 配置拒绝该选项。显式 `FEISHU_OWNER_OPEN_ID` 将主人面的指定发件人绑定至 owner，外派群绑定单一 `external:<slug>` 空间。收件箱位于实例的 `feishu-inbox.db`。飞书测试使用本机模拟 WS/OpenAPI；宿主接入登录和 TLS 后方可使用生产浏览器会话及独立 HTTPS 预览源。
 

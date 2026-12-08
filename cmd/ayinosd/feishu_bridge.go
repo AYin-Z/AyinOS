@@ -58,15 +58,9 @@ func (a *application) startFeishu(ctx context.Context, c config) error {
 		return err
 	}
 	live := &liveFeishu{ctx, make(chan struct{}, 32), a, f, inbox, b}
-	// Inbound payloads, identities, and remote errors never enter operational logs.
-	report := func(kind string, err error) {
-		if err != nil {
-			log.Printf("Feishu %s handler did not complete", kind)
-		}
-	}
-	b.MessageHandler = func(ctx context.Context, m feishu.InboundMessage) { report("message", live.message(ctx, m)) }
-	b.FeedbackHandler = func(ctx context.Context, f feishu.ReworkFeedback) { report("feedback", live.feedback(ctx, f)) }
-	b.ApprovalHandler = func(ctx context.Context, v feishu.ApprovalAction) { report("approval", live.approve(ctx, v)) }
+	b.MessageHandler = live.message
+	b.FeedbackHandler = live.feedback
+	b.ApprovalHandler = live.approve
 	a.serving.Go(func() {
 		if err := b.Run(ctx); ctx.Err() == nil && err != nil {
 			a.serveErr <- err
@@ -110,22 +104,32 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		return axis.ErrAccessDenied
 	}
 	input := axis.StartRunInput{RunInput: axis.RunInput{ID: run, MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: rank}, Plan: axis.RunPlan{Goal: msg.Text, Single: axis.SingleAgentConfig{ReadOnly: true, DestClearance: &rank}}}
-	model, err := a.rsi.selectModel(ctx, input.RunInput, m.SpaceID)
-	if err != nil {
+	input.ContextBucket = m.SpaceID
+	if err := a.rsi.EvaluateCanaries(ctx); err != nil {
 		return err
 	}
-	input.Plan.Single.Model = model
-	existing, err := a.kernel.GetMatter(ctx, m.ID)
+	// Reconcile the deterministic run ID before issuing another Axis write.
+	receipt, err := a.kernel.GetRun(ctx, run)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		err = a.kernel.StartMatterRun(checked, m, input)
 	case err == nil:
-		if existing.SpaceID != m.SpaceID || existing.MaxEgressRank != rank {
-			return axis.ErrAccessDenied
+		if receipt.MatterID != m.ID {
+			return feishu.ErrConflict
 		}
-		err = a.kernel.StartOrchestratedRun(checked, input)
-	}
-	if err != nil {
+	case errors.Is(err, sql.ErrNoRows):
+		existing, err := a.kernel.GetMatter(ctx, m.ID)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			err = a.kernel.StartMatterRun(checked, m, input)
+		case err == nil:
+			if existing.SpaceID != m.SpaceID || existing.MaxEgressRank != rank {
+				return axis.ErrAccessDenied
+			}
+			err = a.kernel.StartOrchestratedRun(checked, input)
+		}
+		if err != nil {
+			return err
+		}
+	default:
 		return err
 	}
 	commands, err := a.kernel.StrategyCommands(ctx, run, 0)
@@ -145,11 +149,33 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		return axis.ErrTransition
 	}
 	a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: m.ID, RunID: run, StepID: step.ID, State: "dispatched"})
-	if err := a.traces.Put(ctx, lens.Trace{ID: surfaceID("dispatch", run), Domain: "run.dispatch", Reference: run, RecordedAt: time.Now(), Detail: "run.dispatch"}); err != nil {
+	traceID := surfaceID("dispatch", run)
+	trace, err := a.traces.Get(ctx, traceID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		err = a.traces.Put(ctx, lens.Trace{ID: traceID, Domain: "run.dispatch", Reference: run, RecordedAt: time.Now(), Detail: "run.dispatch"})
+	case err == nil && (trace.Reference != run || trace.Domain != "run.dispatch"):
+		return feishu.ErrConflict
+	}
+	if err != nil {
 		return err
 	}
 	if !msg.ReplyReserved {
 		return nil
+	}
+	claimed, err := f.inbox.ReplyClaimed(ctx, msg)
+	if err != nil {
+		return err
+	}
+	if claimed {
+		// The deterministic run belongs to this exact inbound message.
+		// A durable card_runs row confirms both the IM reply and its binding.
+		var bound bool
+		err = a.cockpitDB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM card_runs WHERE tenant=? AND app=? AND run=? AND step=?)", msg.Tenant, msg.App, run, step.ID).Scan(&bound)
+		if err == nil && !bound {
+			return errors.New("Feishu reply claim awaits an IM receipt")
+		}
+		return err
 	}
 	select {
 	case f.slots <- struct{}{}:
@@ -157,14 +183,33 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		return feishu.ErrCardQuota
 	}
 	updates, unsubscribe := a.stream.Subscribe(web.TicketTarget{MatterID: m.ID, RunID: run})
+	attached := make(chan struct{})
+	finished := make(chan error, 1)
 	a.serving.Go(func() {
 		defer func() { <-f.slots }()
 		defer unsubscribe()
-		if err := f.runCard(f.lifetime, msg, run, step.ID, c, m, rank, read.GrantEpoch, updates); err != nil && f.lifetime.Err() == nil {
+		err := f.runCard(f.lifetime, msg, run, step.ID, c, m, rank, read.GrantEpoch, updates, attached)
+		finished <- err
+		if err != nil && f.lifetime.Err() == nil {
 			log.Print("Feishu card delivery stopped")
 		}
 	})
-	return nil
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-attached:
+		return nil
+	case err := <-finished:
+		select {
+		case <-attached:
+			return nil
+		default:
+		}
+		if err == nil {
+			return errors.New("Feishu card ended before its reply receipt")
+		}
+		return err
+	}
 }
 func (f *liveFeishu) allowDelivery(ctx context.Context, run, space string, c caller, rank axis.EgressRank, grantEpoch int64) (bool, error) {
 	state, err := f.app.kernel.GetRun(ctx, run)
@@ -184,7 +229,7 @@ func (f *liveFeishu) allowDelivery(ctx context.Context, run, space string, c cal
 	d, err := f.app.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: c.subject, SpaceID: space, Role: "read_full"}, state.TaintEgressRank)
 	return d.Allowed && d.GrantEpoch == grantEpoch, err
 }
-func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run, step string, c caller, m axis.Matter, rank axis.EgressRank, grantEpoch int64, updates <-chan web.StreamEvent) error {
+func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run, step string, c caller, m axis.Matter, rank axis.EgressRank, grantEpoch int64, updates <-chan web.StreamEvent, attached chan<- struct{}) error {
 	a := f.app
 	delivery := func(ctx context.Context) (bool, error) {
 		return f.allowDelivery(ctx, run, m.SpaceID, c, rank, grantEpoch)
@@ -252,9 +297,16 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 		}
 		// Subscribe before querying the first snapshot so new approvals cannot be missed.
 		var pending bool
-		err := a.cockpitDB.QueryRowContext(cardCtx, "SELECT EXISTS(SELECT 1 FROM approvals WHERE run=? AND decision='' AND expires>?)", run, time.Now().UnixMilli()).Scan(&pending)
+		err := a.cockpitDB.QueryRowContext(cardCtx, "SELECT EXISTS(SELECT 1 FROM approvals WHERE level='L1' AND run=? AND decision='' AND expires>?)", run, time.Now().UnixMilli()).Scan(&pending)
 		if err != nil {
 			return
+		}
+		if !pending {
+			approvals, err := a.kernel.PendingGateApprovals(cardCtx, run)
+			if err != nil {
+				return
+			}
+			pending = len(approvals) > 0
 		}
 		if !send(feishu.CardEvent{Delta: "Run dispatched: " + run}) {
 			return
@@ -295,6 +347,9 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 			if u.Operation == feishu.CardCreate {
 				_, mid := session.IDs()
 				_, err := a.cockpitDB.ExecContext(frame, "INSERT INTO card_runs(tenant,app,message,run,step,epoch) VALUES(?,?,?,?,?,?)", msg.Tenant, msg.App, mid, run, step, grantEpoch)
+				if err == nil {
+					close(attached)
+				}
 				return err
 			}
 			return nil
@@ -304,6 +359,37 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 func (f *liveFeishu) approve(ctx context.Context, event feishu.ApprovalAction) error {
 	if f.config.SurfaceMode == "project_group" || event.Actor == "" {
 		return axis.ErrAccessDenied
+	}
+	if event.Level == feishu.LevelL2 {
+		if event.EventID == "" {
+			return axis.ErrAccessDenied
+		}
+		c := caller{subject: f.subject(event.Actor)}
+		return f.app.decideL2(ctx, c, axis.GateApprovalDecision{ID: event.ApprovalID, Digest: event.ActionDigest, Decision: string(event.Kind), DeliveryID: surfaceID("approval-event", event.Tenant, event.App, event.EventID)}, func(run string, epoch int64, apply func() error) error {
+			var bound int64
+			err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT epoch FROM card_runs WHERE tenant=? AND app=? AND message=? AND run=?", event.Tenant, event.App, event.MessageID, run).Scan(&bound)
+			if errors.Is(err, sql.ErrNoRows) {
+				return axis.ErrAccessDenied
+			}
+			if err != nil {
+				return err
+			}
+			if bound != epoch {
+				return axis.ErrAccessDenied
+			}
+			space := f.config.SpaceID
+			if space == "" {
+				space = "owner:personal"
+			}
+			ok, err := f.allowDelivery(ctx, run, space, c, axis.T1OwnerCloud, bound)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return axis.ErrAccessDenied
+			}
+			return apply()
+		})
 	}
 	return f.app.kernel.WithGrantEpoch(ctx, func(epoch int64) error {
 		var bound int64

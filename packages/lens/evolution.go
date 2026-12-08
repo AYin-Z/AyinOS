@@ -10,7 +10,12 @@ import (
 )
 
 const evolutionSchema = `
-	CREATE TABLE IF NOT EXISTS step_signals(
+	CREATE TABLE IF NOT EXISTS route_breakers(
+        model_route TEXT PRIMARY KEY, tripped_at TEXT NOT NULL, cooldown_until TEXT NOT NULL, reason TEXT NOT NULL);
+	CREATE TABLE IF NOT EXISTS pending_step_rework(
+  signal_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,step_id TEXT NOT NULL,recorded_at TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS pending_step_rework_target ON pending_step_rework(run_id,step_id);
+ CREATE TABLE IF NOT EXISTS step_signals(
 		signal_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, step_id TEXT NOT NULL,
 		context_bucket TEXT NOT NULL, model_route TEXT NOT NULL, proxy_signals_json TEXT,
 		rework_delay_sec INTEGER, rework_kind TEXT,
@@ -18,7 +23,9 @@ const evolutionSchema = `
 		step_signal_id TEXT,
 		CHECK((step_signal_id IS NULL AND proxy_signals_json IS NOT NULL AND rework_delay_sec IS NULL AND rework_kind IS NULL)
 			OR (step_signal_id IS NOT NULL AND proxy_signals_json IS NULL AND rework_delay_sec IS NOT NULL AND rework_delay_sec>=0 AND rework_kind IS NOT NULL)));
-	CREATE INDEX IF NOT EXISTS step_signals_bucket_time ON step_signals(context_bucket,recorded_at,signal_id);
+	CREATE TRIGGER IF NOT EXISTS immutable_signal_update BEFORE UPDATE ON step_signals BEGIN SELECT RAISE(ABORT,'immutable step signal'); END;
+    CREATE TRIGGER IF NOT EXISTS immutable_signal_delete BEFORE DELETE ON step_signals BEGIN SELECT RAISE(ABORT,'immutable step signal'); END;
+    CREATE INDEX IF NOT EXISTS step_signals_bucket_time ON step_signals(context_bucket,recorded_at,signal_id);
 	CREATE TABLE IF NOT EXISTS evolution_lessons(
 		lesson_id TEXT PRIMARY KEY NOT NULL, hypothesis_hash TEXT NOT NULL UNIQUE, ring INTEGER NOT NULL,
 		verdict TEXT NOT NULL CHECK(verdict IN ('PROMOTED','ROLLED_BACK','INCONCLUSIVE','REJECTED')),
@@ -73,23 +80,46 @@ func validEvolutionTime(at time.Time) bool {
 }
 
 func (s *Store) RecordStepSignal(ctx context.Context, signal StepSignal) error {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
 	proxy := string(signal.ProxySignalsJSON)
 	if signal.SignalID == "" || signal.RunID == "" || signal.StepID == "" || signal.ContextBucket == "" ||
 		signal.ModelRoute == "" || !strings.HasPrefix(strings.TrimSpace(proxy), "{") || !json.Valid(signal.ProxySignalsJSON) ||
 		signal.StepSignalID != "" || signal.ReworkDelaySec != nil || signal.ReworkKind != "" || !validEvolutionTime(signal.RecordedAt) {
 		return errors.New("invalid step signal")
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO step_signals
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO step_signals
 		(signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,security_veto,recorded_at)
 		VALUES (?,?,?,?,?,?,?,?)`, signal.SignalID, signal.RunID, signal.StepID, signal.ContextBucket, signal.ModelRoute,
 		proxy, signal.SecurityVeto, signal.RecordedAt.UTC().Format(evolutionTimestamp))
-	return err
+	if err != nil {
+		return err
+	}
+	// A card can receive feedback before the meter submits its originating
+	// observation. Bind it to this run/step once and preserve the raw trace time.
+	stamp := signal.RecordedAt.UTC().Format(evolutionTimestamp)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO step_signals(signal_id,run_id,step_id,context_bucket,model_route,rework_delay_sec,rework_kind,security_veto,recorded_at,step_signal_id)
+ SELECT signal_id,run_id,step_id,?,?,max(0,unixepoch(recorded_at)-unixepoch(?)),'thumbs_down',0,max(recorded_at,?),?
+ FROM pending_step_rework WHERE run_id=? AND step_id=?`, signal.ContextBucket, signal.ModelRoute, stamp, stamp, signal.SignalID, signal.RunID, signal.StepID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM pending_step_rework WHERE run_id=? AND step_id=?", signal.RunID, signal.StepID); err != nil {
+		return err
+	}
+	return s.signalCommitted(ctx, tx.Commit())
 }
 
 // RecordReworkSignal appends a delayed observation using the bucket and route
 // recorded on the original step. Multiple rework observations can reference it.
 func (s *Store) RecordReworkSignal(ctx context.Context, signal ReworkSignal) error {
-	return recordRework(ctx, s.db, signal)
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	return s.signalCommitted(ctx, recordRework(ctx, s.db, signal))
 }
 
 type signalWriter interface {
@@ -113,6 +143,15 @@ func recordRework(ctx context.Context, db signalWriter, signal ReworkSignal) err
 // QueryBucketSignals returns proxy and rework observations in recording order
 // at or after since. A zero since selects the entire bucket.
 func (s *Store) QueryBucketSignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
+	return s.bucketSignals(ctx, bucket, since, "recorded_at,signal_id")
+}
+
+// Canary replay follows commit order so a threshold crossed before a later
+// passing sample remains visible even after an interruption between stores.
+func (s *Store) QueryCanarySignals(ctx context.Context, bucket string, since time.Time) ([]StepSignal, error) {
+	return s.bucketSignals(ctx, bucket, since, "rowid")
+}
+func (s *Store) bucketSignals(ctx context.Context, bucket string, since time.Time, order string) ([]StepSignal, error) {
 	if bucket == "" || (!since.IsZero() && !validEvolutionTime(since)) {
 		return nil, errors.New("invalid signal query")
 	}
@@ -122,7 +161,7 @@ func (s *Store) QueryBucketSignals(ctx context.Context, bucket string, since tim
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT signal_id,run_id,step_id,context_bucket,model_route,proxy_signals_json,
 		rework_delay_sec,coalesce(rework_kind,''),security_veto,recorded_at,coalesce(step_signal_id,'')
-		FROM step_signals WHERE context_bucket=? AND recorded_at>=? ORDER BY recorded_at,signal_id`, bucket, cutoff)
+		FROM step_signals WHERE context_bucket=? AND recorded_at>=? ORDER BY `+order, bucket, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +261,9 @@ func recordLesson(ctx context.Context, db interface {
 		VALUES (?,?,?,?,?,?,?) ON CONFLICT(hypothesis_hash) DO UPDATE SET
 		lesson_id=excluded.lesson_id, ring=excluded.ring, verdict=excluded.verdict, summary=excluded.summary,
 		cooldown_until=excluded.cooldown_until, created_at=excluded.created_at
-		WHERE (evolution_lessons.created_at<excluded.created_at AND
+		WHERE ((evolution_lessons.created_at<excluded.created_at OR
+            (? AND evolution_lessons.created_at=excluded.created_at AND excluded.verdict='ROLLED_BACK'
+               AND evolution_lessons.ring=2 AND excluded.ring=2 AND evolution_lessons.lesson_id!=excluded.lesson_id)) AND
 			(evolution_lessons.cooldown_until IS NULL OR evolution_lessons.cooldown_until<=excluded.created_at
 			OR (? AND evolution_lessons.verdict='ROLLED_BACK' AND excluded.verdict='ROLLED_BACK'
 				AND evolution_lessons.ring=2 AND excluded.ring=2 AND evolution_lessons.cooldown_until<=excluded.cooldown_until)))
@@ -230,7 +271,7 @@ func recordLesson(ctx context.Context, db interface {
 			AND evolution_lessons.ring=excluded.ring AND evolution_lessons.verdict=excluded.verdict
 			AND evolution_lessons.summary=excluded.summary AND evolution_lessons.cooldown_until IS excluded.cooldown_until)
 		RETURNING lesson_id`, lesson.LessonID, lesson.HypothesisHash, lesson.Ring, lesson.Verdict, lesson.Summary, until,
-		lesson.CreatedAt.UTC().Format(evolutionTimestamp), pilot).Scan(&id)
+		lesson.CreatedAt.UTC().Format(evolutionTimestamp), pilot, pilot).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrLessonConflict
 	}

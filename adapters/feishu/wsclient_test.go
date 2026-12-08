@@ -90,7 +90,7 @@ func TestSecretFile(t *testing.T) {
 			t.Fatal("accepted nonregular credential path")
 		}
 	}
-	for _, mode := range []os.FileMode{0644, 0640} {
+	for _, mode := range []os.FileMode{0700, 0644, 0640, 0400} {
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -223,6 +223,12 @@ func newMockFeishu(t *testing.T) *mockFeishu {
 			fmt.Fprint(w, `{"code":0,"data":{"card_id":"entity"}}`)
 		case strings.HasSuffix(r.URL.Path, "/reply") || r.URL.Path == "/open-apis/im/v1/messages":
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"reply"}}`)
+		case strings.HasSuffix(r.URL.Path, "/settings"):
+			if r.Method != http.MethodPatch {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			fmt.Fprint(w, `{"code":0}`)
 		case r.Method == "PUT" || r.Method == "DELETE":
 			fmt.Fprint(w, `{"code":0}`)
 		default:
@@ -367,7 +373,7 @@ func TestWSBridgeEndToEnd(t *testing.T) {
 	result := make(chan error, 1)
 	var authorized atomic.Bool
 	authorized.Store(true)
-	b.MessageHandler = func(ctx context.Context, msg InboundMessage) {
+	b.MessageHandler = func(ctx context.Context, msg InboundMessage) error {
 		received <- msg
 		session, err := b.NewCardPublisher(ctx, msg, func(context.Context) (bool, error) { return authorized.Load(), nil })
 		if err == nil {
@@ -375,11 +381,12 @@ func TestWSBridgeEndToEnd(t *testing.T) {
 			err = i.RunCard(ctx, CardOptions{Tenant: msg.Tenant, App: msg.App, Chat: msg.ChatID}, events, session.Publish)
 		}
 		result <- err
+		return err
 	}
 	feedback := make(chan ReworkFeedback, 2)
 	approvals := make(chan ApprovalAction, 2)
-	b.FeedbackHandler = func(_ context.Context, f ReworkFeedback) { feedback <- f }
-	b.ApprovalHandler = func(_ context.Context, a ApprovalAction) { approvals <- a }
+	b.FeedbackHandler = func(_ context.Context, f ReworkFeedback) error { feedback <- f; return nil }
+	b.ApprovalHandler = func(_ context.Context, a ApprovalAction) error { approvals <- a; return nil }
 	stopped := make(chan error, 1)
 	go func() { stopped <- b.Run(ctx) }()
 	p := take(t, m.peers)
@@ -460,7 +467,7 @@ func TestWSBridgeEndToEnd(t *testing.T) {
 	action := bindTestAction(t, i, ActionApprove)
 	authorized.Store(true)
 	events <- CardEvent{Final: &CardFinal{Body: "finished", Actions: []CardAction{action}}}
-	disable := m.call(t, "PUT", cards+"/entity/settings")
+	disable := m.call(t, "PATCH", cards+"/entity/settings")
 	decodeCard(t, CardUpdate{Operation: CardDisableStreaming, Sequence: 3, JSON: disable.body})
 	final := m.call(t, "PUT", cards+"/entity")
 	card = decodeCard(t, CardUpdate{Operation: CardReplace, Sequence: 4, JSON: final.body})
@@ -536,16 +543,18 @@ func TestProjectBridgeAndQueueBackpressure(t *testing.T) {
 	hold := make(chan struct{})
 	started := make(chan InboundMessage, 1)
 	var handled atomic.Int32
-	b.MessageHandler = func(ctx context.Context, msg InboundMessage) {
+	b.MessageHandler = func(ctx context.Context, msg InboundMessage) error {
 		if handled.Add(1) == 1 {
 			started <- msg
 			select {
 			case <-hold:
 			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
+		return nil
 	}
-	b.ApprovalHandler = func(context.Context, ApprovalAction) { t.Error("group approval") }
+	b.ApprovalHandler = func(context.Context, ApprovalAction) error { return errors.New("unexpected group approval") }
 	stopped := make(chan error, 1)
 	go func() { stopped <- b.Run(ctx) }()
 	p := take(t, m.peers)
@@ -592,8 +601,11 @@ func TestProjectBridgeAndQueueBackpressure(t *testing.T) {
 	}
 	cancel()
 	p.send(t, 0x88, p.read(t, 8))
-	if err := take(t, stopped); !errors.Is(err, context.Canceled) || handled.Load() != bridgeQueueSize+1 {
-		t.Fatal("pending jobs at shutdown", handled.Load(), err)
+	if err := take(t, stopped); !errors.Is(err, context.Canceled) || handled.Load() != 1 {
+		t.Fatal("in-flight handler did not stop cleanly", handled.Load(), err)
+	}
+	if err := i.db.QueryRow("SELECT count(*) FROM bridge_jobs WHERE status='pending'").Scan(&n); err != nil || n != bridgeQueueSize+1 {
+		t.Fatal("lost pending jobs after cancel", n, err)
 	}
 }
 
@@ -619,7 +631,7 @@ func TestRing0OpenAPICard(t *testing.T) {
 	progress := m.call(t, "PUT", path+"/entity")
 	link := o.ForgeOrigin + "/review/fixture"
 	events <- CardEvent{Final: &CardFinal{Body: "restricted body", Summary: "cleared", ForgeURL: link}}
-	m.call(t, "PUT", path+"/entity/settings")
+	m.call(t, "PATCH", path+"/entity/settings")
 	final := m.call(t, "PUT", path+"/entity")
 	for _, c := range []apiCall{initial, progress, final} {
 		if bytes.Contains(c.body, []byte("restricted")) || bytes.Contains(c.body, []byte("action_token")) || bytes.Contains(c.body, []byte("button")) {
@@ -821,23 +833,25 @@ func TestLiveReplyReservationAndRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := make(chan InboundMessage, 1)
-	b.MessageHandler = func(_ context.Context, msg InboundMessage) { handler <- msg }
+	b.MessageHandler = func(_ context.Context, msg InboundMessage) error { handler <- msg; return nil }
 	raw := messageJSON("user", "", "", "", "chat-a", "app-a", "msg")
-	_, job, err := b.ingest(t.Context(), "event", raw)
-	if err != nil || job == nil {
+	_, err = b.ingest(t.Context(), "event", raw)
+	if err != nil {
 		t.Fatal(err)
 	}
-	job(t.Context())
+	if err := b.drain(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
 	msg := take(t, handler)
 	if msg.ThreadKey != "msg" || !msg.ReplyReserved || len(m.calls) != 0 {
 		t.Fatal("reaction quota exceeded or missing route")
 	}
 	alias := bytes.Replace(raw, []byte("delivery-msg"), []byte("delivery-alias"), 1)
-	if _, job, err := b.ingest(t.Context(), "event", alias); err != nil || job != nil {
+	if _, err := b.ingest(t.Context(), "event", alias); err != nil {
 		t.Fatal("replayed message under another event ID", err)
 	}
 	collision := messageJSON("user", "different", "", "", "chat-a", "app-a", "msg")
-	if _, _, err := b.ingest(t.Context(), "event", collision); !errors.Is(err, ErrConflict) {
+	if _, err := b.ingest(t.Context(), "event", collision); !errors.Is(err, ErrConflict) {
 		t.Fatal("message rerouted", err)
 	}
 	send := func(msg InboundMessage) error {
@@ -863,5 +877,234 @@ func TestLiveReplyReservationAndRoute(t *testing.T) {
 	m.call(t, "POST", "im/v1/messages/msg/reply")
 	if len(m.calls) != 0 {
 		t.Fatal("extra IM writes")
+	}
+}
+
+// The first process can lose its in-memory response at either side of the
+// downstream commit. Restarting without WS redelivery must reconcile both.
+func TestBridgeReconcilesPendingAfterACKAndRestart(t *testing.T) {
+	mock := newMockFeishu(t)
+	path := filepath.Join(t.TempDir(), "inbox.db")
+	var messageEffects, approvalEffects atomic.Int32
+	var messageCalls, approvalCalls atomic.Int32
+	for round := 1; round <= 3; round++ {
+		inbox, err := Open(path, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := NewBridge(mock.config, inbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		received := make(chan string, 4)
+		b.MessageHandler = func(ctx context.Context, m InboundMessage) error {
+			messageCalls.Add(1)
+			messageEffects.CompareAndSwap(0, 1)
+			received <- "message"
+			if round == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		b.ApprovalHandler = func(ctx context.Context, a ApprovalAction) error {
+			approvalCalls.Add(1)
+			received <- "approval"
+			if round == 1 {
+				return errors.New("daemon unavailable")
+			}
+			approvalEffects.Add(1)
+			return nil
+		}
+		stopped := make(chan error, 1)
+		go func() { stopped <- b.Run(ctx) }()
+		peer := take(t, mock.peers)
+		if round == 1 {
+			action := bindTestAction(t, inbox, ActionApprove)
+			ack := peer.ack(t, dataFrame("card", callbackJSON(t, callbackType, "click", "human", action.value)), 400*time.Millisecond)
+			if ack.Code != 200 || take(t, received) != "approval" {
+				t.Fatal("missing accepted approval")
+			}
+			ack = peer.ack(t, dataFrame("event", messageJSON("user", "", "", "", "chat-a", "app-a", "run")), 500*time.Millisecond)
+			if ack.Code != 200 {
+				t.Fatal(ack)
+			}
+			for take(t, received) != "message" {
+			}
+		}
+		if round == 2 {
+			if take(t, received) == take(t, received) {
+				t.Fatal("startup did not replay both pending jobs")
+			}
+		}
+		if round > 1 {
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				var done int
+				if err := inbox.db.QueryRow("SELECT count(*) FROM bridge_jobs WHERE status='done'").Scan(&done); err != nil {
+					t.Fatal(err)
+				}
+				if done == 2 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("jobs did not reach done")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// A duplicate ACK must not run a completed handler.
+			if ack := peer.ack(t, dataFrame("event", messageJSON("user", "", "", "", "chat-a", "app-a", "run")), 500*time.Millisecond); ack.Code != 200 {
+				t.Fatal(ack)
+			}
+		}
+		cancel()
+		peer.send(t, 0x88, peer.read(t, 8))
+		if err := take(t, stopped); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := peer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if round == 1 {
+			var pending int
+			if err := inbox.db.QueryRow("SELECT count(*) FROM bridge_jobs WHERE status='pending'").Scan(&pending); err != nil || pending != 2 {
+				t.Fatal(pending, err)
+			}
+		}
+		if err := inbox.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if messageEffects.Load() != 1 || approvalEffects.Load() != 1 || messageCalls.Load() != 2 || approvalCalls.Load() < 2 {
+		t.Fatal(messageEffects.Load(), approvalEffects.Load(), messageCalls.Load(), approvalCalls.Load())
+	}
+}
+
+func TestOutboxAtomicConsumptionAndReplayAuthorization(t *testing.T) {
+	i, _ := testInbox(t, 2)
+	b, err := NewBridge(testConfig(), i)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ApprovalHandler = func(context.Context, ApprovalAction) error { t.Fatal("expired intent executed"); return nil }
+	b.MessageHandler = func(context.Context, InboundMessage) error { return nil }
+	if _, err := i.db.Exec("CREATE TRIGGER refuse BEFORE INSERT ON bridge_jobs BEGIN SELECT RAISE(ABORT,'offline'); END"); err != nil {
+		t.Fatal(err)
+	}
+	action := bindTestAction(t, i, ActionApprove)
+	cb := callbackJSON(t, callbackType, "event", "human", action.value)
+	if _, err := b.ingest(t.Context(), "card", cb); err == nil {
+		t.Fatal("consumed callback without job")
+	}
+	if _, err := b.ingest(t.Context(), "event", messageJSON("user", "", "", "", "chat-a", "app-a", "m")); err == nil {
+		t.Fatal("consumed message without job")
+	}
+	if err := i.TrackReactionTarget(t.Context(), "app-a", "reply", ThreadAddress{"tenant-a", "chat-a", "thread"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.ReceiveReaction(t.Context(), reactionJSON("tenant-a", "user", "THUMBSDOWN")); err == nil {
+		t.Fatal("consumed reaction without job")
+	}
+	for _, table := range []string{"messages", "deliveries_seen", "card_action_events", "reactions_seen"} {
+		var count int
+		if err := i.db.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+			t.Fatal(table, count, err)
+		}
+	}
+	if _, err := i.db.Exec("DROP TRIGGER refuse"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ingest(t.Context(), "card", cb); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.db.Exec("UPDATE card_actions SET expires_ms=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.drain(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := i.db.QueryRow("SELECT status FROM bridge_jobs").Scan(&status); err != nil || status != "failed" {
+		t.Fatal(status, err)
+	}
+}
+
+func TestWSQueuedFrameKeepsArrivalDeadline(t *testing.T) {
+	m := newMockFeishu(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	remaining := make(chan time.Duration, 1)
+	c := LongConnClient{Config: m.config, OnEvent: func(ctx context.Context, _ string, p []byte) ([]byte, error) {
+		if string(p) == "first" {
+			close(entered)
+			time.Sleep(180 * time.Millisecond)
+		} else {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				return nil, errors.New("missing deadline")
+			}
+			remaining <- time.Until(deadline)
+		}
+		return nil, nil
+	}}
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Run(ctx) }()
+	peer := take(t, m.peers)
+	defer peer.Close()
+	peer.send(t, 0x82, packet(t, dataFrame("card", []byte("first"))))
+	<-entered
+	start := time.Now()
+	peer.send(t, 0x82, packet(t, dataFrame("card", []byte("second"))))
+	for range 2 {
+		var ack CallbackResponse
+		if err := json.Unmarshal(peer.frame(t).Payload, &ack); err != nil || ack.Code != 200 {
+			t.Fatal(ack, err)
+		}
+	}
+	if left := take(t, remaining); left <= 0 || left > 245*time.Millisecond || time.Since(start) >= 400*time.Millisecond {
+		t.Fatal("dequeue reset the ACK deadline", left, time.Since(start))
+	}
+	cancel()
+	peer.send(t, 0x88, peer.read(t, 8))
+	if err := take(t, stopped); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestWSHalfOpenPartialFrameReconnects(t *testing.T) {
+	m := newMockFeishu(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	c := LongConnClient{Config: m.config, OnEvent: func(context.Context, string, []byte) ([]byte, error) { return nil, nil }}
+	go func() { stopped <- c.Run(ctx) }()
+	p := take(t, m.peers)
+	defer p.Close()
+	ping := Frame{Headers: []Header{{"type", "ping"}}, Payload: []byte(`{"PingInterval":1}`)}
+	p.send(t, 0x82, packet(t, ping))
+	if p.frame(t).Header("type") != "pong" {
+		t.Fatal("missing pong")
+	}
+	if _, err := p.Write([]byte{0x82, 0x20, 'x'}); err != nil {
+		t.Fatal(err)
+	}
+	var next mockPeer
+	select {
+	case next = <-m.peers:
+	case <-time.After(11 * time.Second):
+		t.Fatal("partial frame remained connected despite missing reads and successful ping writes")
+	}
+	defer next.Close()
+	// Prove the replacement socket is serving before canceling its handshake.
+	next.send(t, 0x89, []byte("alive"))
+	if string(next.read(t, 10)) != "alive" {
+		t.Fatal("replacement connection did not respond")
+	}
+	cancel()
+	next.send(t, 0x88, next.read(t, 8))
+	if err := take(t, stopped); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +21,6 @@ import (
 
 var ErrCoolingDown = errors.New("hypothesis inside rollback cooldown")
 
-type pilotSample struct {
-	axis.SLOSample
-	ModelID string `json:"model_id"`
-}
 type rsiController struct {
 	app    *application
 	mu     sync.Mutex
@@ -42,9 +37,7 @@ func (r *rsiController) head(ctx context.Context, space string) (axis.WeightSnap
 	if errors.Is(err, sql.ErrNoRows) {
 		weights := map[string]float64{}
 		for id := range r.routes {
-			if _, err := r.app.sentinel.DestinationClearance(id); err == nil {
-				weights[id] = 0
-			}
+			weights[id] = 0
 		}
 		for id := range weights {
 			weights[id] = 1 / float64(len(weights))
@@ -57,51 +50,99 @@ func (r *rsiController) head(ctx context.Context, space string) (axis.WeightSnap
 	err = json.Unmarshal(raw, &s)
 	return s, err
 }
-func (r *rsiController) selectModel(ctx context.Context, in axis.RunInput, space string) (string, error) {
-	s, err := r.head(ctx, space)
-	if err != nil || s.Rev == "baseline" {
-		return "", err
+
+// The committed step always names the Ring-0 provider. "local" is the
+// historic Envoy registry alias for the loopback GPU provider.
+func (a *application) selectDispatch(ctx context.Context, view axis.StrategyReadView, in axis.RunInput, space string, step axis.DispatchStep) (axis.DispatchRoute, error) {
+	var route axis.DispatchRoute
+	now := view.Clock.Now()
+	s, evolution, arm, err := a.rsi.canaryPolicy(ctx, space, in.ID, step.Model == "", now)
+	if err != nil {
+		return route, err
 	}
 	in.ContextBucket = space
-	now := time.Now()
-	router := axis.ContextualBanditRouter{Buckets: map[string]axis.WeightSnapshot{space: s}, TrippedModels: map[string]time.Time{}}
-	var candidates []axis.RouteCandidate
-	for id := range s.Weights {
-		cap, err := r.app.sentinel.DestinationClearance(id)
-		if err != nil {
+	var models []string
+	switch {
+	case step.Model == "local":
+		models = []string{"local-gpu"}
+	case step.Model != "":
+		models = []string{step.Model}
+	case s.Rev == "baseline":
+		if a.kernel.Profile() == axis.ProfileDemo {
+			models = []string{"cassette"}
+		} else {
+			models = []string{"local-gpu"}
+		}
+	default:
+		for id := range s.Weights {
+			models = append(models, id)
+		}
+	}
+	router := axis.ContextualBanditRouter{Buckets: map[string]axis.WeightSnapshot{space: s}}
+	var eligible []axis.RouteCandidate
+	for _, id := range models {
+		clearance, err := a.sentinel.DestinationClearance(id)
+		if err != nil || axis.EgressRank(clearance) < max(in.TaintEgressRank, in.MaxEgressRank) {
 			continue
 		}
-		h, err := r.app.traces.CheckRouteHealth(ctx, id, now, 5*time.Minute, 0.5, 4)
+		health, err := a.traces.CheckRouteHealth(ctx, id, now, 5*time.Minute, 0.5, 4)
 		if err != nil {
-			return "", err
+			return route, err
 		}
-		if h.Tripped {
-			router.TrippedModels[id] = h.CooldownUntil
+		if !health.Tripped {
+			eligible = append(eligible, axis.RouteCandidate{ModelID: id, Clearance: axis.EgressRank(clearance)})
 		}
-		candidates = append(candidates, axis.RouteCandidate{ModelID: id, Clearance: axis.EgressRank(cap)})
 	}
-	choice, err := router.Select(axis.StrategyReadView{Clock: axis.NewVirtualClock(now)}, in, candidates)
-	return choice.ModelID, err
+	route.RouteCandidate, err = router.Select(view, in, eligible)
+	route.EvolutionID, route.TreatmentArm = evolution, arm
+	return route, err
 }
 
-func (r *rsiController) ProposeAndEvaluateRing2(ctx context.Context, matter string, c axis.EvolutionContract, samples []pilotSample, diff, gate string, now time.Time) (axis.SLOVerdict, error) {
+func (r *rsiController) ProposeAndEvaluateRing2(ctx context.Context, matter string, c axis.EvolutionContract, diff, gate string) (axis.SLOVerdict, error) {
+	var verdict axis.SLOVerdict
+	err := r.app.traces.WithSignalSnapshot(func() error {
+		var err error
+		verdict, err = r.propose(ctx, matter, c, diff, gate)
+		return err
+	})
+	return verdict, err
+}
+func (r *rsiController) propose(ctx context.Context, matter string, c axis.EvolutionContract, diff, gate string) (axis.SLOVerdict, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.reconcile(ctx); err != nil {
 		return "", err
 	}
-	if r.app.kernel.Profile() == axis.ProfilePrivateBench || c.Ring != axis.Ring2Declarative || strings.TrimSpace(diff) == "" || strings.TrimSpace(gate) == "" || now.IsZero() {
+	if r.app.kernel.Profile() == axis.ProfilePrivateBench || c.Ring != axis.Ring2Declarative || !c.FrozenAt.IsZero() || strings.TrimSpace(diff) == "" || strings.TrimSpace(gate) == "" {
 		return "", axis.ErrTransition
 	}
-	existing, lookupErr := r.app.kernel.GetEvolutionContract(ctx, matter)
-	if c.FrozenAt.IsZero() {
-		c.FrozenAt = now
-		if lookupErr == nil {
-			c.FrozenAt = existing.FrozenAt
+	now := r.app.kernel.DomainClock().Now().UTC()
+	// Validate without lending the proposer authority over the first freeze.
+	c.FrozenAt = now
+	if err := c.Validate(); err != nil {
+		return "", err
+	}
+	c.FrozenAt = time.Time{}
+	m, err := r.app.kernel.GetMatter(ctx, matter)
+	if err != nil {
+		return "", err
+	}
+	if m.Domain != "system.evolution" || m.SpaceID != c.SpaceID {
+		return "", axis.ErrAccessDenied
+	}
+	existing, err := r.app.kernel.GetEvolutionContract(ctx, matter)
+	if err == nil {
+		c.FrozenAt = existing.FrozenAt
+		if !reflect.DeepEqual(existing, c) {
+			return "", axis.ErrEvolutionFrozen
+		}
+		var v axis.SLOVerdict
+		err = r.app.cockpitDB.QueryRowContext(ctx, "SELECT verdict FROM pilot_outcomes WHERE id=? ORDER BY rowid DESC LIMIT 1", c.EvolutionID).Scan(&v)
+		if err == nil {
+			return v, nil
 		}
 	}
-	c.FrozenAt = c.FrozenAt.UTC()
-	if err := c.Validate(); err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
 	cool, err := r.app.traces.IsHypothesisCoolingDown(ctx, c.HypothesisHash, now)
@@ -111,93 +152,84 @@ func (r *rsiController) ProposeAndEvaluateRing2(ctx context.Context, matter stri
 	if cool {
 		return "", ErrCoolingDown
 	}
+	active, err := r.activePilot(ctx, c.SpaceID)
+	if err == nil {
+		if active.contract.EvolutionID != c.EvolutionID {
+			return "", axis.ErrTransition
+		}
+		return r.evaluateCanary(ctx, active)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
 	before, err := r.head(ctx, c.SpaceID)
 	if err != nil {
 		return "", err
+	}
+	if before.Rev != c.RollbackTargetRev {
+		return "", axis.ErrTransition
+	}
+	// Axis contracts can predate the daemon's Lens namespace reservation.
+	owner, err := r.app.kernel.EvolutionMatter(ctx, c.EvolutionID)
+	if err == nil && owner.ID != matter {
+		return "", axis.ErrEvolutionFrozen
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err = r.app.traces.ClaimPilotID(ctx, c.EvolutionID, matter, c.SpaceID); err != nil {
+		return "", err
+	}
+	if c.FrozenAt.IsZero() {
+		c, err = r.app.kernel.FreezeEvolutionContract(ctx, matter, c)
+		if err != nil {
+			return "", err
+		}
+	}
+	candidate, err := r.candidatePolicy(ctx, c, before)
+	if err != nil {
+		return "", err
+	}
+	active = activePilot{matter: matter, contract: c, before: before, candidate: candidate, diff: diff, gate: gate}
+	if err = r.activate(ctx, active); err != nil {
+		return "", err
+	}
+	return r.evaluateCanary(ctx, active)
+}
+
+func (r *rsiController) evaluateCanary(ctx context.Context, p activePilot) (axis.SLOVerdict, error) {
+	c, before := p.contract, p.before
+	now := r.app.kernel.DomainClock().Now().UTC()
+	observed, missing, breach, err := r.cumulative(ctx, c, now)
+	if err != nil {
+		return "", err
+	}
+	events := make([]axis.StrategyEvent, 0, len(observed))
+	for _, s := range observed {
+		data, err := json.Marshal(s)
+		if err != nil {
+			return "", err
+		}
+		events = append(events, axis.StrategyEvent{Kind: "slo.sample", Payload: data})
 	}
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return "", err
 	}
-	err = lookupErr
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if before.Rev != c.RollbackTargetRev {
-			return "", axis.ErrTransition
-		}
-		m, err := r.app.kernel.GetMatter(ctx, matter)
-		if err != nil {
-			return "", err
-		}
-		if m.Domain != "system.evolution" || m.SpaceID != c.SpaceID {
-			return "", axis.ErrAccessDenied
-		}
-		if err := r.app.traces.ClaimPilotID(ctx, c.EvolutionID, matter, c.SpaceID, func() error {
-			_, err := r.app.kernel.FreezeEvolutionContract(ctx, matter, c)
-			return err
-		}); err != nil {
-			return "", err
-		}
-	case err != nil:
-		return "", err
-	default:
-		frozen, err := json.Marshal(existing)
-		if err != nil {
-			return "", err
-		}
-		if !bytes.Equal(raw, frozen) {
-			return "", axis.ErrEvolutionFrozen
-		}
-		var v axis.SLOVerdict
-		err = r.app.cockpitDB.QueryRowContext(ctx, "SELECT verdict FROM pilot_outcomes WHERE id=? ORDER BY rowid DESC LIMIT 1", c.EvolutionID).Scan(&v)
-		if err == nil {
-			return v, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-		// Track 3 can have a frozen contract predating the daemon pilot.
-		if err := r.app.traces.ClaimPilotID(ctx, c.EvolutionID, matter, c.SpaceID, nil); err != nil {
-			return "", err
-		}
-	}
-	if before.Rev != c.RollbackTargetRev {
-		return "", axis.ErrTransition
-	}
-	var events []axis.StrategyEvent
-	var rewards []axis.BanditSample
-	var observed []axis.SLOSample
-	end := c.FrozenAt.Add(time.Duration(c.ObservationWindowHours) * time.Hour)
-	for _, s := range samples {
-		data, err := json.Marshal(s.SLOSample)
-		if err != nil {
-			return "", err
-		}
-		events = append(events, axis.StrategyEvent{Kind: "slo.sample", Payload: data})
-		if s.ObservedAt.After(end) {
-			continue
-		}
-		if _, ok := before.Weights[s.ModelID]; !ok {
-			return "", errors.New("unknown sampled model route")
-		}
-		observed = append(observed, s.SLOSample)
-		rewards = append(rewards, axis.BanditSample{ModelID: s.ModelID, ContextBucket: c.SpaceID, FirstPass: s.FirstPass, SecurityVeto: s.SecurityOrRedactionFailure, HumanRework: s.HumanRework, LatencyMs: s.LatencyMs, TokenCost: s.TokenCost, BaselineLatencyMs: c.BaselineMetrics.MedianLatencyMs, BaselineTokenCost: c.BaselineMetrics.AvgTokenCost})
-	}
 	verdict, err := (axis.DefaultSLOEvaluator{}).Evaluate(axis.NewVirtualClock(now), raw, events)
-	if err != nil {
+	reason := fmt.Sprintf("%s after %d in-window observations under the frozen SLO", verdict, len(observed))
+	if breach != "" {
+		verdict, err = axis.SLORolledBack, nil
+		reason = "ROLLED_BACK because " + breach
+	} else if err != nil {
 		return "", err
+	} else if verdict == axis.SLOPromoted && missing > 0 {
+		verdict = axis.SLOInconclusive
+		reason = fmt.Sprintf("INCONCLUSIVE because %d assigned steps lack in-window telemetry", missing)
 	}
 	after := before
 	if verdict == axis.SLOPromoted {
-		var models []string
-		for id := range before.Weights {
-			models = append(models, id)
-		}
-		slices.Sort(models)
-		after, err = axis.RecomputeBucketWeights(before, rewards, models, now, c.EvolutionID)
-		if err != nil {
-			return "", err
-		}
+		after = p.candidate
 	}
 	baseline, err := json.Marshal(c.BaselineMetrics)
 	if err != nil {
@@ -215,7 +247,7 @@ func (r *rsiController) ProposeAndEvaluateRing2(ctx context.Context, matter stri
 	if err != nil {
 		return "", err
 	}
-	audit := lens.EvolutionAudit{EvolutionID: c.EvolutionID, MatterID: matter, SpaceID: c.SpaceID, Ring: lens.AuditRing2, Verdict: lens.LessonVerdict(verdict), Hypothesis: c.Hypothesis, HypothesisHash: c.HypothesisHash, TriggerEvidence: c.TriggerEvidence, DiffSummary: diff, RollbackTargetRev: c.RollbackTargetRev, GateSummary: gate, VerdictReason: fmt.Sprintf("%s after %d in-window observations under the frozen SLO", verdict, len(observed)), BaselineJSON: baseline, ObservedJSON: obs, TargetJSON: target, AuditPath: filepath.Join(r.app.evolutionLogDir, c.EvolutionID+".md"), RollbackCommand: "POST /api/v1/evolutions/" + c.EvolutionID + "/rollback", CreatedAt: now.UTC()}
+	audit := lens.EvolutionAudit{EvolutionID: c.EvolutionID, MatterID: p.matter, SpaceID: c.SpaceID, Ring: lens.AuditRing2, Verdict: lens.LessonVerdict(verdict), Hypothesis: c.Hypothesis, HypothesisHash: c.HypothesisHash, TriggerEvidence: c.TriggerEvidence, DiffSummary: p.diff, RollbackTargetRev: c.RollbackTargetRev, GateSummary: p.gate, VerdictReason: reason, BaselineJSON: baseline, ObservedJSON: obs, TargetJSON: target, AuditPath: filepath.Join(r.app.evolutionLogDir, c.EvolutionID+".md"), RollbackCommand: "POST /api/v1/evolutions/" + c.EvolutionID + "/rollback", CreatedAt: now.UTC()}
 	return verdict, r.commit(ctx, before, after, audit)
 }
 
@@ -257,6 +289,9 @@ func (r *rsiController) commit(ctx context.Context, before, after axis.WeightSna
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO pilot_heads(space,snapshot) VALUES(?,?) ON CONFLICT(space) DO UPDATE SET snapshot=excluded.snapshot", audit.SpaceID, next); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM pilot_active WHERE id=?", audit.EvolutionID); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -302,9 +337,10 @@ func (r *rsiController) reconcile(ctx context.Context) error {
 		}
 	}
 }
-func (r *rsiController) RollbackEvolution(ctx context.Context, id, actor string, now time.Time) error {
+func (r *rsiController) RollbackEvolution(ctx context.Context, id, actor string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.app.kernel.DomainClock().Now()
 	if r.app.kernel.Profile() == axis.ProfilePrivateBench || actor == "" || now.IsZero() {
 		return axis.ErrAccessDenied
 	}
@@ -331,7 +367,14 @@ func (r *rsiController) RollbackEvolution(ctx context.Context, id, actor string,
 	if err != nil {
 		return err
 	}
-	if a.Verdict != lens.LessonPromoted || current.Rev != id || target.Rev != a.RollbackTargetRev || !now.After(a.CreatedAt) {
+	var active bool
+	if err := r.app.cockpitDB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pilot_active WHERE space=?)", a.SpaceID).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return axis.ErrTransition
+	}
+	if a.Verdict != lens.LessonPromoted || current.Rev != id || target.Rev != a.RollbackTargetRev || now.Before(a.CreatedAt) {
 		return axis.ErrTransition
 	}
 	a.Verdict = lens.LessonRolledBack

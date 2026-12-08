@@ -142,7 +142,14 @@ func migrateEvolution(tx *sql.Tx) error {
 			return err
 		}
 	}
-	_, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS evolution_ids ON matters(json_extract(evolution_json,'$.evolution_id')) WHERE evolution_json IS NOT NULL;
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS canary_cohorts(
+ evolution_id TEXT NOT NULL, matter_id TEXT NOT NULL REFERENCES matters(id), space_id TEXT NOT NULL,
+ run_id TEXT NOT NULL REFERENCES v2_runs(id), step_id TEXT NOT NULL REFERENCES steps(id) DEFERRABLE INITIALLY DEFERRED,
+ model_route TEXT NOT NULL CHECK(model_route!=''), treatment_arm TEXT NOT NULL CHECK(treatment_arm IN ('canary','control')),
+ assigned_at TEXT NOT NULL, PRIMARY KEY(evolution_id,run_id,step_id), UNIQUE(step_id));
+ CREATE TRIGGER IF NOT EXISTS immutable_cohort_update BEFORE UPDATE ON canary_cohorts BEGIN SELECT RAISE(ABORT,'immutable cohort'); END;
+ CREATE TRIGGER IF NOT EXISTS immutable_cohort_delete BEFORE DELETE ON canary_cohorts BEGIN SELECT RAISE(ABORT,'immutable cohort'); END;
+ CREATE UNIQUE INDEX IF NOT EXISTS evolution_ids ON matters(json_extract(evolution_json,'$.evolution_id')) WHERE evolution_json IS NOT NULL;
  CREATE TRIGGER IF NOT EXISTS immutable_evolution_contract BEFORE UPDATE OF evolution_json ON matters
  WHEN OLD.evolution_json IS NOT NULL BEGIN SELECT RAISE(ABORT,'evolution contract frozen'); END;
  CREATE TRIGGER IF NOT EXISTS evolution_run_requires_contract BEFORE INSERT ON v2_runs
@@ -171,10 +178,10 @@ func (k *Kernel) FreezeEvolutionContract(ctx context.Context, matterID string, c
 		if c.Ring != Ring2Declarative {
 			return errors.New("only Ring-2 contracts may enter the pilot")
 		}
-		if c.FrozenAt.IsZero() {
-			c.FrozenAt = k.clock.Now()
+		if !c.FrozenAt.IsZero() {
+			return errors.New("freeze timestamp belongs to Axis")
 		}
-		c.FrozenAt = c.FrozenAt.UTC()
+		c.FrozenAt = k.clock.Now().UTC()
 		if err := c.Validate(); err != nil {
 			return err
 		}
@@ -275,4 +282,44 @@ func (k *Kernel) EvolutionMatter(ctx context.Context, evolution string) (Matter,
 		return Matter{}, err
 	}
 	return k.GetMatter(ctx, id)
+}
+
+// Cohort rows are part of the authoritative DispatchStep transaction.
+type CanaryCohort struct {
+	EvolutionID, MatterID, SpaceID, RunID, StepID, ModelRoute, TreatmentArm string
+	AssignedAt                                                              time.Time
+}
+
+func recordCohort(ctx context.Context, tx *sql.Tx, evolutionID, arm, matterID, space, runID, stepID, model string, at time.Time) error {
+	if evolutionID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO canary_cohorts(evolution_id,matter_id,space_id,run_id,step_id,model_route,treatment_arm,assigned_at)
+ VALUES(?,?,?,?,?,?,?,?)`, evolutionID, matterID, space, runID, stepID, model, arm, at.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (k *Kernel) CanaryCohorts(ctx context.Context, id string) ([]CanaryCohort, error) {
+	var result []CanaryCohort
+	err := k.submit(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT evolution_id,matter_id,space_id,run_id,step_id,model_route,treatment_arm,assigned_at FROM canary_cohorts WHERE evolution_id=? ORDER BY run_id,step_id`, id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c CanaryCohort
+			var at string
+			if err := rows.Scan(&c.EvolutionID, &c.MatterID, &c.SpaceID, &c.RunID, &c.StepID, &c.ModelRoute, &c.TreatmentArm, &at); err != nil {
+				return err
+			}
+			c.AssignedAt, err = time.Parse(time.RFC3339Nano, at)
+			if err != nil {
+				return err
+			}
+			result = append(result, c)
+		}
+		return rows.Err()
+	})
+	return result, err
 }

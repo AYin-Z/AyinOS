@@ -18,7 +18,18 @@ type RepositoryBinding struct {
 	MinEgressRank EgressRank `json:"min_egress_rank"`
 }
 
+// DispatchSelector resolves an actual provider inside the Axis commit fence.
+// The host may read its independent policy/health stores, but must never
+// call back into the kernel or acquire a lock held across a kernel call.
+type DispatchSelector func(context.Context, StrategyReadView, RunInput, string, DispatchStep) (DispatchRoute, error)
+
+type DispatchRoute struct {
+	RouteCandidate
+	EvolutionID, TreatmentArm string
+}
+
 type KernelOptions struct {
+	SelectDispatch  DispatchSelector
 	Repositories    map[string]RepositoryBinding
 	Profile         InstanceProfile
 	DataDir         string
@@ -37,6 +48,7 @@ type kernelRequest struct {
 
 // Kernel serializes control decisions and owns its database until Close.
 type Kernel struct {
+	selectDispatch     DispatchSelector
 	repositories       map[string]RepositoryBinding
 	db                 *sql.DB
 	profile            InstanceProfile
@@ -75,7 +87,7 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Kernel{repositories: maps.Clone(opts.Repositories), profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
+	k := &Kernel{selectDispatch: opts.SelectDispatch, repositories: maps.Clone(opts.Repositories), profile: opts.Profile, clock: opts.DomainClock, runtime: opts.RuntimeClock, fence: opts.RevocationFence, beforePromotion: opts.BeforePromotion,
 		bootID: bootID, instanceID: instance, requests: make(chan kernelRequest), done: make(chan struct{})}
 	if k.clock == nil {
 		k.clock = SystemDomainClock{}
@@ -118,6 +130,8 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 	go k.serve()
 	return k, nil
 }
+
+func (k *Kernel) DomainClock() DomainClock { return k.clock }
 
 func (k *Kernel) Profile() InstanceProfile { return k.profile }
 

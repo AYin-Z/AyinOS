@@ -135,21 +135,27 @@ func (r *TokenRegistry) revokeRuns(ids []string, includeHuman bool) {
 // It never holds the registry lock during I/O. Tool execution takes
 // place between two visits, outside both the epoch and token delivery fences.
 func (r *TokenRegistry) WithScope(ctx context.Context, jti string, visit func(TokenScope) error) error {
+	return r.epochs.WithGrantEpoch(ctx, func(epoch int64) error {
+		return r.WithScopeAtEpoch(ctx, jti, epoch, visit)
+	})
+}
+
+// WithScopeAtEpoch checks the session while the coordinator already holds an
+// Axis delivery fence. Gate transitions require the exclusive form of that fence.
+func (r *TokenRegistry) WithScopeAtEpoch(ctx context.Context, jti string, epoch int64, visit func(TokenScope) error) error {
 	e := r.entry(jti)
 	if e == nil {
 		return errUnauthorized
 	}
-	return r.epochs.WithGrantEpoch(ctx, func(epoch int64) error {
-		e.delivery.RLock()
-		defer e.delivery.RUnlock()
-		if ctx.Err() != nil || e.revoked || epoch != e.scope.GrantEpoch || !time.Now().Before(e.scope.ExpiresAt) {
-			return errUnauthorized
-		}
-		if step, bound := ctx.Value(socketStepKey{}).(string); bound && e.scope.StepID != step {
-			return errUnauthorized
-		}
-		return visit(e.scope.clone())
-	})
+	e.delivery.RLock()
+	defer e.delivery.RUnlock()
+	if ctx.Err() != nil || e.revoked || epoch != e.scope.GrantEpoch || !time.Now().Before(e.scope.ExpiresAt) {
+		return errUnauthorized
+	}
+	if step, bound := ctx.Value(socketStepKey{}).(string); bound && e.scope.StepID != step {
+		return errUnauthorized
+	}
+	return visit(e.scope.clone())
 }
 
 // Active inspects registry membership without re-entering the grant fence.

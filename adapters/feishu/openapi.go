@@ -64,7 +64,7 @@ func LoadEnvFile(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
 		return Config{}, errors.New("Feishu credentials require a private regular file")
 	}
 	c := Config{BaseURL: defaultBaseURL, SurfaceMode: "owner"}
@@ -392,9 +392,11 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 			return ErrInvalidEvent
 		}
 		dest := path + "/" + url.PathEscape(id)
+		method := http.MethodPut
 		switch u.Operation {
 		case CardReplace:
 		case CardDisableStreaming:
+			method = http.MethodPatch
 			dest += "/settings"
 		default:
 			return ErrInvalidEvent
@@ -410,7 +412,7 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 				return err
 			}
 		}
-		return s.client.config.request(ctx, "PUT", dest, token, body, nil)
+		return s.client.config.request(ctx, method, dest, token, body, nil)
 	}
 	s.started = true // Do not retry a create whose outcome is unknown.
 	var out struct {

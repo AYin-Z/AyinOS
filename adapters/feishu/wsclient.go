@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -17,8 +18,9 @@ type ClientConfig struct{ ReconnectCount, ReconnectInterval, ReconnectNonce, Pin
 // OnEvent performs only bounded ingestion and must honor ctx. Returning an
 // error requests redelivery. Run owns this client until cancellation.
 type LongConnClient struct {
-	Config  Config
-	OnEvent func(ctx context.Context, frameType string, payload []byte) ([]byte, error)
+	afterACK func()
+	Config   Config
+	OnEvent  func(ctx context.Context, frameType string, payload []byte) ([]byte, error)
 }
 
 func (c *LongConnClient) bootstrap(ctx context.Context, cc *ClientConfig) (*url.URL, error) {
@@ -47,13 +49,13 @@ func (c *LongConnClient) bootstrap(ctx context.Context, cc *ClientConfig) (*url.
 	return u, nil
 }
 
-type eventReceiver func(context.Context, string, []byte, <-chan struct{}) ([]byte, error)
+type eventReceiver func(context.Context, string, []byte) ([]byte, error)
 
 func (c *LongConnClient) Run(ctx context.Context) error {
 	if c.OnEvent == nil {
 		return ErrInvalidEvent
 	}
-	return c.run(ctx, make(chan struct{}, 1), func(ctx context.Context, kind string, p []byte, _ <-chan struct{}) ([]byte, error) {
+	return c.run(ctx, make(chan struct{}, 1), func(ctx context.Context, kind string, p []byte) ([]byte, error) {
 		return c.OnEvent(ctx, kind, p)
 	})
 }
@@ -182,9 +184,10 @@ func (c chunkCache) accept(f Frame, now time.Time) ([]byte, bool, error) {
 }
 
 type wsRead struct {
-	op   byte
-	data []byte
-	err  error
+	op      byte
+	data    []byte
+	err     error
+	arrived time.Time
 }
 
 func writeFrame(w *webSocket, f Frame, deadline time.Time) error {
@@ -200,15 +203,38 @@ func pingPeriod(cc ClientConfig) time.Duration {
 }
 
 func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int32, cc *ClientConfig, active chan struct{}, receive eventReceiver) error {
-	in := make(chan wsRead)
+	// Read ahead without resetting the ACK budget when dispatch dequeues a frame.
+	in := make(chan wsRead, 8)
+	var deadlineMu sync.Mutex
+	readPeriod := pingPeriod(*cc)
+	refresh := func(period time.Duration) error {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		if period != 0 {
+			readPeriod = period
+		}
+		return w.SetReadDeadline(time.Now().Add(2*readPeriod + 5*time.Second))
+	}
+	if err := refresh(0); err != nil {
+		w.Close()
+		return err
+	}
+	overloaded := make(chan struct{})
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
 			op, data, err := w.read()
+			arrived := time.Now()
+			if err == nil {
+				err = refresh(0)
+			}
 			select {
-			case in <- wsRead{op, data, err}:
+			case in <- wsRead{op, data, err, arrived}:
 			case <-stop:
+				return
+			default:
+				close(overloaded)
 				return
 			}
 			if err != nil || op == 8 {
@@ -224,6 +250,8 @@ func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int3
 	cache := chunkCache{}
 	for {
 		select {
+		case <-overloaded:
+			return errors.New("Feishu frame queue full")
 		case <-ctx.Done():
 			deadline := time.Now().Add(100 * time.Millisecond)
 			if err := w.write(8, []byte{3, 232}, deadline); err != nil {
@@ -232,8 +260,12 @@ func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int3
 			if err := w.SetReadDeadline(deadline); err != nil {
 				return err
 			}
+			grace := time.NewTimer(time.Until(deadline))
+			defer grace.Stop()
 			for {
 				select {
+				case <-grace.C:
+					return ctx.Err()
 				case <-done:
 					return ctx.Err()
 				case msg := <-in:
@@ -254,7 +286,7 @@ func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int3
 			if msg.err != nil {
 				return msg.err
 			}
-			start := time.Now()
+			start := msg.arrived
 			switch msg.op {
 			case 8:
 				if err := w.write(8, msg.data, start.Add(100*time.Millisecond)); err != nil {
@@ -278,6 +310,9 @@ func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int3
 							return err
 						}
 						ping.Reset(pingPeriod(*cc))
+						if err := refresh(pingPeriod(*cc)); err != nil {
+							return err
+						}
 					}
 					if kind == "ping" {
 						f.SetHeader("type", "pong")
@@ -295,6 +330,9 @@ func (c *LongConnClient) session(ctx context.Context, w *webSocket, service int3
 						if err := ackEvent(ctx, w, f, payload, start, active, receive); err != nil {
 							return err
 						}
+						if c.afterACK != nil {
+							c.afterACK()
+						}
 					}
 				}
 			}
@@ -306,34 +344,34 @@ func ackEvent(ctx context.Context, w *webSocket, f Frame, p []byte, start time.T
 	// Leave room for encoding, masking and the actual socket write.
 	work, cancel := context.WithDeadline(ctx, start.Add(330*time.Millisecond))
 	defer cancel()
-	written := make(chan struct{})
-	defer close(written)
 	response := CallbackResponse{Code: 503}
-	select {
-	case active <- struct{}{}:
-		result := make(chan CallbackResponse, 1)
-		kind := f.Header("type")
-		go func() {
-			data, err := receive(work, kind, p, written)
-			reply := CallbackResponse{Code: 200, Data: data}
-			switch {
-			case errors.Is(err, ErrScope):
-				reply = CallbackResponse{Code: 403}
-			case errors.Is(err, ErrLegacyCallback), errors.Is(err, ErrInvalidEvent):
-				reply = CallbackResponse{Code: 400}
-			case errors.Is(err, ErrConflict):
-				reply = CallbackResponse{Code: 409}
-			case err != nil || len(data) > MaxFramePayload*3/4:
-				reply = CallbackResponse{Code: 500}
-			}
-			<-active
-			result <- reply
-		}()
+	if work.Err() == nil {
 		select {
-		case response = <-result:
-		case <-work.Done():
+		case active <- struct{}{}:
+			result := make(chan CallbackResponse, 1)
+			kind := f.Header("type")
+			go func() {
+				data, err := receive(work, kind, p)
+				reply := CallbackResponse{Code: 200, Data: data}
+				switch {
+				case errors.Is(err, ErrScope):
+					reply = CallbackResponse{Code: 403}
+				case errors.Is(err, ErrLegacyCallback), errors.Is(err, ErrInvalidEvent):
+					reply = CallbackResponse{Code: 400}
+				case errors.Is(err, ErrConflict):
+					reply = CallbackResponse{Code: 409}
+				case err != nil || len(data) > MaxFramePayload*3/4:
+					reply = CallbackResponse{Code: 500}
+				}
+				<-active
+				result <- reply
+			}()
+			select {
+			case response = <-result:
+			case <-work.Done():
+			}
+		default:
 		}
-	default:
 	}
 	data, err := json.Marshal(response)
 	if err != nil {

@@ -35,7 +35,7 @@ func proxyFailed(raw []byte) (bool, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return false, err
 	}
-	for _, key := range []string{"crash", "timeout", "rate_limited", "error"} {
+	for _, key := range []string{"crash_or_timeout", "crash", "timeout", "rate_limited", "error"} {
 		v := fields[key]
 		switch string(v) {
 		case "", "false", "null", "0", `""`:
@@ -64,12 +64,32 @@ func (s *Store) CheckRouteHealth(ctx context.Context, modelRoute string, now tim
 	if modelRoute == "" || !validEvolutionTime(now) || window <= 0 || math.IsNaN(errorRateThreshold) || errorRateThreshold < 0 || errorRateThreshold > 1 || minSamples < 1 {
 		return RouteHealth{}, errors.New("invalid route health query")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT security_veto,proxy_signals_json FROM step_signals WHERE model_route=? AND step_signal_id IS NULL AND recorded_at BETWEEN ? AND ?`, modelRoute, now.Add(-window).UTC().Format(evolutionTimestamp), now.UTC().Format(evolutionTimestamp))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RouteHealth{}, err
+	}
+	defer tx.Rollback()
+	h := RouteHealth{ModelRoute: modelRoute}
+	var trippedAt, until, reason string
+	err = tx.QueryRowContext(ctx, "SELECT tripped_at,cooldown_until,reason FROM route_breakers WHERE model_route=?", modelRoute).Scan(&trippedAt, &until, &reason)
+	switch {
+	case err == nil:
+		deadline, err := time.Parse(evolutionTimestamp, until)
+		if err != nil {
+			return h, err
+		}
+		if now.Before(deadline) {
+			h.Tripped, h.CooldownUntil, h.Reason = true, deadline, reason
+			return h, nil
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return h, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT security_veto,proxy_signals_json FROM step_signals WHERE model_route=? AND step_signal_id IS NULL AND recorded_at>? AND recorded_at BETWEEN ? AND ?`, modelRoute, trippedAt, now.Add(-window).UTC().Format(evolutionTimestamp), now.UTC().Format(evolutionTimestamp))
 	if err != nil {
 		return RouteHealth{}, err
 	}
 	defer rows.Close()
-	h := RouteHealth{ModelRoute: modelRoute}
 	failures := 0
 	for rows.Next() {
 		var veto bool
@@ -104,6 +124,13 @@ func (s *Store) CheckRouteHealth(ctx context.Context, modelRoute string, now tim
 	if h.Reason != "" {
 		h.Tripped = true
 		h.CooldownUntil = now.Add(5 * time.Minute)
+		_, err = tx.ExecContext(ctx, `INSERT INTO route_breakers VALUES(?,?,?,?)
+          ON CONFLICT(model_route) DO UPDATE SET tripped_at=excluded.tripped_at,cooldown_until=excluded.cooldown_until,reason=excluded.reason`,
+			modelRoute, now.UTC().Format(evolutionTimestamp), h.CooldownUntil.UTC().Format(evolutionTimestamp), h.Reason)
+		if err != nil {
+			return h, err
+		}
+		return h, tx.Commit()
 	}
 	return h, nil
 }

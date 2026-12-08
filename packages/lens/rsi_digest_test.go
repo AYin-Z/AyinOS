@@ -51,7 +51,7 @@ func TestRouteHealthInclusiveWindowAndVeto(t *testing.T) {
 	}
 	h, err = s.CheckRouteHealth(ctx, "a", now, window, 0.5, 4)
 	requireEvolution(t, err)
-	if h.Tripped || !h.CooldownUntil.IsZero() {
+	if !h.Tripped || !h.CooldownUntil.Equal(now.Add(5*time.Minute)) {
 		t.Fatal(h)
 	}
 	h, err = s.CheckRouteHealth(ctx, "b", now, window, 1, 20)

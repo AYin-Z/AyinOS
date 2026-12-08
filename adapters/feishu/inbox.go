@@ -17,6 +17,7 @@ import (
 var ErrConflict = errors.New("delivery or message identity conflict")
 
 type Inbox struct {
+	path       string
 	db         *sql.DB
 	callbackDB *sql.DB
 	limit      int
@@ -70,7 +71,7 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages(tenant TEXT, message TEXT, sender TEXT NOT NULL, body TEXT NOT NULL, month TEXT NOT NULL, reserved INTEGER NOT NULL, PRIMARY KEY(tenant,message));
  CREATE TABLE IF NOT EXISTS message_routes(tenant TEXT, message TEXT, app TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, reply_claimed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant,message));
  CREATE INDEX IF NOT EXISTS monthly_replies ON messages(tenant,month) WHERE reserved=1;
- CREATE TABLE IF NOT EXISTS deliveries_seen(tenant TEXT, delivery TEXT, message TEXT NOT NULL, PRIMARY KEY(tenant,delivery));` + reactionSchema + cardQuotaSchema + callbackSchema)
+ CREATE TABLE IF NOT EXISTS deliveries_seen(tenant TEXT, delivery TEXT, message TEXT NOT NULL, PRIMARY KEY(tenant,delivery));` + reactionSchema + cardQuotaSchema + callbackSchema + bridgeJobsSchema)
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
@@ -87,7 +88,7 @@ func open(path string, monthlyLimit int, group GroupBinding) (*Inbox, error) {
 		return nil, errors.Join(err, db.Close())
 	}
 	callbackDB.SetMaxOpenConns(1)
-	return &Inbox{db: db, callbackDB: callbackDB, limit: monthlyLimit, group: group}, nil
+	return &Inbox{path: abs, db: db, callbackDB: callbackDB, limit: monthlyLimit, group: group}, nil
 }
 func (i *Inbox) Close() error { return errors.Join(i.callbackDB.Close(), i.db.Close()) }
 
@@ -115,13 +116,13 @@ func (i *Inbox) Receive(ctx context.Context, raw []byte, at time.Time) (ACK, err
 	if e.Schema != "2.0" || h.Type != messageEventType || h.Tenant == "" || h.ID == "" || s == "" || m.ID == "" || m.Type != "text" || json.Unmarshal([]byte(m.Content), &content) != nil || content.Text == "" || at.IsZero() {
 		return ACK{}, errors.New("invalid offline text event")
 	}
-	ack, _, err := i.storeMessage(ctx, i.db, e, content.Text, at, nil)
+	ack, _, err := i.storeMessage(ctx, i.db, e, content.Text, at, nil, i.group.Space)
 	return ack, err
 }
 
 // Store both dedup keys, the live route and quota in one writer transaction.
 // The fresh bit distinguishes a new command from an identical delivery.
-func (i *Inbox) storeMessage(ctx context.Context, db *sql.DB, e wireEnvelope[messageEvent], bodyText string, at time.Time, live *ThreadAddress) (ACK, bool, error) {
+func (i *Inbox) storeMessage(ctx context.Context, db *sql.DB, e wireEnvelope[messageEvent], bodyText string, at time.Time, live *ThreadAddress, space string) (ACK, bool, error) {
 	h, m, s := e.Header, e.Event.Message, e.Event.Sender.ID.Open
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -175,6 +176,17 @@ func (i *Inbox) storeMessage(ctx context.Context, db *sql.DB, e wireEnvelope[mes
 	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO deliveries_seen VALUES(?,?,?)", h.Tenant, h.ID, m.ID); err != nil {
 		return ACK{}, false, err
 	}
+	if fresh {
+		kind := "offline_message"
+		thread := ""
+		if live != nil {
+			kind, thread = "message", live.Key
+		}
+		msg := InboundMessage{Tenant: h.Tenant, App: h.App, ChatID: m.Chat, MessageID: m.ID, ThreadKey: thread, SenderOpenID: s, SpaceID: space, Text: bodyText, ReplyReserved: reserved}
+		if err = enqueue(ctx, tx, kind, h.Tenant, h.App, m.Chat, m.ID, h.ID, msg, live != nil); err != nil {
+			return ACK{}, false, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return ACK{}, false, err
 	}
@@ -194,6 +206,9 @@ func (i *Inbox) Book(ctx context.Context, ack ACK, l *axis.Ledger) (task, query 
 	key, _ := json.Marshal([]string{"feishu", ack.Tenant, ack.Message})
 	owner, _ := json.Marshal([]string{ack.Tenant, sender})
 	task, err = l.CreateTaskOnce(ctx, string(key), string(owner), query)
+	if err == nil {
+		err = i.completeOffline(ctx, ack)
+	}
 	return
 }
 
@@ -212,7 +227,12 @@ func (i *Inbox) ProjectQuery(ctx context.Context, ack ACK) (ProjectCommand, erro
 	if err != nil {
 		return ProjectCommand{}, ErrScope
 	}
-	return cmd, nil
+	return cmd, i.completeOffline(ctx, ack)
+}
+
+func (i *Inbox) completeOffline(ctx context.Context, ack ACK) error {
+	_, err := i.db.ExecContext(ctx, "UPDATE bridge_jobs SET status='done', updated_at_ms=? WHERE job_id=? AND status='pending'", time.Now().UnixMilli(), jobID("offline_message", ack.Tenant, ack.Message))
+	return err
 }
 
 func bindScope(db *sql.DB, group GroupBinding) error {
@@ -243,4 +263,12 @@ func bindScope(db *sql.DB, group GroupBinding) error {
 		return ErrScope
 	}
 	return tx.Commit()
+}
+
+// ReplyClaimed reports whether an outbound entity creation or attachment may
+// already have occurred. A claim without a bound receipt needs reconciliation.
+func (i *Inbox) ReplyClaimed(ctx context.Context, m InboundMessage) (bool, error) {
+	var claimed bool
+	err := i.db.QueryRowContext(ctx, "SELECT reply_claimed FROM message_routes WHERE tenant=? AND message=? AND app=? AND chat=? AND thread=?", m.Tenant, m.MessageID, m.App, m.ChatID, m.ThreadKey).Scan(&claimed)
+	return claimed, err
 }

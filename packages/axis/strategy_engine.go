@@ -67,6 +67,7 @@ type RouteMessage struct {
 	Message string `json:"message"`
 }
 type RequestGate struct {
+	StepID string `json:"step_id,omitempty"`
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
 }
@@ -145,6 +146,10 @@ type transition struct {
 func (k *Kernel) orchestrationTx(ctx context.Context, f func(transition) error) error {
 	k.delivery.Lock()
 	defer k.delivery.Unlock()
+	return k.orchestrationWithinDelivery(ctx, f)
+}
+
+func (k *Kernel) orchestrationWithinDelivery(ctx context.Context, f func(transition) error) error {
 	k.writers.Lock()
 	defer k.writers.Unlock()
 	return k.submit(ctx, func(tx *sql.Tx) error {
@@ -291,7 +296,7 @@ func (t transition) start(in StartRunInput) error {
 	if err != nil {
 		return err
 	}
-	return t.commit(in.RunInput, 1, blob, cmds)
+	return t.commit(in.RunInput, view, 1, blob, cmds)
 }
 
 type snapshotClock struct{ instant time.Time }
@@ -311,7 +316,8 @@ func (t transition) readView(r *RunInput, p RunPlan, seq int64) (StrategyReadVie
 	if err != nil {
 		return view, err
 	}
-	if allowed >= r.TaintEgressRank {
+	canRead := allowed >= r.TaintEgressRank
+	if canRead || t.k.selectDispatch != nil {
 		refs, err := json.Marshal(p.ContextRefs)
 		if err != nil {
 			return view, err
@@ -331,12 +337,14 @@ func (t transition) readView(r *RunInput, p RunPlan, seq int64) (StrategyReadVie
 				return view, err
 			}
 			if e.Kind == HumanOverride || e.Kind == "human_worktree_delta" {
-				if seen[e.Kind] {
+				if seen[e.Kind] && !slices.Contains(p.ContextRefs, e.RefID) {
 					continue
 				}
 				seen[e.Kind] = true
 			}
-			if e.EgressRank <= allowed {
+			if !canRead || e.EgressRank > allowed {
+				view.unreadableDispatchInput = true
+			} else {
 				view.Inputs = append(view.Inputs, e)
 				r.TaintEgressRank = max(r.TaintEgressRank, e.EgressRank)
 			}
@@ -508,7 +516,7 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 	if err != nil {
 		return err
 	}
-	if err = t.commit(r, seq+1, next, cmds); err != nil {
+	if err = t.commit(r, view, seq+1, next, cmds); err != nil {
 		return err
 	}
 	if e.Kind == ChildCompleted || e.Kind == ChildFailed {
@@ -519,7 +527,7 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 
 // An optional top-level outcome ("succeeded" or "failed") in the next
 // checkpoint finishes the run after all owned work has settled.
-func (t transition) commit(r RunInput, seq int64, blob json.RawMessage, cmds []Command) error {
+func (t transition) commit(r RunInput, view StrategyReadView, seq int64, blob json.RawMessage, cmds []Command) error {
 	var status struct{ Outcome string }
 	if !json.Valid(blob) {
 		return ErrTransition
@@ -530,7 +538,7 @@ func (t transition) commit(r RunInput, seq int64, blob json.RawMessage, cmds []C
 		}
 	}
 	for i, c := range cmds {
-		lease, err := t.apply(r, c)
+		lease, err := t.apply(r, view, &c)
 		if err != nil {
 			return fmt.Errorf("%s command %d: %w", c.Kind, i, err)
 		}
@@ -570,7 +578,7 @@ func (t transition) commit(r RunInput, seq int64, blob json.RawMessage, cmds []C
 	return nil
 }
 
-func (t transition) apply(r RunInput, c Command) (string, error) {
+func (t transition) apply(r RunInput, view StrategyReadView, c *Command) (string, error) {
 	switch c.Kind {
 	case "SpawnRun":
 		var a SpawnRun
@@ -585,8 +593,10 @@ func (t transition) apply(r RunInput, c Command) (string, error) {
 			return "", err
 		}
 		var rank EgressRank
-		var plan string
-		if err := t.tx.QueryRowContext(t.ctx, "SELECT r.taint_egress_rank,s.plan FROM strategy_runs s JOIN v2_runs r ON r.id=s.run WHERE r.id=?", r.ID).Scan(&rank, &plan); err != nil {
+		var plan, space string
+		var matterFloor EgressRank
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT r.taint_egress_rank,s.plan,m.space_id,m.max_egress_rank
+ FROM strategy_runs s JOIN v2_runs r ON r.id=s.run JOIN matters m ON m.id=r.matter_id WHERE r.id=?`, r.ID).Scan(&rank, &plan, &space, &matterFloor); err != nil {
 			return "", err
 		}
 		if !a.DestClearance.valid() || a.DestClearance < rank {
@@ -601,9 +611,36 @@ func (t transition) apply(r RunInput, c Command) (string, error) {
 				return "", ErrAccessDenied
 			}
 		}
+		var route DispatchRoute
+		if t.k.selectDispatch != nil {
+			if view.unreadableDispatchInput {
+				return "", ErrAccessDenied
+			}
+			r.TaintEgressRank = max(rank, r.TaintEgressRank)
+			r.MaxEgressRank = max(r.MaxEgressRank, matterFloor)
+			var err error
+			route, err = t.k.selectDispatch(t.ctx, view, r, space, a)
+			if err != nil {
+				return "", err
+			}
+			if route.ModelID == "" || !route.Clearance.valid() || route.Clearance < max(r.MaxEgressRank, r.TaintEgressRank) {
+				return "", ErrAccessDenied
+			}
+			a.Model = route.ModelID
+			a.DestClearance = min(a.DestClearance, route.Clearance)
+			c.Arguments, err = json.Marshal(a)
+			if err != nil {
+				return "", err
+			}
+		}
 		_, err := t.tx.ExecContext(t.ctx, `INSERT INTO steps(id,run_id,kind,adapter_kind,egress_rank,metadata_json) VALUES(?,?,'strategy',?,?,?)`, a.ID, r.ID, a.AdapterKind, rank, string(c.Arguments))
 		if err != nil {
 			return "", err
+		}
+		if route.EvolutionID != "" {
+			if err := recordCohort(t.ctx, t.tx, route.EvolutionID, route.TreatmentArm, r.MatterID, space, r.ID, a.ID, a.Model, view.Clock.Now()); err != nil {
+				return "", err
+			}
 		}
 		kind := "subprocess"
 		if a.AdapterKind == "in_process" {
@@ -655,8 +692,7 @@ func (t transition) apply(r RunInput, c Command) (string, error) {
 		if a.ID == "" || a.Reason == "" {
 			return "", ErrTransition
 		}
-		_, err := t.tx.ExecContext(t.ctx, "INSERT INTO strategy_gates VALUES(?,?)", r.ID, a.ID)
-		return "", err
+		return "", changed(t.tx.ExecContext(t.ctx, `INSERT INTO strategy_gates SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM strategy_events WHERE run=? AND kind='gate_decided' AND source=?)`, r.ID, a.ID, r.ID, a.ID))
 	case "RequestHandoff":
 		var a RequestHandoff
 		if err := json.Unmarshal(c.Arguments, &a); err != nil {

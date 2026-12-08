@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"syscall"
 	"time"
 )
 
@@ -22,9 +24,9 @@ type ApprovalAction struct {
 	Level                                                                    ActionLevel
 }
 
-type MessageHandler func(context.Context, InboundMessage)
-type FeedbackHandler func(context.Context, ReworkFeedback)
-type ApprovalHandler func(context.Context, ApprovalAction)
+type MessageHandler func(context.Context, InboundMessage) error
+type FeedbackHandler func(context.Context, ReworkFeedback) error
+type ApprovalHandler func(context.Context, ApprovalAction) error
 
 type Bridge struct {
 	client          LongConnClient
@@ -104,145 +106,161 @@ AND EXISTS (SELECT 1 FROM messages WHERE tenant=message_routes.tenant AND messag
 	return s, nil
 }
 
-const bridgeQueueSize = 32
-
-type bridgeJob func(context.Context)
-
-// Run owns a bounded, ordered worker queue. Configure handlers before Run.
-// Shutdown gives committed jobs two seconds to drain, then cancels their
-// shared context. Handlers must honor that cancellation.
+// Run has one outbox consumer per underlying inbox, including across processes.
+// Flock is independent of SQLite's byte-range locks and drops on process exit.
 func (b *Bridge) Run(ctx context.Context) error {
-	workers, cancelWorkers := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelWorkers()
-	jobs := make(chan bridgeJob, bridgeQueueSize)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for job := range jobs {
-			job(workers)
+	lock, err := os.Open(b.inbox.path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	lifetime, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Card attachment can wait for OpenAPI. Callbacks and feedback have a
+	// separate ordered consumer so an approval can unblock a running card.
+	wakes := [2]chan struct{}{make(chan struct{}, 1), make(chan struct{}, 1)}
+	worker := make(chan error, len(wakes))
+	signal := func() {
+		for _, wake := range wakes {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
 		}
-	}()
+	}
+	signal()
+	for idx, wake := range wakes {
+		go func() {
+			retry := time.NewTicker(5 * time.Second)
+			defer retry.Stop()
+			for {
+				select {
+				case <-lifetime.Done():
+					worker <- lifetime.Err()
+					return
+				case <-wake:
+				case <-retry.C:
+				}
+				if err := b.drain(lifetime, idx == 0); err != nil {
+					cancel()
+					worker <- err
+					return
+				}
+			}
+		}()
+	}
+	client := b.client
+	client.afterACK = signal
 	active := make(chan struct{}, 1)
-	err := b.client.run(ctx, active, func(ctx context.Context, kind string, payload []byte, written <-chan struct{}) ([]byte, error) {
-		// The single ingestion slot is the only producer. Reserve capacity
-		// before committing either dedup key so backpressure is retryable.
-		if len(jobs) == cap(jobs) {
-			return nil, errors.New("Feishu worker queue full")
+	err = client.run(lifetime, active, b.ingest)
+	cancel()
+	active <- struct{}{} // Join the last deadline-cancelled SQLite writer.
+	for range wakes {
+		if workerErr := <-worker; workerErr != nil && !errors.Is(workerErr, context.Canceled) {
+			err = errors.Join(err, workerErr)
 		}
-		data, job, err := b.ingest(ctx, kind, payload)
-		if err == nil && job != nil {
-			jobs <- func(ctx context.Context) { <-written; job(ctx) }
-		}
-		return data, err
-	})
-	grace := time.AfterFunc(2*time.Second, cancelWorkers)
-	defer grace.Stop()
-	active <- struct{}{} // Join any deadline-canceled ingestion before closing the queue.
-	close(jobs)
-	<-done
+	}
 	return err
 }
 
-func (b *Bridge) ingest(ctx context.Context, kind string, raw []byte) ([]byte, bridgeJob, error) {
+func (b *Bridge) ingest(ctx context.Context, kind string, raw []byte) ([]byte, error) {
 	var e wireEnvelope[json.RawMessage]
 	if err := json.Unmarshal(raw, &e); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	h, c := e.Header, b.client.Config
 	if e.Type == legacyCallbackType || h.Type == legacyCallbackType {
-		return nil, nil, ErrLegacyCallback
+		return nil, ErrLegacyCallback
 	}
 	if e.Schema != "2.0" || h.Tenant != c.TenantKey || h.App != c.AppID || h.ID == "" {
-		return nil, nil, ErrScope
+		return nil, ErrScope
 	}
 	if kind == "card" && h.Type != callbackType {
-		return nil, nil, ErrInvalidEvent
+		return nil, ErrInvalidEvent
 	}
 	switch h.Type {
 	case messageEventType:
 		var m wireEnvelope[messageEvent]
 		m.Header, m.Schema = h, e.Schema
 		if err := json.Unmarshal(e.Event, &m.Event); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		thread, err := messageThread(m)
 		if errors.Is(err, ErrIgnored) {
-			return nil, nil, nil
+			return nil, nil
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if thread.Chat != c.ChatID {
-			return nil, nil, ErrScope
+			return nil, ErrScope
 		}
 		if m.Event.Message.Type != "text" {
-			return nil, nil, nil
+			return nil, nil
 		}
 		var content struct{ Text string }
 		if json.Unmarshal([]byte(m.Event.Message.Content), &content) != nil || content.Text == "" {
-			return nil, nil, ErrInvalidEvent
+			return nil, ErrInvalidEvent
 		}
 		if b.MessageHandler == nil {
-			return nil, nil, errors.New("missing Feishu message handler")
+			return nil, errors.New("missing Feishu message handler")
 		}
-		ack, fresh, err := b.inbox.storeMessage(ctx, b.inbox.callbackDB, m, content.Text, time.Now(), &thread)
-		if err != nil || !fresh {
-			return nil, nil, err
-		}
-		msg := InboundMessage{
-			Tenant: h.Tenant, App: h.App, ChatID: thread.Chat, MessageID: ack.Message, ThreadKey: thread.Key,
-			SenderOpenID: m.Event.Sender.ID.Open, SpaceID: b.space, Text: content.Text, ReplyReserved: ack.ReplyReserved,
-		}
-		return nil, func(ctx context.Context) { b.handleMessage(ctx, msg) }, nil
+		_, _, err = b.inbox.storeMessage(ctx, b.inbox.callbackDB, m, content.Text, time.Now(), &thread, b.space)
+		return nil, err
 	case reactionEventType:
 		if b.FeedbackHandler == nil {
-			return nil, nil, nil
+			return nil, nil
 		}
-		f, err := b.inbox.receiveReaction(ctx, raw, b.inbox.callbackDB, c.ChatID)
-		if err != nil || f == nil {
-			return nil, nil, err
-		}
-		feedback := ReworkFeedback{f.EventID, f.Thread.Tenant, f.MessageID, f.Actor, "THUMBSDOWN", time.Now().UTC()}
-		return nil, func(ctx context.Context) { b.FeedbackHandler(ctx, feedback) }, nil
+		_, err := b.inbox.receiveReaction(ctx, raw, b.inbox.callbackDB, c.ChatID)
+		return nil, err
 	case callbackType:
 		if b.inbox.group != (GroupBinding{}) || b.ApprovalHandler == nil {
-			return nil, nil, ErrScope
+			return nil, ErrScope
 		}
 		var action actionEvent
 		if err := json.Unmarshal(e.Event, &action); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if action.Context.Chat != c.ChatID || action.Action.Value.Kind.callbackLevel() == "" {
-			return nil, nil, ErrScope
+			return nil, ErrScope
 		}
-		ack, intent, err := b.inbox.cardCallback(ctx, raw)
+		ack, _, err := b.inbox.cardCallback(ctx, raw)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		data, err := json.Marshal(ack)
-		if err != nil || intent == nil {
-			return data, nil, err
-		}
-		a := ApprovalAction{
-			Tenant: intent.Tenant, App: intent.App, ChatID: intent.Chat, MessageID: intent.MessageID, Actor: intent.Actor,
-			ApprovalID: intent.ApprovalID, ActionDigest: intent.ActionDigest, EventID: intent.EventID, Kind: intent.Kind, Level: intent.Level,
-		}
-		return data, func(ctx context.Context) { b.ApprovalHandler(ctx, a) }, nil
+		return json.Marshal(ack)
 	default:
-		return nil, nil, nil
+		return nil, nil
 	}
 }
 
-func (b *Bridge) handleMessage(ctx context.Context, m InboundMessage) {
-	// Reactions are advisory. The application command is independent of IM availability.
+func (b *Bridge) handleMessage(ctx context.Context, m InboundMessage) error {
+	// Each advisory IM write batch is attempted at most once, even if its
+	// response is lost and the application command is later replayed.
+	claim, err := b.inbox.db.ExecContext(ctx, "UPDATE bridge_jobs SET reactions_claimed=1 WHERE job_id=? AND reactions_claimed=0", jobID("message", m.Tenant, m.MessageID))
+	if err != nil {
+		return err
+	}
+	claimed, err := claim.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if claimed == 0 {
+		return b.MessageHandler(ctx, m)
+	}
 	if n, err := b.inbox.reserveCalls(ctx, m.Tenant, time.Now(), messageReactions); err != nil || n == 0 {
-		b.MessageHandler(ctx, m)
-		return
+		return b.MessageHandler(ctx, m)
 	}
 	typing, err := b.api.AddReaction(ctx, m.MessageID, "Typing")
-	b.MessageHandler(ctx, m)
+	handlerErr := b.MessageHandler(ctx, m)
 	if err == nil {
 		_ = b.api.DeleteReaction(ctx, m.MessageID, typing)
 	}
-	_, _ = b.api.AddReaction(ctx, m.MessageID, "DONE")
+	if handlerErr == nil {
+		_, _ = b.api.AddReaction(ctx, m.MessageID, "DONE")
+	}
+	return handlerErr
 }

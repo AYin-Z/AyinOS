@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 const messageEventType = "im.message.receive_v1"
@@ -209,6 +210,10 @@ SELECT app,message,actor FROM reactions_seen WHERE tenant=? AND event_id=?`,
 			return nil, ErrConflict
 		}
 		return nil, nil
+	}
+	feedback := ReworkFeedback{f.EventID, h.Tenant, f.MessageID, f.Actor, "THUMBSDOWN", time.Now().UTC()}
+	if err := enqueue(ctx, tx, "reaction", h.Tenant, h.App, f.Thread.Chat, f.MessageID, h.ID, feedback, true); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

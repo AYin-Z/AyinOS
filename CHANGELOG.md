@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 20:06:04 +08:00`** 修复 Sprint 3 首轮审计的 8 项 P1 及 P2-5/6/7，覆盖 Ring-2 灰度遥测与回滚、派发清关与持久熔断、飞书任务重放与 CardKit、Axis 审批事务和 Forge 保护路径。[验证与交接](docs/project/status.md#v02-sprint-3-hardening)
+
 - **`2026-12-08 19:39:10 +08:00`** 装配 Cockpit 同源读接口、实时 WS/SSE、持久 L2 审批、飞书卡片与 Ring-2 策略路由、冷却及回滚。新增隔离端到端验收与三个 Forge 保护路径。[交接记录](docs/project/status.md#v02-sprint-3c-integration)
 
 - **`2026-12-08 18:41:39 +08:00`** adopt 登记表新增必填的 `git_dir`，重启时核对 Git 元数据目录。策略步骤在租约激活前失败时也可原子释放预留租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)

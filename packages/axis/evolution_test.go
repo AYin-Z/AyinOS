@@ -67,6 +67,10 @@ func TestEvolutionKernelFreezeAndOutcome(t *testing.T) {
 	m := Matter{ID: "pilot", Domain: "system.evolution", Title: "pilot", SpaceID: "project:a", MaxEgressRank: 2}
 	must(t, k.CreateMatter(ctx, m))
 	c := pilotContract()
+	c.FrozenAt = evolutionStart.Add(-time.Hour)
+	if _, err := k.FreezeEvolutionContract(ctx, m.ID, c); err == nil {
+		t.Fatal("accepted backdated first freeze")
+	}
 	c.FrozenAt = time.Time{}
 	for _, matter := range []string{"missing", "m"} {
 		if _, err := k.FreezeEvolutionContract(ctx, matter, c); err == nil {
@@ -310,7 +314,7 @@ func TestBanditRewardsAndBoundedSnapshots(t *testing.T) {
 			t.Fatal(v, tc)
 		}
 	}
-	for _, n := range []int{1, 2, 5, 10, 12} {
+	for _, n := range []int{1, 2, 5, 10} {
 		models := make([]string, n)
 		for i := range models {
 			models[i] = fmt.Sprintf("m%d", i)
@@ -338,7 +342,7 @@ func TestBanditRewardsAndBoundedSnapshots(t *testing.T) {
 			sum := 0.0
 			for m, w := range next.Weights {
 				sum += w
-				if w < min(0.10, 1/float64(n))-1e-12 || (i != 0 && math.Abs(w-prev.Weights[m]) > 0.15+1e-12) || next.SampleCounts[m] != 1 {
+				if w < 0.10-1e-12 || (i != 0 && math.Abs(w-prev.Weights[m]) > 0.15+1e-12) || next.SampleCounts[m] != 1 {
 					t.Fatal(m, w, next)
 				}
 			}
@@ -398,5 +402,35 @@ func TestBanditTaintBreakerAndReplay(t *testing.T) {
 	input.MaxEgressRank = 3
 	if _, err := router.Select(view, input, []RouteCandidate{{"a", 2}}); !errors.Is(err, ErrNoRouteCandidate) {
 		t.Fatal(err)
+	}
+}
+
+func TestCanaryRawTelemetry(t *testing.T) {
+	c := pilotContract()
+	raw, err := json.Marshal(c)
+	must(t, err)
+	if _, err = DecodeEvolutionProposal(raw); err == nil {
+		t.Fatal("accepted pre-stamped proposal")
+	}
+	c.FrozenAt = time.Time{}
+	raw, err = json.Marshal(c)
+	must(t, err)
+	_, err = DecodeEvolutionProposal(raw)
+	must(t, err)
+	raw = []byte(strings.Replace(string(raw), `"median_latency_ms":10,`, "", 1))
+	if _, err = DecodeEvolutionProposal(raw); err == nil {
+		t.Fatal("accepted missing baseline measurement")
+	}
+	good := `{"first_pass":false,"latency_ms":0,"token_cost":0,"crash_or_timeout":false}`
+	_, err = DecodeCanaryProxy([]byte(good))
+	must(t, err)
+	for _, payload := range []string{
+		strings.Replace(good, `"first_pass":false,`, "", 1), strings.Replace(good, `"token_cost":0,`, "", 1),
+		strings.Replace(good, `"latency_ms":0`, `"latency_ms":null`, 1),
+		strings.Replace(good, `"crash_or_timeout":false`, `"crash_or_timeout":true,"crash_or_timeout":false`, 1),
+	} {
+		if _, err := DecodeCanaryProxy([]byte(payload)); err == nil {
+			t.Fatal("accepted incomplete or ambiguous telemetry", payload)
+		}
 	}
 }

@@ -155,3 +155,24 @@ func TestLessonCooldownDeduplication(t *testing.T) {
 		assertCooling(valid.HypothesisHash, at, false)
 	}
 }
+
+func TestFeedbackBeforeProxySurvivesRestart(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "lens.db")
+	s, err := Open(file)
+	requireEvolution(t, err)
+	at := time.Now().UTC()
+	feedback := Trace{ID: "feedback", Domain: "run.rework", Reference: "run", Detail: "run.rework", RecordedAt: at}
+	requireEvolution(t, s.RecordRunRework(ctx, feedback, "step"))
+	requireEvolution(t, s.Close())
+	s, err = Open(file)
+	requireEvolution(t, err)
+	defer s.Close()
+	requireEvolution(t, s.RecordStepSignal(ctx, StepSignal{SignalID: "proxy", RunID: "run", StepID: "step", ContextBucket: "space", ModelRoute: "route", ProxySignalsJSON: json.RawMessage("{}"), RecordedAt: at.Add(time.Second)}))
+	requireEvolution(t, s.RecordRunRework(ctx, feedback, "step"))
+	signals, err := s.QueryCanarySignals(ctx, "space", at)
+	requireEvolution(t, err)
+	if len(signals) != 2 || signals[1].StepSignalID != "proxy" || signals[1].SignalID != "feedback" || signals[1].ReworkDelaySec == nil || *signals[1].ReworkDelaySec != 0 {
+		t.Fatal(signals)
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +86,43 @@ func needsText(t *testing.T, body string, items ...string) {
 		}
 	}
 }
+
+// Advance actual lease-backed steps until the single-agent strategy requests
+// its soft-turn gate. The existing running Feishu route has the default limit.
+func waitAtContinueGate(t *testing.T, a *application, run string) string {
+	t.Helper()
+	for range 16 {
+		list, err := a.kernel.StrategyCommands(t.Context(), run, 0)
+		requireOK(t, err)
+		cmd := list[len(list)-1]
+		switch cmd.Kind {
+		case "RequestGate":
+			var gate axis.RequestGate
+			requireOK(t, json.Unmarshal(cmd.Arguments, &gate))
+			return gate.ID
+		case "DispatchStep":
+			var step axis.DispatchStep
+			requireOK(t, json.Unmarshal(cmd.Arguments, &step))
+			requireOK(t, a.kernel.ActivateLease(t.Context(), cmd.LeaseID, nil, nil))
+			requireOK(t, a.kernel.ReleaseLease(t.Context(), cmd.LeaseID, "succeeded"))
+			requireOK(t, a.kernel.ApplyStrategyEvent(t.Context(), run, axis.StrategyEvent{Kind: axis.StepCompleted, SourceID: step.ID, Payload: json.RawMessage(`{"continue":true}`)}))
+		default:
+			t.Fatal(cmd)
+		}
+	}
+	t.Fatal("no continuation gate")
+	return ""
+}
+
+func startGateFixture(t *testing.T, a *application, id string) {
+	t.Helper()
+	matter, err := a.kernel.GetMatter(t.Context(), "m")
+	requireOK(t, err)
+	ctx, err := a.writable(t.Context(), caller{subject: "owner"}, matter)
+	requireOK(t, err)
+	requireOK(t, a.kernel.StartOrchestratedRun(ctx, axis.StartRunInput{RunInput: axis.RunInput{ID: id, MatterID: "m", Strategy: "single_agent"}, Plan: axis.RunPlan{Single: axis.SingleAgentConfig{Model: "local-gpu", SoftPromptTurns: 1}}}))
+}
+
 func localIntent(t *testing.T, a *application, run, id string) string {
 	t.Helper()
 	digest := axis.ArtifactDigest("bounded-action-" + id)
@@ -179,9 +217,12 @@ func TestSprint3Cockpit(t *testing.T) {
 		}
 	}
 	needsText(t, b.api(t, "GET", "matters/m/tree", "", 200), "Adopted preview")
+	startGateFixture(t, a, "gate-run")
+	s.RunID = "gate-run"
+	b = browser3(t, a, s, "events", "approvals", "decide")
 	var ticket struct{ Ticket string }
-	requireOK(t, json.Unmarshal([]byte(b.api(t, "POST", "ws-ticket", `{"endpoint":"stream","purpose":"events","matter_id":"m","run_id":"r"}`, 200)), &ticket))
-	stream := "stream?matter_id=m&run_id=r"
+	requireOK(t, json.Unmarshal([]byte(b.api(t, "POST", "ws-ticket", `{"endpoint":"stream","purpose":"events","matter_id":"m","run_id":"gate-run"}`, 200)), &ticket))
+	stream := "stream?matter_id=m&run_id=gate-run"
 	ws := b.request(t, "GET", stream+"&ticket="+ticket.Ticket, "")
 	ws.Header.Set("Upgrade", "websocket")
 	ws.Header.Set("Connection", "Upgrade")
@@ -200,7 +241,8 @@ func TestSprint3Cockpit(t *testing.T) {
 	if feed.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatal(feed.Header)
 	}
-	digest := localIntent(t, a, "r", "A1")
+	waitAtContinueGate(t, a, "gate-run")
+	digest := localIntent(t, a, "gate-run", "A1")
 	if chrome := os.Getenv("AYINOS_TEST_CHROMIUM"); chrome != "" && strings.Contains(string(raw), `id="root"`) {
 		launcher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.SetCookie(w, &http.Cookie{Name: "__Host-ayinos", Value: b.token.JTI, Secure: true, HttpOnly: true, Path: "/", SameSite: http.SameSiteStrictMode})
@@ -222,7 +264,7 @@ func TestSprint3Cockpit(t *testing.T) {
 	if op != 1 {
 		t.Fatalf("WS opcode %d", op)
 	}
-	needsText(t, string(data), "approval.pending", `"run_id":"r"`)
+	needsText(t, string(data), "approval.pending", `"run_id":"gate-run"`)
 	lines := bufio.NewReader(feed.Body)
 	line, err := lines.ReadString('\n')
 	requireOK(t, err)
@@ -236,8 +278,23 @@ func TestSprint3Cockpit(t *testing.T) {
 	if err := a.requestApproval(ctx, approvalItem{ID: "forge", Digest: digest, Level: "Ring-0", Run: "r", Host: "fixture.invalid", Path: "/fixture", Rollback: "restore"}); err == nil {
 		t.Fatal("Ring-0 admitted")
 	}
-	for range 2 {
-		b.api(t, "POST", "approvals/A1/decide", decide(digest), 204)
+	b.api(t, "POST", "approvals/A1/decide", decide(digest), 204)
+	b.api(t, "POST", "approvals/A1/decide", decide(digest), 409)
+	run, err := a.kernel.GetRun(ctx, "gate-run")
+	requireOK(t, err)
+	if run.State != "running" || run.CheckpointSeq != 3 {
+		t.Fatal("gate did not advance", run)
+	}
+	entries, err := a.kernel.ListBlackboard(ctx, axis.AuthenticatedIdentity("owner", "human"), "m", 3)
+	requireOK(t, err)
+	count := 0
+	for _, entry := range entries {
+		if entry.Kind == "gate_receipt" && entry.ProducerRunID == run.ID && entry.Summary == "approve "+digest {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one durable gate receipt, found %d", count)
 	}
 	_, data = frame3(t, socket.Body)
 	needsText(t, string(data), "approval.decided")
@@ -265,22 +322,55 @@ func TestSprint3ApprovalRechecksSources(t *testing.T) {
 	ctx := t.Context()
 	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "owner", SpaceID: "fixture", Role: "write"}, MaxEgressRank: 3}))
 	requireOK(t, a.kernel.CreateSpace(ctx, axis.Space{ID: "private-source", Kind: "project", MaxEgressRank: 3}))
-	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "run:r", SpaceID: "private-source", Role: "read_full"}, MaxEgressRank: 3}))
+	startGateFixture(t, a, "gate-run")
+	for _, principal := range []string{"run:gate-run", "owner"} {
+		requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: principal, SpaceID: "private-source", Role: "read_full"}, MaxEgressRank: 3}))
+	}
+	requireOK(t, a.kernel.RecordRunInput(ctx, "gate-run", "private-source", 0))
 	b := browser3(t, a, s, "approvals", "decide", "tree")
-	d := localIntent(t, a, "r", "bound")
-	needsText(t, b.api(t, "GET", "approvals", "", 200), d)
-	requireOK(t, a.kernel.RecordRunInput(ctx, "r", "private-source", 0))
+	s.AllowedSpaces["private-source"] = 3
+	full := browser3(t, a, s, "approvals")
+	waitAtContinueGate(t, a, "gate-run")
+	d := localIntent(t, a, "gate-run", "bound")
+	needsText(t, full.api(t, "GET", "approvals", "", 200), d)
 	if strings.Contains(b.api(t, "GET", "approvals", "", 200), d) {
 		t.Fatal("restricted intent visible")
 	}
 	b.api(t, "POST", "approvals/bound/decide", fmt.Sprintf(`{"approval_id":"bound","decision":"approve","action_digest":%q}`, d), 403)
-	if strings.Contains(b.api(t, "GET", "matters/m/tree", "", 200), `"run_id":"r"`) {
+	if strings.Contains(b.api(t, "GET", "matters/m/tree", "", 200), `"run_id":"gate-run"`) {
 		t.Fatal("restricted node visible")
 	}
 }
 
+func TestSprint3StaleGateDecision(t *testing.T) {
+	a, s := fixtureRun(t)
+	ctx := t.Context()
+	requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: "owner", SpaceID: "fixture", Role: "write"}, MaxEgressRank: 3}))
+	startGateFixture(t, a, "stale-run")
+	b := browser3(t, a, s, "approvals", "decide")
+	gate := waitAtContinueGate(t, a, "stale-run")
+	digest := localIntent(t, a, "stale-run", "stale")
+	requireOK(t, a.kernel.ApplyStrategyEvent(ctx, "stale-run", axis.StrategyEvent{Kind: axis.GateDecided, SourceID: gate, Payload: json.RawMessage(`{"approved":true}`)}))
+	// The run is waiting again, at another checkpoint, by the time the card arrives.
+	waitAtContinueGate(t, a, "stale-run")
+	b.api(t, "POST", "approvals/stale/decide", fmt.Sprintf(`{"approval_id":"stale","decision":"approve","action_digest":%q}`, digest), 409)
+	entries, err := a.kernel.ListBlackboard(ctx, axis.AuthenticatedIdentity("owner", "human"), "m", 3)
+	requireOK(t, err)
+	for _, entry := range entries {
+		if entry.Kind == "gate_receipt" {
+			t.Fatal("stale decision produced a receipt", entry)
+		}
+	}
+	run, err := a.kernel.GetRun(ctx, "stale-run")
+	requireOK(t, err)
+	if run.State != "waiting_gate" || run.CheckpointSeq != 4 {
+		t.Fatal(run)
+	}
+}
 func TestSprint3Pilot(t *testing.T) {
 	c := testConfig(t, "prod")
+	clock := axis.NewVirtualClock(time.Now().Add(-4 * time.Hour).UTC())
+	c.domainClock = clock
 	a, err := start(c)
 	requireOK(t, err)
 	defer func() {
@@ -289,18 +379,82 @@ func TestSprint3Pilot(t *testing.T) {
 		}
 	}()
 	ctx := t.Context()
-	now := time.Now().UTC().Add(-time.Second)
+	now := clock.Now()
 	space := "owner:personal"
-	contract := axis.EvolutionContract{EvolutionID: "EVO-breach", SpaceID: space, Ring: axis.Ring2Declarative, Hypothesis: "reduce rework", BaselineWindow: "last week", TriggerEvidence: []string{"signal-one"}, BaselineMetrics: axis.EvolutionBaselineMetrics{FirstPassRate: 0.5, AvgTokenCost: 2, MedianLatencyMs: 2}, TargetSLO: axis.SLOCondition{Metric: "first_pass_rate", Op: ">=", Threshold: 0.8, MinSampleSize: 1}, GuardrailSLOs: []axis.SLOCondition{{Metric: "security_or_redaction_failures", Op: "==", Threshold: 0}}, ObservationWindowHours: 1, CanaryRatio: 0.1, RollbackTargetRev: "baseline", FrozenAt: now.Add(-time.Minute)}
+	contract := axis.EvolutionContract{EvolutionID: "EVO-breach", SpaceID: space, Ring: axis.Ring2Declarative, Hypothesis: "reduce rework", BaselineWindow: "last week", TriggerEvidence: []string{"signal-one"}, BaselineMetrics: axis.EvolutionBaselineMetrics{FirstPassRate: 0.5, AvgTokenCost: 2, MedianLatencyMs: 2}, TargetSLO: axis.SLOCondition{Metric: "first_pass_rate", Op: ">=", Threshold: 0.8, MinSampleSize: 1}, GuardrailSLOs: []axis.SLOCondition{{Metric: "security_or_redaction_failures", Op: "==", Threshold: 0}}, ObservationWindowHours: 1, CanaryRatio: 0.5, RollbackTargetRev: "baseline"}
 	matter := func(id string) {
 		requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: id, SpaceID: space, Title: id, Domain: "system.evolution", MaxEgressRank: 1}))
 	}
 	matter("failed")
-	sample := pilotSample{axis.SLOSample{RunID: "sample", FirstPass: true, SecurityOrRedactionFailure: true, ObservedAt: now}, "local-gpu"}
-	v, err := a.rsi.ProposeAndEvaluateRing2(ctx, "failed", contract, []pilotSample{sample}, "route weights", "verified gates", now)
+	const good = `{"first_pass":true,"latency_ms":2,"token_cost":1,"crash_or_timeout":false}`
+	requireOK(t, a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "training", RunID: "training", StepID: "training", ContextBucket: space, ModelRoute: "local-gpu", ProxySignalsJSON: json.RawMessage(good), RecordedAt: now.Add(-time.Minute)}))
+	requireOK(t, a.kernel.CreateMatter(ctx, axis.Matter{ID: "traffic", Title: "real traffic", Domain: "user.task", SpaceID: space, MaxEgressRank: 1}))
+	dispatch := func(id string) {
+		t.Helper()
+		requireOK(t, a.kernel.StartOrchestratedRun(ctx, axis.StartRunInput{RunInput: axis.RunInput{ID: id, MatterID: "traffic", Strategy: "single_agent"}, Plan: axis.RunPlan{Goal: "process work"}}))
+	}
+	record := func(row axis.CanaryCohort, id, proxy string) {
+		t.Helper()
+		requireOK(t, a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: id, RunID: row.RunID, StepID: row.StepID, ContextBucket: row.SpaceID, ModelRoute: row.ModelRoute, ProxySignalsJSON: json.RawMessage(proxy), RecordedAt: clock.Now()}))
+	}
+	propose := func(m string, c axis.EvolutionContract) (axis.SLOVerdict, error) {
+		return a.rsi.ProposeAndEvaluateRing2(ctx, m, c, "route weights", "verified gates")
+	}
+	open := func(m string, c axis.EvolutionContract) {
+		t.Helper()
+		if _, err := propose(m, c); !errors.Is(err, axis.ErrObservationWindowOpen) {
+			t.Fatalf("open: %v", err)
+		}
+	}
+	// Different assignments use different policies even on the first baseline trial.
+	contract.GuardrailSLOs = append(contract.GuardrailSLOs, axis.SLOCondition{Metric: "human_rework_rate", Op: "==", Threshold: 0})
+	open("failed", contract)
+	var rows []axis.CanaryCohort
+	var treatment, control axis.CanaryCohort
+	for i := 0; i < 40 && (treatment.RunID == "" || control.RunID == ""); i++ {
+		dispatch(fmt.Sprintf("trial-%d", i))
+		rows, err = a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
+		requireOK(t, err)
+		for _, row := range rows {
+			if row.SpaceID != space || row.MatterID != "traffic" || row.AssignedAt != clock.Now() || row.ModelRoute == "" {
+				t.Fatal(row)
+			}
+			if row.TreatmentArm == "canary" {
+				treatment = row
+			} else if row.TreatmentArm == "control" {
+				control = row
+			}
+		}
+	}
+	if treatment.RunID == "" || control.RunID == "" {
+		t.Fatal("missing arm", rows)
+	}
+	// A control failure and an unassigned failure cannot trip the experiment.
+	record(control, "control", `{"first_pass":false,"latency_ms":2,"token_cost":1,"crash_or_timeout":true,"security_or_redaction_failure":true}`)
+	bogus := treatment
+	bogus.RunID = "unknown"
+	record(bogus, "forged", "{}")
+	record(treatment, "origin", good)
+	open("failed", contract)
+	requireOK(t, a.close())
+	a, err = start(c)
+	requireOK(t, err)
+	saved, err := a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
+	requireOK(t, err)
+	if !reflect.DeepEqual(saved, rows) {
+		t.Fatal(saved)
+	}
+	requireOK(t, a.traces.RecordReworkSignal(ctx, lens.ReworkSignal{SignalID: "late-feedback", StepSignalID: "origin", ReworkKind: "override", RecordedAt: clock.Now()}))
+	record(treatment, "later-pass", good)
+	v, err := propose("failed", contract)
 	requireOK(t, err)
 	if v != axis.SLORolledBack {
 		t.Fatal(v)
+	}
+	var retained bool
+	requireOK(t, a.cockpitDB.QueryRow("SELECT json_extract(sample,'$.human_rework') FROM canary_observations WHERE evolution_id=? AND step_id=?", contract.EvolutionID, treatment.StepID).Scan(&retained))
+	if !retained {
+		t.Fatal("rework lost")
 	}
 	md, err := os.ReadFile(filepath.Join(a.evolutionLogDir, "EVO-breach.md"))
 	requireOK(t, err)
@@ -309,7 +463,7 @@ func TestSprint3Pilot(t *testing.T) {
 	}
 	matter("retry")
 	contract.EvolutionID = "EVO-repeat"
-	_, err = a.rsi.ProposeAndEvaluateRing2(ctx, "retry", contract, nil, "weights", "verified gates", now.Add(13*24*time.Hour))
+	_, err = propose("retry", contract)
 	if !errors.Is(err, ErrCoolingDown) {
 		t.Fatal(err)
 	}
@@ -319,13 +473,22 @@ func TestSprint3Pilot(t *testing.T) {
 	matter("promoted")
 	before, err := a.rsi.head(ctx, space)
 	requireOK(t, err)
-	_, err = a.rsi.ProposeAndEvaluateRing2(ctx, "promoted", contract, nil, "weights", "verified gates", now.Add(-2*time.Hour))
-	if !errors.Is(err, axis.ErrObservationWindowOpen) {
-		t.Fatal(err)
+	contract.CanaryRatio = 1
+	contract.TargetSLO.MinSampleSize = 2
+	open("promoted", contract)
+	dispatch("passed-one")
+	dispatch("passed-two")
+	passed, err := a.kernel.CanaryCohorts(ctx, contract.EvolutionID)
+	requireOK(t, err)
+	if len(passed) != 2 {
+		t.Fatal(passed)
 	}
-	sample.SecurityOrRedactionFailure = false
-	sample.ObservedAt = now.Add(-90 * time.Minute)
-	v, err = a.rsi.ProposeAndEvaluateRing2(ctx, "promoted", contract, []pilotSample{sample}, "weights", "verified gates", now)
+	record(passed[0], "passed-one", good)
+	open("promoted", contract)
+	record(passed[1], "passed-two", good)
+	clock.Advance(time.Hour)
+	requireOK(t, a.rsi.EvaluateCanaries(ctx))
+	v, err = propose("promoted", contract)
 	requireOK(t, err)
 	if v != axis.SLOPromoted {
 		t.Fatal(v)
@@ -387,11 +550,11 @@ func TestSprint3Pilot(t *testing.T) {
 	next := contract
 	next.EvolutionID = "EVO-next"
 	next.RollbackTargetRev = contract.EvolutionID
-	next.FrozenAt = now.Add(-2 * time.Hour)
+	next.FrozenAt = time.Time{}
 	collision := next
 	collision.EvolutionID = "EVO-forge"
 	matter("collision")
-	if _, err := a.rsi.ProposeAndEvaluateRing2(ctx, "collision", collision, []pilotSample{sample}, "weights", "gates", now.Add(time.Millisecond)); err == nil {
+	if _, err := propose("collision", collision); err == nil {
 		t.Fatal("claimed Forge ID entered pilot")
 	}
 	stable, err := a.rsi.head(ctx, space)
@@ -400,17 +563,27 @@ func TestSprint3Pilot(t *testing.T) {
 		t.Fatal("audit collision changed routing")
 	}
 	matter("second")
-	next, err = a.kernel.FreezeEvolutionContract(ctx, "second", next)
+	_, err = a.kernel.FreezeEvolutionContract(ctx, "second", next)
 	requireOK(t, err)
-	if _, err := a.rsi.ProposeAndEvaluateRing2(ctx, "collision", next, []pilotSample{sample}, "weights", "gates", now.Add(time.Millisecond)); err == nil {
+	if _, err := propose("collision", next); err == nil {
 		t.Fatal("second matter acquired existing frozen Axis ID")
 	}
-	v, err = a.rsi.ProposeAndEvaluateRing2(ctx, "second", next, []pilotSample{sample}, "second revision", "verified gates", now.Add(time.Millisecond))
+	open("second", next)
+	dispatch("next-one")
+	dispatch("next-two")
+	passed, err = a.kernel.CanaryCohorts(ctx, next.EvolutionID)
+	requireOK(t, err)
+	for _, row := range passed {
+		record(row, row.RunID, good)
+	}
+	clock.Advance(time.Hour)
+	v, err = propose("second", next)
 	requireOK(t, err)
 	if v != axis.SLOPromoted {
 		t.Fatal(v)
 	}
-	err = a.rsi.RollbackEvolution(ctx, next.EvolutionID, strings.Repeat("x", 801), time.Now())
+	clock.Advance(time.Second)
+	err = a.rsi.RollbackEvolution(ctx, next.EvolutionID, strings.Repeat("x", 801))
 	if !errors.Is(err, axis.ErrTransition) {
 		t.Fatal(err)
 	}
@@ -446,6 +619,9 @@ func TestSprint3Feishu(t *testing.T) {
 	}
 	peers := make(chan peer, 1)
 	cards := make(chan string, 16)
+	var attachments atomic.Int32
+	startedReply := make(chan struct{})
+	replyBarrier, releaseReply := context.WithCancel(t.Context())
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/callback/ws/endpoint":
@@ -469,14 +645,37 @@ func TestSprint3Feishu(t *testing.T) {
 		case strings.Contains(r.URL.Path, "tenant_access_token"):
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture","expire":7200}`)
 		case strings.Contains(r.URL.Path, "/cards"):
+			want := http.MethodPut
+			switch r.URL.Path {
+			case "/open-apis/cardkit/v1/cards":
+				want = http.MethodPost
+			case "/open-apis/cardkit/v1/cards/entity/settings":
+				want = http.MethodPatch
+			case "/open-apis/cardkit/v1/cards/entity":
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			if r.Method != want {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			data, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Error(err)
 				return
 			}
-			cards <- string(data)
+			cards <- r.Method + " " + string(data)
 			fmt.Fprint(w, `{"code":0,"data":{"card_id":"entity"}}`)
 		case strings.HasSuffix(r.URL.Path, "/reply"):
+			if attachments.Add(1) == 1 {
+				close(startedReply)
+			}
+			select {
+			case <-replyBarrier.Done():
+			case <-r.Context().Done():
+				return
+			}
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"reply"}}`)
 		default:
 			fmt.Fprint(w, `{"code":0,"data":{"reaction_id":"reaction"}}`)
@@ -524,7 +723,9 @@ func TestSprint3Feishu(t *testing.T) {
 	envelope := func(kind, id, event string) string {
 		return fmt.Sprintf(`{"schema":"2.0","header":{"app_id":"app","tenant_key":"tenant","event_id":%q,"event_type":%q},"event":%s}`, id, kind, event)
 	}
-	send("event", envelope("im.message.receive_v1", "delivery", `{"sender":{"sender_type":"user","sender_id":{"open_id":"human"}},"message":{"message_id":"in","chat_id":"chat","thread_id":"thread","message_type":"text","content":"{\"text\":\"hello\"}"}}`))
+	incoming := envelope("im.message.receive_v1", "delivery", `{"sender":{"sender_type":"user","sender_id":{"open_id":"human"}},"message":{"message_id":"in","chat_id":"chat","thread_id":"thread","message_type":"text","content":"{\"text\":\"hello\"}"}}`)
+	defer releaseReply()
+	send("event", incoming)
 	take := func() string {
 		t.Helper()
 		select {
@@ -536,6 +737,24 @@ func TestSprint3Feishu(t *testing.T) {
 		}
 	}
 	needsText(t, take(), `streaming_mode\":true`)
+	inbox, err := sql.Open("sqlite", filepath.Join(cfg.dir, "feishu-inbox.db")+"?_pragma=busy_timeout(5000)")
+	requireOK(t, err)
+	defer inbox.Close()
+	jobStatus := func() string {
+		t.Helper()
+		var status string
+		requireOK(t, inbox.QueryRow("SELECT status FROM bridge_jobs WHERE kind='message' AND message='in'").Scan(&status))
+		return status
+	}
+	select {
+	case <-startedReply:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing initial IM attachment")
+	}
+	if status := jobStatus(); status != "pending" {
+		t.Fatal("message completed before an IM receipt", status)
+	}
+	releaseReply()
 	run := surfaceID("run", "tenant", "app", "chat", "in")
 	record, err := a.kernel.GetRun(t.Context(), run)
 	requireOK(t, err)
@@ -543,10 +762,36 @@ func TestSprint3Feishu(t *testing.T) {
 		t.Fatal(record)
 	}
 	needsText(t, take(), "Run dispatched")
+	waitDone := func() {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for jobStatus() != "done" {
+			if time.Now().After(deadline) {
+				t.Fatal("missing durable card handoff")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitDone()
+	// Simulate a lost local completion after Axis, Lens and IM have bound
+	// their receipts. The same delivery should reconcile without issuing
+	// another dispatch or attachment.
+	_, err = inbox.Exec("UPDATE bridge_jobs SET status='pending' WHERE kind='message' AND message='in'")
+	requireOK(t, err)
+	send("event", incoming)
+	waitDone()
+	if attachments.Load() != 1 {
+		t.Fatal("replayed confirmed IM attachment", attachments.Load())
+	}
+	waitAtContinueGate(t, a, run)
 	digest := localIntent(t, a, run, "approval-card")
-	needsText(t, take(), `streaming_mode\":false`)
+	needsText(t, take(), "PATCH ", `streaming_mode\":false`)
 	var update struct{ Card struct{ Data string } }
-	requireOK(t, json.Unmarshal([]byte(take()), &update))
+	finalPut := take()
+	if !strings.HasPrefix(finalPut, "PUT ") {
+		t.Fatal("expected final PUT")
+	}
+	requireOK(t, json.Unmarshal([]byte(strings.TrimPrefix(finalPut, "PUT ")), &update))
 	var final struct {
 		Body struct {
 			Elements []struct {
@@ -588,9 +833,12 @@ func TestSprint3Feishu(t *testing.T) {
 	if len(signals) != 2 || signals[1].StepSignalID != "proxy" {
 		t.Fatal(signals)
 	}
-	var decision string
-	requireOK(t, a.cockpitDB.QueryRow("SELECT decision FROM approvals WHERE id='approval-card'").Scan(&decision))
-	if decision != "approve" {
-		t.Fatal(decision)
+	entries, err := a.kernel.ListBlackboard(t.Context(), axis.AuthenticatedIdentity("owner", "human"), record.MatterID, 3)
+	requireOK(t, err)
+	for _, entry := range entries {
+		if entry.Kind == "gate_receipt" && entry.ProducerRunID == run && entry.Summary == "approve "+digest {
+			return
+		}
 	}
+	t.Fatal("Feishu decision lacks Axis gate receipt")
 }

@@ -14,6 +14,7 @@ import (
 // One completed canary run. Every wire field is required, including false and
 // zero values, so absent telemetry cannot silently make a guardrail pass.
 type SLOSample struct {
+	StepID                     string    `json:"step_id,omitempty"`
 	RunID                      string    `json:"run_id"`
 	FirstPass                  bool      `json:"first_pass"`
 	LatencyMs                  float64   `json:"latency_ms"`
@@ -71,7 +72,25 @@ func objectFields(raw []byte, required, optional string) (map[string]json.RawMes
 }
 
 func decodeContract(raw []byte, c *EvolutionContract) error {
-	fields, err := objectFields(raw, "evolution_id ring space_id trigger_evidence hypothesis baseline_window baseline_metrics target_slo guardrail_slos observation_window_hours canary_ratio rollback_target_rev frozen_at", "hypothesis_hash")
+	if err := decodeContractFields(raw, c); err != nil {
+		return err
+	}
+	return c.Validate()
+}
+
+// DecodeEvolutionProposal validates original wire fields before Go can
+// substitute zero values. Axis stamps and validates the complete contract.
+func DecodeEvolutionProposal(raw json.RawMessage) (EvolutionContract, error) {
+	var c EvolutionContract
+	err := decodeContractFields(raw, &c)
+	if err == nil && !c.FrozenAt.IsZero() {
+		err = errors.New("freeze timestamp belongs to Axis")
+	}
+	return c, err
+}
+
+func decodeContractFields(raw []byte, c *EvolutionContract) error {
+	fields, err := objectFields(raw, "evolution_id ring space_id trigger_evidence hypothesis baseline_window baseline_metrics target_slo guardrail_slos observation_window_hours canary_ratio rollback_target_rev", "hypothesis_hash frozen_at")
 	if err != nil {
 		return err
 	}
@@ -90,10 +109,7 @@ func decodeContract(raw []byte, c *EvolutionContract) error {
 			return err
 		}
 	}
-	if err = json.Unmarshal(raw, c); err != nil {
-		return err
-	}
-	return c.Validate()
+	return json.Unmarshal(raw, c)
 }
 
 func (s SLOCondition) satisfied(actual float64) bool {
@@ -122,13 +138,13 @@ func (DefaultSLOEvaluator) Evaluate(clock DomainClock, raw json.RawMessage, even
 	}
 	now := clock.Now()
 	end := c.FrozenAt.Add(time.Duration(c.ObservationWindowHours) * time.Hour)
-	seen := map[string]bool{}
+	seen := map[[2]string]bool{}
 	var samples []SLOSample
 	for _, e := range events {
 		if e.Kind != "slo.sample" {
 			continue
 		}
-		if _, err := objectFields(e.Payload, "run_id first_pass latency_ms token_cost security_or_redaction_failure crash_or_timeout human_rework observed_at", ""); err != nil {
+		if _, err := objectFields(e.Payload, "run_id first_pass latency_ms token_cost security_or_redaction_failure crash_or_timeout human_rework observed_at", "step_id"); err != nil {
 			return "", err
 		}
 		var s SLOSample
@@ -141,23 +157,20 @@ func (DefaultSLOEvaluator) Evaluate(clock DomainClock, raw json.RawMessage, even
 		if s.ObservedAt.After(end) {
 			continue
 		}
-		if seen[s.RunID] {
+		key := [2]string{s.RunID, s.StepID}
+		if seen[key] {
 			return "", fmt.Errorf("repeated canary run %q", s.RunID)
 		}
-		seen[s.RunID] = true
+		seen[key] = true
 		samples = append(samples, s)
 	}
-	metrics := ObservedMetrics(samples)
-	if c.BaselineMetrics.AvgTokenCost > 0 {
-		metrics["avg_token_cost_ratio_vs_baseline"] = metrics["avg_token_cost"] / c.BaselineMetrics.AvgTokenCost
+	metrics := contractMetrics(c, samples)
+	breached, err := guardrailBreach(c, metrics, len(samples))
+	if err != nil {
+		return "", err
 	}
-	for _, g := range c.GuardrailSLOs {
-		if !finite(metrics[g.Metric]) {
-			return "", errors.New("non-finite derived guardrail metric")
-		}
-		if len(samples) > 0 && !g.satisfied(metrics[g.Metric]) {
-			return SLORolledBack, nil
-		}
+	if breached {
+		return SLORolledBack, nil
 	}
 	if now.Before(end) {
 		return "", ErrObservationWindowOpen
@@ -177,7 +190,12 @@ func (DefaultSLOEvaluator) Evaluate(clock DomainClock, raw json.RawMessage, even
 func ObservedMetrics(samples []SLOSample) map[string]float64 {
 	// Fix reduction order for bit-identical replay of reordered events.
 	samples = slices.Clone(samples)
-	slices.SortFunc(samples, func(a, b SLOSample) int { return strings.Compare(a.RunID, b.RunID) })
+	slices.SortFunc(samples, func(a, b SLOSample) int {
+		if a.RunID != b.RunID {
+			return strings.Compare(a.RunID, b.RunID)
+		}
+		return strings.Compare(a.StepID, b.StepID)
+	})
 	metrics := map[string]float64{}
 	latency := make([]float64, 0, len(samples))
 	for i, s := range samples {
@@ -206,4 +224,46 @@ func ObservedMetrics(samples []SLOSample) map[string]float64 {
 		metrics["median_latency_ms"] = low + (high-low)/2
 	}
 	return metrics
+}
+
+// DecodeCanaryProxy checks key presence on the original Lens payload. Identity,
+// timestamp, security veto and delayed rework come from the surrounding ledger.
+func DecodeCanaryProxy(raw json.RawMessage) (SLOSample, error) {
+	var s SLOSample
+	_, err := objectFields(raw, "first_pass latency_ms token_cost crash_or_timeout", "security_or_redaction_failure")
+	if err != nil {
+		return s, err
+	}
+	if err = json.Unmarshal(raw, &s); err != nil {
+		return s, err
+	}
+	if !finite(s.LatencyMs) || !finite(s.TokenCost) || s.TokenCost < 0 || s.LatencyMs < 0 {
+		return s, errors.New("invalid measured latency or cost")
+	}
+	return s, nil
+}
+
+func contractMetrics(c EvolutionContract, samples []SLOSample) map[string]float64 {
+	metrics := ObservedMetrics(samples)
+	if c.BaselineMetrics.AvgTokenCost > 0 {
+		metrics["avg_token_cost_ratio_vs_baseline"] = metrics["avg_token_cost"] / c.BaselineMetrics.AvgTokenCost
+	}
+	return metrics
+}
+
+// CheckCanaryGuardrails uses the same frozen conditions as final evaluation
+// at each durable signal boundary during crash replay.
+func CheckCanaryGuardrails(c EvolutionContract, samples []SLOSample) (bool, error) {
+	return guardrailBreach(c, contractMetrics(c, samples), len(samples))
+}
+func guardrailBreach(c EvolutionContract, metrics map[string]float64, count int) (bool, error) {
+	for _, g := range c.GuardrailSLOs {
+		if !finite(metrics[g.Metric]) {
+			return false, errors.New("non-finite derived guardrail metric")
+		}
+		if count > 0 && !g.satisfied(metrics[g.Metric]) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

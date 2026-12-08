@@ -17,6 +17,7 @@ import (
 )
 
 type config struct {
+	domainClock                        axis.DomainClock
 	feishuEnv, evolutionLogDir         string
 	feishuConfig                       *feishu.Config
 	offlineHarness                     string

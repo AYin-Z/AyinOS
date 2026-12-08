@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -160,7 +161,7 @@ func start(c config) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
-	a.kernel, err = axis.OpenKernel(axis.KernelOptions{Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
+	a.kernel, err = axis.OpenKernel(axis.KernelOptions{DomainClock: c.domainClock, SelectDispatch: a.selectDispatch, Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
 	if err != nil {
 		return nil, err
 	}
@@ -279,6 +280,20 @@ func start(c config) (_ *application, err error) {
 	}
 	httpCtx, stopHTTP := context.WithCancel(context.Background())
 	a.stopHTTP = stopHTTP
+	a.serving.Go(func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-httpCtx.Done():
+				return
+			case <-tick.C:
+				if err := a.rsi.EvaluateCanaries(httpCtx); err != nil && httpCtx.Err() == nil {
+					log.Printf("evaluate active Ring-2 canaries: %v", err)
+				}
+			}
+		}
+	})
 	if err := a.startFeishu(httpCtx, c); err != nil {
 		return nil, err
 	}

@@ -87,7 +87,7 @@ const auditColumns = `evolution_id,matter_id,space_id,ring,verdict,hypothesis,hy
 // ClaimPilotID binds the global audit ID before Axis freezes a Ring-2 contract.
 // A retry for the same matter can resume after an interrupted freeze. An existing
 // audit published through any other surface owns its ID permanently.
-func (s *Store) ClaimPilotID(ctx context.Context, id, matter, space string, freeze func() error) error {
+func (s *Store) ClaimPilotID(ctx context.Context, id, matter, space string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -105,12 +105,6 @@ func (s *Store) ClaimPilotID(ctx context.Context, id, matter, space string, free
 	}
 	if err != nil {
 		return err
-	}
-	// Release this claim if the authoritative kernel rejects the binding.
-	if freeze != nil {
-		if err := freeze(); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }
