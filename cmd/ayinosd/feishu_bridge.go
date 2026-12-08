@@ -685,16 +685,30 @@ func (f *liveFeishu) reconcileCardWrite(ctx context.Context, c attachedCard, res
 func (f *liveFeishu) replaceLegacyCard(ctx context.Context, c *attachedCard, msg feishu.InboundMessage) error {
 	db := f.app.cockpitDB
 	oldID := c.id
-	var claimed int
-	err := db.QueryRowContext(ctx, `UPDATE card_runs SET pending_op='legacy_create',recovery_attempts=1
- WHERE rowid=? AND state IS NOT 'finalized' AND state IS NOT 'abandoned' AND pending_op IS NULL RETURNING recovery_attempts`, oldID).Scan(&claimed)
+	// Count even a failed token fetch. Only the create POST needs an intent.
+	var attempt int
+	err := db.QueryRowContext(ctx, `UPDATE card_runs SET recovery_attempts=recovery_attempts+1
+ WHERE rowid=? AND state IS NOT 'finalized' AND state IS NOT 'abandoned' AND pending_op IS NULL
+ AND recovery_attempts<? RETURNING recovery_attempts`, oldID, maxCardRecoveryAttempts).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errCardRecoveryLimit
 	}
 	if err != nil {
 		return err
 	}
-	return f.bridge.AttachReplacement(ctx, msg, func(ctx context.Context, card, mid string, seq int, _ feishu.CardUpdate, _ string) error {
+	claimCreate := func(ctx context.Context) error {
+		result, err := db.ExecContext(ctx, `UPDATE card_runs SET pending_op='legacy_create'
+ WHERE rowid=? AND state IS NOT 'finalized' AND state IS NOT 'abandoned' AND pending_op IS NULL AND recovery_attempts=?`, oldID, attempt)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n != 1 {
+			return errCardRecoveryLimit
+		}
+		return err
+	}
+	return f.bridge.AttachReplacement(ctx, msg, claimCreate, func(ctx context.Context, card, mid string, seq int, _ feishu.CardUpdate, _ string) error {
 		if mid != "" {
 			if err := f.inbox.TrackReactionTarget(ctx, msg.App, mid, feishu.ThreadAddress{Tenant: msg.Tenant, Chat: msg.ChatID, Key: msg.ThreadKey}); err != nil {
 				return err
@@ -746,7 +760,7 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done b
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		definitive := errors.Is(err, feishu.ErrNotFound) || errors.Is(err, errCardRecoveryLimit) || errors.Is(err, feishu.ErrConflict) && c.card == ""
+		definitive := errors.Is(err, errCardRecoveryLimit) || (c.card != "" && errors.Is(err, feishu.ErrNotFound)) || (c.card == "" && errors.Is(err, feishu.ErrConflict))
 		result, updateErr := f.app.cockpitDB.ExecContext(ctx, "UPDATE card_runs SET state='abandoned' WHERE rowid=? AND (state IS NOT 'finalized' OR message IS NULL) AND (? OR pending_op='legacy_create' OR recovery_attempts>=?)", c.id, definitive, maxCardRecoveryAttempts)
 		if updateErr == nil {
 			var n int64

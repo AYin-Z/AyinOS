@@ -712,14 +712,14 @@ func TestSprint3Pilot(t *testing.T) {
 }
 
 func TestSprint3Feishu(t *testing.T) {
-	for _, scenario := range []string{"live", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-stale-epoch"} {
+	for _, scenario := range []string{"live", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-token-retry", "upgrade-token-exhausted", "upgrade-lost-create-receipt", "upgrade-stale-epoch"} {
 		t.Run(scenario, func(t *testing.T) { sprint3Feishu(t, scenario) })
 	}
 }
 func sprint3Feishu(t *testing.T, scenario string) {
 	restart, lostReceipt := scenario != "live", scenario == "restart-after-lost-im-receipt"
 	staleEpoch := scenario == "upgrade-stale-epoch"
-	legacy := scenario == "upgrade-legacy-attachment" || staleEpoch
+	legacy := strings.HasPrefix(scenario, "upgrade-")
 	mid := "reply"
 	if legacy {
 		mid = "replacement-reply"
@@ -736,6 +736,7 @@ func sprint3Feishu(t *testing.T, scenario string) {
 	peers := make(chan peer, 1)
 	cards := make(chan string, 16)
 	var attachments atomic.Int32
+	var recoveryTokens, replacementCreates atomic.Int32
 	var finalContent atomic.Value
 	var readbacks atomic.Int32
 	startedReply := make(chan struct{})
@@ -761,6 +762,13 @@ func sprint3Feishu(t *testing.T, scenario string) {
 			}
 			peers <- peer{conn, rw.Reader}
 		case strings.Contains(r.URL.Path, "tenant_access_token"):
+			if legacy && attachments.Load() > 0 {
+				attempt := recoveryTokens.Add(1)
+				if scenario == "upgrade-token-exhausted" || (scenario == "upgrade-token-retry" && attempt == 1) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			}
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture","expire":7200}`)
 		case r.Method == "GET" && r.URL.Path == "/open-apis/im/v1/messages/reply":
 			if r.URL.Query().Get("card_msg_content_type") != "user_card_content" {
@@ -812,6 +820,13 @@ func sprint3Feishu(t *testing.T, scenario string) {
 			if err != nil {
 				t.Error(err)
 				return
+			}
+			if r.Method == http.MethodPost && legacy && attachments.Load() > 0 {
+				replacementCreates.Add(1)
+				if scenario == "upgrade-lost-create-receipt" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 			}
 			if lostReceipt && r.Method == "PUT" {
 				var update struct{ Card struct{ Data string } }
@@ -1015,6 +1030,33 @@ DROP TABLE modern_cards;`)
 		defer p.Close()
 	}
 
+	if scenario == "upgrade-token-exhausted" || scenario == "upgrade-lost-create-receipt" {
+		deadline := time.Now().Add(10 * time.Second)
+		var attempts int
+		var pending sql.NullString
+		for {
+			var state sql.NullString
+			requireOK(t, a.cockpitDB.QueryRow("SELECT state,recovery_attempts,pending_op FROM card_runs WHERE message='reply'").Scan(&state, &attempts, &pending))
+			if state.String == "abandoned" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected abandonment after %d token requests and %d creates", recoveryTokens.Load(), replacementCreates.Load())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if scenario == "upgrade-token-exhausted" {
+			if attempts != 3 || recoveryTokens.Load() != 3 || replacementCreates.Load() != 0 || pending.Valid {
+				t.Fatalf("token exhaustion: attempts=%d tokens=%d creates=%d pending=%v", attempts, recoveryTokens.Load(), replacementCreates.Load(), pending)
+			}
+		} else if attempts != 1 || replacementCreates.Load() != 1 || pending.String != "legacy_create" {
+			t.Fatalf("uncertain create: attempts=%d creates=%d pending=%v", attempts, replacementCreates.Load(), pending)
+		}
+		if attachments.Load() != 1 {
+			t.Fatalf("unexpected replacement attachment after abandonment: %d attachments", attachments.Load())
+		}
+		return
+	}
 	if legacy {
 		needsText(t, take(), "POST ", `streaming_mode\":false`)
 	} else {
@@ -1102,6 +1144,16 @@ DROP TABLE modern_cards;`)
 			expectedSequence := 3
 			if legacy {
 				expectedSequence, expectedAttachments, expectedEntity = 1, 2, "replacement"
+				if count := replacementCreates.Load(); count != 1 {
+					t.Fatalf("sent %d replacement creates, want 1", count)
+				}
+				if scenario == "upgrade-token-retry" {
+					var attempts int
+					requireOK(t, a.cockpitDB.QueryRow("SELECT recovery_attempts FROM card_runs WHERE message='reply'").Scan(&attempts))
+					if attempts != 2 || recoveryTokens.Load() != 2 {
+						t.Fatalf("expected two attempts, got %d attempts and %d token requests", attempts, recoveryTokens.Load())
+					}
+				}
 			}
 			if lostReceipt {
 				expectedSequence = 2

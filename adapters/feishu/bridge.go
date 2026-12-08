@@ -102,7 +102,7 @@ func (b *Bridge) NewCardPublisher(ctx context.Context, m InboundMessage, check f
 	}
 	// Claim the actual SQLite reservation once. A daemon retry after an
 	// uncertain external write must reconcile the IM receipt first.
-	s.claimReply = func(ctx context.Context) error {
+	s.beforeCreate = func(ctx context.Context) error {
 		res, err := b.inbox.db.ExecContext(ctx, `UPDATE message_routes SET reply_claimed=1
 WHERE tenant=? AND message=? AND app=? AND chat=? AND thread=? AND reply_claimed=0
 AND EXISTS (SELECT 1 FROM messages WHERE tenant=message_routes.tenant AND message=message_routes.message AND reserved=1)`,
@@ -157,17 +157,20 @@ func (b *Bridge) LegacyCardOrigin(ctx context.Context, mid string, matches func(
 
 // Attach a status-only replacement. Bind buttons only after IM confirms its
 // message ID. Reserve the create, reply and final PUT before starting.
-func (b *Bridge) AttachReplacement(ctx context.Context, m InboundMessage, receipt func(context.Context, string, string, int, CardUpdate, string) error) error {
+func (b *Bridge) AttachReplacement(ctx context.Context, m InboundMessage, claimCreate func(context.Context) error, receipt func(context.Context, string, string, int, CardUpdate, string) error) error {
 	s, err := b.api.NewCardPublisher(ctx, PublisherOptions{ChatID: m.ChatID, ReplyToMessageID: m.MessageID})
 	if err != nil {
 		return err
 	}
-	n, err := b.inbox.reserveCalls(ctx, m.Tenant, time.Now(), cardReplacement)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrCardQuota
+	s.beforeCreate = func(ctx context.Context) error {
+		n, err := b.inbox.reserveCalls(ctx, m.Tenant, time.Now(), cardReplacement)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrCardQuota
+		}
+		return claimCreate(ctx)
 	}
 	s.AttachmentReceipt = receipt
 	r := cardRenderer{publish: s.Publish}

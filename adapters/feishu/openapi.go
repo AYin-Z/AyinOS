@@ -343,7 +343,7 @@ type CardSession struct {
 	lastDigest        string
 	onSent            func(context.Context, string) error
 	reserveRedaction  func(context.Context) error
-	claimReply        func(context.Context) error
+	beforeCreate      func(context.Context) error
 }
 
 func (c *OpenAPIClient) NewCardPublisher(ctx context.Context, opts PublisherOptions) (*CardSession, error) {
@@ -393,15 +393,8 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 	}
 	const path = "/open-apis/cardkit/v1/cards"
 	id, message := s.IDs()
-	if u.Operation == CardCreate {
-		if s.started {
-			return ErrConflict
-		}
-		if s.claimReply != nil {
-			if err := s.claimReply(ctx); err != nil {
-				return err
-			}
-		}
+	if u.Operation == CardCreate && s.started {
+		return ErrConflict
 	}
 	full, err := s.authorized(ctx)
 	if err != nil {
@@ -452,6 +445,11 @@ func (s *CardSession) Publish(ctx context.Context, u CardUpdate) error {
 		}
 		s.recordDigest(body)
 		return nil
+	}
+	if s.beforeCreate != nil {
+		if err := s.beforeCreate(ctx); err != nil {
+			return err
+		}
 	}
 	s.started = true // Do not retry a create whose outcome is unknown.
 	var out struct {

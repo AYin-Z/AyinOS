@@ -2,14 +2,20 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 20:32:34 +08:00
-- **当前阶段**：v0.2 Sprint 3 第二轮加固已通过本地验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
+- **最后更新**：2026-12-08 20:56:09 +08:00
+- **当前阶段**：v0.2 Sprint 3 第四轮复审的飞书旧卡恢复 P1 已通过本地回环验收。Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
 - **开发入口**：`/home/ayin/Current_Works/AyinOS`（`main` 分支）
 - **生产部署**：`null`（无新增常驻服务，未改动任何现役生产服务）
 
 ---
+
+## Sprint 3 第四轮飞书恢复验收
+
+`c4c494f` 旧卡升级回归已验证：首次获取租户令牌返回 503 后，第二次恢复只创建一张替代卡并挂到原话题，点击 L2 批准后 Axis 写入与审批摘要匹配的回执。连续三次令牌失败会耗尽持久预算，CardKit 创建次数为零。创建请求结果不明时，旧行保留 `legacy_create` 并进入 `abandoned`，停止自动重发。实租户验收仍待进行。[端到端回归](../../cmd/ayinosd/sprint3_e2e_test.go)
+
+九个 Go 模块的 vet 与 race、嵌入 Cockpit 的 race 及普通和优化模式下的仓库检查均通过。Forge 27 项均通过，迁移用例使用升级前备份的临时副本。
 
 ## v0.2 Sprint 3 Hardening Pass 2
 
