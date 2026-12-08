@@ -11,11 +11,13 @@ import (
 
 	"ayinos/axis"
 	"ayinos/vessel"
+	"ayinos/web"
 )
 
 type config struct {
 	profile                            axis.InstanceProfile
 	sandboxOptions                     vessel.S1SandboxOptions
+	ptyInputSink                       web.PTYInputSink
 	snapshotDir, cassette              string
 	dir, policy, listen, previewListen string
 }

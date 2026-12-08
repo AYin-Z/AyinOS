@@ -2,7 +2,7 @@
 
 > 本文档是 `AyinOS` 的**唯一进度、待拍板清单与跨会话交接真相源**。所有状态更新直接维护本文件，禁止另建平行状态报告。
 
-- **最后更新**：2026-12-08 17:00:18 +08:00
+- **最后更新**：2026-12-08 17:11:44 +08:00
 - **当前阶段**：Phase 1.5 设计文档已按 `d28d701` 红队审计收敛，覆盖 7 项 P0、8 项 P1 和 3 项 P2。六篇 RFC 均已成文，包括 [RFC-0005 交互面与审批](../rfc/RFC-0005-surfaces-cockpit-and-permission-flow.md)及 [RFC-0006 数据面与恢复](../rfc/RFC-0006-strata-pipeline-and-data-plane.md)。分期验收与性能口径以[总蓝图 §4–5](../architecture/master-blueprint.md)为准。
 - **`3131a75` 复审余项**：三项 P0 已补入私有预览响应头、S1 挂载撤权提交前的进程清理、Forge 独立页一键批准。四项 P1 已对齐整数秩 DDL、6,616 活跃数差逐键对账、两类执行租约与 S2 私有盲评实例。以上为设计契约修订，运行验收随相应里程碑执行。
 - **实现交接**：现有 Forge 仍走本地终端人工批准并拒绝共享 MCP 批准。v0.2 须实施并验收 Authelia 后 Forge 独立审批页、完整保护清单和逐步授权边界；信封版本分支、旧账本迁移、三项构建 CI 同属施工项。U06、生产网络边界核销、Windows 试点、MemOS 切流及退役各有独立门禁。
@@ -13,10 +13,10 @@
 
 ## v0.2 Sprint 1C Assembly
 
-- 装配基线 `51394a8`，本轮余项修复基于 `8fff29a`，保留未提交工作树。启动时 Axis 先验证 profile 与数据目录，再打开内核、`strata-user.db`、`strata-system.db` 和 `lens.db`。private-bench 使用内存 Axis 和 Lens，以 `--snapshot-dir` 指向冻结、已 checkpoint 的 `strata-user.db` 和 `strata-system.db`，仅持有只读检索句柄。MCP 保留实例目录下的 socket。demo 仅接受 `cassette` 合成回放供应商。可用 `--cassette <JSON 文件>` 提供从请求正文到响应字符串的映射，`POST http://cassette/replay` 在本地精确匹配，缺夹具或未命中返回错误。CLI 提供 `version`、`profile-check`、`health`。[装配入口](../../cmd/ayinosd/main.go)
-- `<data-dir>/run/mcp.sock` 提供 `strata.search`。Sentinel 限定目的地，Axis 在结果发送前复核全局 grant epoch，Strata 在限量前及实际交付前复核命中版本。MCP 写响应使用独立围栏与 100 ms 写期限。交付命中前提交 Run 输入来源和最高秩。S1 按挂载空间、尝试租约和 epoch 准入。S1 启动要求有可写的 `/sys/fs/cgroup/ayinos` 委派子树，真实 worker 直接在租约 cgroup 内创建。撤权封闭准入、核对 `cgroup.events` 的 `populated 0` 并关闭 UDS。Run 从 rank 0 升至 1、2 或 3，均在交付前关闭通用出口并等待活动流退出。[端到端验证](../../cmd/ayinosd/main_test.go)
+- 装配基线 `51394a8`，本轮三项余项修复基于 `6da029c`，保留未提交工作树。启动时 Axis 先验证 profile 与数据目录，再打开内核、`strata-user.db`、`strata-system.db` 和 `lens.db`。private-bench 使用内存 Axis 和 Lens，以 `--snapshot-dir` 指向冻结、已 checkpoint 的 `strata-user.db` 和 `strata-system.db`，仅持有只读检索句柄。MCP 保留实例目录下的 socket。demo 仅接受 `cassette` 合成回放供应商。可用 `--cassette <JSON 文件>` 提供从请求正文到响应字符串的映射，`POST http://cassette/replay` 在本地精确匹配，缺夹具或未命中返回错误。CLI 提供 `version`、`profile-check`、`health`。[装配入口](../../cmd/ayinosd/main.go)
+- `<data-dir>/run/mcp.sock` 提供 `strata.search`。Sentinel 限定目的地，Axis 在结果发送前复核全局 grant epoch，Strata 在限量前及实际交付前复核命中版本。MCP 写响应使用独立围栏与 100 ms 写期限。交付命中前提交 Run 输入来源和最高秩。S1 按挂载空间、尝试租约和 epoch 准入。S1 启动要求有可写的 `/sys/fs/cgroup/ayinos` 委派子树，真实 worker 直接在租约 cgroup 内创建。启动在监听前扫描同一 boot 遗留的 subprocess 租约。撤权封闭准入、重新扫描并核对 `cgroup.events` 的 `populated 0` 并关闭 UDS。Run 从 rank 0 升至 1、2 或 3，均在交付前关闭通用出口并等待活动流退出。[端到端验证](../../cmd/ayinosd/main_test.go)
 - 回环 `8780` 提供对象绑定的 30 秒单次 WS 握手，`8781` 按独立 preview_id、会话与签发时的 Run 秩转发到独立 Unix socket。私有响应采用纯文本和限定源的 CSP。SPA、事件流生产者、交互式 PTY、SSO 会话签发及预览 Worker 调度仍待接入。[接口与构建开关](../../packages/web/README.md)
-- Forge 对授权执行点绑定候选 SHA、目标基线及 tidy 后最终树审批。本地 GPU 固定使用 `http://127.0.0.1:8086`。PTY 写票在签发和兑换时校验持锁主体及活动租约，具备读取权限的观察者可单独兑换读票。人工 CLI 审批的 `--base-sha`、`--final-tree-sha` 在同一数据库更新内严格比对审阅版本，回执保存完整三元组。纯 Go 双二进制、九模块 vet 与 race、三个叶模块独立 race、CLI 健康与两种信号退出均已验证。检测到 `/usr/bin/bwrap` 时，Go 门禁默认强制实跑；受限开发环境可显式传 `--allow-skip-bwrap`。本机实跑 Bubblewrap，因无委派子树，撤权回归由注入的控制器模拟内核事件并覆盖先失败后确认。Forge 26 项中 25 项通过，现役库副本用例因缺外部夹具跳过。
+- Forge 对授权执行点绑定候选 SHA、目标基线及 tidy 后最终树审批。本地 GPU 固定使用 `http://127.0.0.1:8086`。PTY 写入逐帧复核写租约、writer_epoch、会话及授权代次，交付期间阻止交接与撤权。读票输入、交接与撤权后的输入均以 1008 关闭。人工 CLI 必须显式提交 `--sha`、`--base-sha`、`--tree-sha`，Forge 在同一数据库更新内比对并保存完整三元组。纯 Go 双二进制、九模块 vet 与 race、三个叶模块独立 race、CLI 健康与两种信号退出均已验证。检测到 `/usr/bin/bwrap` 时，Go 门禁默认强制实跑；受限开发环境可显式传 `--allow-skip-bwrap`。本机实跑 Bubblewrap，因无委派子树，撤权回归由注入的控制器模拟内核事件并覆盖先失败后确认。Forge 27 项中 26 项通过，现役库副本用例因缺外部夹具跳过。
 
 ## v0.2 Sprint 1A Foundation
 
@@ -33,7 +33,7 @@
 - **第二轮独立复审（[astra-v0.1-reaudit-verdict.md](../audits/astra-v0.1-reaudit-verdict.md)）与收尾闭环**：初审 23 项 0 未解决，给出 `CONDITIONAL-GO`；本次收尾提交已彻底关闭最后 3 项卡点 + 3 项 P1 遗留：
   1. **业务垂直入口（[offline_test.go](../../packages/web/offline_test.go)）**：全面切换至 `StartGatedRun` / `PassRunGate` / `DispatchWithResult`，并增加缺门禁被拒、非人类验收被拒、L2 未批 `NotClaimed` 与批准后回执落盘的正反断言；
   2. **候选 ref 净树切断历史与提交消息脱敏（[autopilot.py](../../ops/ayin-forge/autopilot.py)）**：`_candidate()` 始终基于受信任 `base` 直接 `commit-tree` 生成纯净单提交树，复用已冻候选时强制复验单父链与提交消息脱敏，且所有 `_commit_tree` 写入均经敏感文本检查；
-  3. **带外交互终端人工显式全长 SHA 审批边界（[store.py](../../ops/ayin-forge/store.py)、[server.py](../../ops/ayin-forge/server.py)、[cli.py](../../ops/ayin-forge/cli.py)、[main.tsx](../../ops/ayin-forge/ui/src/main.tsx)）**：共享 MCP 传输上的 `forge_approve_candidate` 与 `forge_ui_approve_candidate` 均硬禁受保护路径审批；仅允许本地交互终端（TTY）运行 `cli.py approve-candidate <id> --sha <全长SHA>`，并由 `pwd.getpwuid(os.getuid())` 服务端推导审批人身份落库留痕（看板抽屉提供一键复制命令）；
+  3. **带外交互终端人工显式全长 SHA 审批边界（[store.py](../../ops/ayin-forge/store.py)、[server.py](../../ops/ayin-forge/server.py)、[cli.py](../../ops/ayin-forge/cli.py)、[main.tsx](../../ops/ayin-forge/ui/src/main.tsx)）**：共享 MCP 传输上的 `forge_approve_candidate` 与 `forge_ui_approve_candidate` 均硬禁受保护路径审批；仅允许本地交互终端（TTY）运行 `cli.py approve-candidate <id> --sha <候选SHA> --base-sha <基线SHA> --tree-sha <最终树SHA>`，并由 `pwd.getpwuid(os.getuid())` 服务端推导审批人身份落库留痕（看板抽屉提供一键复制命令）；
   4. **3 项 P1 加固**：[recovery_test.go](../../tests/resilience/recovery_test.go) 以 `unix.Flock` 串行化 `published.json` 单调撤销水位检查与 `Renameat2` 原子切流并附 `-race` 并发竞争回归；[planner.py](../../ops/ayin-forge/planner.py) 禁止 patch 覆盖调用方 `expected_graph_revision`；[test_forge.py](../../ops/ayin-forge/tests/test_forge.py) 补齐自包含旧库迁移与下游解锁单测（共 22 项单测）。
 - **次日启动提醒**：在 Antigravity 插件管理中开关重载一次 `ayin-forge` 以使常驻 MCP 进程加载最新后端审批门禁与 schema 字段。
 

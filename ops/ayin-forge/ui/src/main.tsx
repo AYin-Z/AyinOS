@@ -1041,8 +1041,8 @@ function AyinForgeApp() {
                 </section>
 
                 {selectedDetail.status === 'awaiting_approval' && Boolean(selectedDetail.pending_approval)
-                  && selectedDetail.candidate_sha && (() => {
-                    const cliCmd = `python3 ops/ayin-forge/cli.py approve-candidate ${selectedDetail.id} --sha ${selectedDetail.candidate_sha}`;
+                  && selectedDetail.candidate_sha && selectedDetail.review_base_sha && selectedDetail.review_tree_sha && (() => {
+                    const cliCmd = `python3 ops/ayin-forge/cli.py approve-candidate ${selectedDetail.id} --sha ${selectedDetail.candidate_sha} --base-sha ${selectedDetail.review_base_sha} --tree-sha ${selectedDetail.review_tree_sha}`;
                     return (
                       <div className="info-card" style={{ borderColor: 'var(--warn)' }}>
                         <div className="section-label" style={{ color: 'var(--warn)' }}>

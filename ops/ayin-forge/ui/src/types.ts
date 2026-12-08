@@ -127,6 +127,8 @@ export interface FactItem {
 }
 
 export interface IntentDetail extends IntentItem {
+  review_base_sha: string;
+  review_tree_sha: string;
   receipts: GateReceiptItem[];
   dependents: string[];
   runs: WorkerRun[];

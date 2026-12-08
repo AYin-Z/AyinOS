@@ -1,9 +1,12 @@
 package web
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -207,5 +210,98 @@ func TestCockpitIndex(t *testing.T) {
 	NewCockpit(CockpitConfig{}).ServeHTTP(out, r)
 	if out.Code != 200 || !strings.Contains(out.Body.String(), "AyinOS Cockpit") {
 		t.Fatalf("index: %d %q", out.Code, out.Body.String())
+	}
+}
+
+type writerAuthority struct{ epoch atomic.Int64 }
+
+func (a *writerAuthority) AuthorizePTYInput(ctx context.Context, ticket PTYTicket, deliver func() error) error {
+	if a.epoch.Load() != ticket.WriterEpoch {
+		return errors.New("writer changed")
+	}
+	return deliver()
+}
+
+func TestPTYFrames(t *testing.T) {
+	for _, purpose := range []string{"pty.write", "pty.read"} {
+		t.Run(purpose, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			authority := &writerAuthority{}
+			authority.epoch.Store(1)
+			delivered := make(chan string, 8)
+			c := cockpit{config: CockpitConfig{Authority: authority, PTYInputSink: func(_ context.Context, run string, data []byte) error {
+				delivered <- run + ":" + string(data)
+				return nil
+			}}}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer server.Close()
+				c.servePTY(t.Context(), server, server, PTYTicket{TicketTarget{Endpoint: "pty", Purpose: purpose, RunID: "r"}, TicketIdentity{WriterEpoch: 1}})
+			}()
+			send := func(op byte, data string) {
+				t.Helper()
+				frame := []byte{op, 0x80 | byte(len(data)), 5, 6, 7, 8}
+				for i, b := range []byte(data) {
+					frame = append(frame, b^frame[2+i%4])
+				}
+				if _, err := client.Write(frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expect := func(want []byte) {
+				t.Helper()
+				got := make([]byte, len(want))
+				if _, err := io.ReadFull(client, got); err != nil || !bytes.Equal(want, got) {
+					t.Fatalf("response %x, want %x (%v)", got, want, err)
+				}
+			}
+			send(0x89, "hi")
+			expect([]byte{0x8a, 2, 'h', 'i'})
+			if purpose == "pty.write" {
+				send(0x1, "te")
+				send(0x80, "xt")
+				send(0x82, "binary")
+				for _, want := range []string{"r:text", "r:binary"} {
+					select {
+					case got := <-delivered:
+						if got != want {
+							t.Fatalf("delivered %q, want %q", got, want)
+						}
+					case <-time.After(time.Second):
+						t.Fatal("no input delivery")
+					}
+				}
+				authority.epoch.Add(1)
+			}
+			send(0x81, "denied")
+			expect([]byte{0x88, 2, 3, 240})
+			<-done
+			if len(delivered) != 0 {
+				t.Fatal("denied input reached sink")
+			}
+		})
+	}
+}
+
+func TestPTYFrameBounds(t *testing.T) {
+	for _, tc := range []struct {
+		header []byte
+		code   uint16
+	}{
+		{[]byte{0x82, 1}, 1002},             // unmasked
+		{[]byte{0x89, 0xfe}, 1002},          // oversized control
+		{[]byte{0x82, 0xfe, 0, 7}, 1002},    // non-minimal encoding
+		{[]byte{0x82, 0xfe, 0x40, 1}, 1009}, // above the PTY input limit
+		{[]byte{0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0}, 1009},
+	} {
+		_, _, _, code, err := readPTYFrame(bytes.NewReader(tc.header))
+		if err != nil || code != tc.code {
+			t.Fatalf("header %x: close %d, err %v", tc.header, code, err)
+		}
 	}
 }

@@ -4,13 +4,13 @@
 
 `ayinosd` 默认在 `127.0.0.1:8780` 提供首页、`GET /api/v1/health`、`GET /api/v1/profile` 与按当前会话列出事项 ID 的 `GET /api/v1/matters`。默认构建内置占位页，`cockpit_embed` 构建嵌入 `webdist/`，仓内含可独立构建的首页。
 
-已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。签票和兑换都复核会话主体、用途、Run、授权代次与时效。持有读取权限的观察者可兑换读票。写票另需在两次检查时均持有当前写锁和活动租约，接管后旧写票失效。
+已认证会话以 `POST /api/v1/ws-ticket` 提交以下 JSON。PTY 对应 `endpoint="pty"`，用途取 `pty.read` 或 `pty.write`。签票和兑换都复核会话主体、用途、Run、授权代次与时效。持有读取权限的观察者可兑换读票。写票在签发、兑换与每个输入帧交付前均复核当前写锁、活动租约和 writer_epoch。接管、撤权或读票发送输入会触发关闭码 1008，输入不会交付。
 
 ```json
 {"endpoint":"stream","matter_id":"m","run_id":"r","purpose":"events"}
 ```
 
-签发与握手都需要匹配配置的 `Origin` 和 `Sec-Fetch-Site: same-origin`。返回的 `ticket` 可在 30 秒内用于一次 `GET /api/v1/stream?ticket=...` 或对应的 `GET /api/v1/runs/{id}/pty?ticket=...` WebSocket 升级。当前骨架返回 101 后发送正常关闭帧。装配层使用受信调度器签发的内存能力，Cockpit 读取 `__Host-ayinos`，预览读取 `__Host-ayinos-preview`；生产登录和会话签发 UI 待接入。
+签发与握手都需要匹配配置的 `Origin` 和 `Sec-Fetch-Site: same-origin`。返回的 `ticket` 可在 30 秒内用于一次 `GET /api/v1/stream?ticket=...` 或对应的 `GET /api/v1/runs/{id}/pty?ticket=...` WebSocket 升级。事件流端点返回 101 后正常关闭。PTY 端点接受带掩码的文本、二进制及控制帧，帧与完整消息上限均为 16 KiB，读取期限为 30 秒。完整消息在授权围栏内交给可注入的 `PTYInputSink`；默认装配尚无终端后端，已授权的写入返回关闭码 1011。装配层使用受信调度器签发的内存能力，Cockpit 读取 `__Host-ayinos`，预览读取 `__Host-ayinos-preview`；生产登录和会话签发 UI 待接入。
 
 每次签发预览能力时分配独立的 `<preview_id>.preview.localhost`，监听 `127.0.0.1:8781`。经会话及 Run 校验后，GET/HEAD 资源请求通过 `<data-dir>/run/previews/<run_id>.sock` 发往对应 Worker。升秩或撤权取消在途请求，后续私有预览需重新签发源与凭据。发送每块响应前复核 grant epoch 与 Run 秩。代理仅转发资源所需的 Accept 头，响应按白名单重建。私有响应及其错误页附带逐 Run CSP、no-referrer 和 same-origin CORP，Worker 正文按纯文本返回。
 

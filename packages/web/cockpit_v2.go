@@ -1,18 +1,22 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // TicketTarget is the requested object. Subject and epochs come exclusively
@@ -30,13 +34,28 @@ func (t TicketTarget) valid() bool {
 }
 
 type TicketIdentity struct {
-	Subject, LeaseID        string
-	WriterEpoch, GrantEpoch int64
+	Subject, LeaseID, Session string
+	WriterEpoch, GrantEpoch   int64
 }
+
+type PTYTicket struct {
+	TicketTarget
+	TicketIdentity
+}
+
+// CockpitAuthority holds the grant and writer fences through bounded delivery.
+type CockpitAuthority interface {
+	AuthorizePTYInput(context.Context, PTYTicket, func() error) error
+}
+
+// PTYInputSink delivers one authorized frame to the run. It must honor ctx.
+type PTYInputSink func(ctx context.Context, runID string, input []byte) error
 
 type CockpitConfig struct {
 	Origin, Profile string
 	Authorize       func(*http.Request, TicketTarget) (TicketIdentity, error)
+	Authority       CockpitAuthority
+	PTYInputSink    PTYInputSink
 	VisibleMatters  func(*http.Request) ([]string, error)
 }
 
@@ -198,8 +217,6 @@ func (c *cockpit) handshake(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	// Sprint 1C negotiates the upgrade and closes normally. Event and terminal
-	// producers attach in a later sprint.
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -213,14 +230,183 @@ func (c *cockpit) handshake(w http.ResponseWriter, r *http.Request) {
 	if _, err := fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(digest[:])); err != nil {
 		return
 	}
-	if _, err := rw.Write([]byte{0x88, 2, 3, 232}); err != nil {
-		return
-	}
 	if err := rw.Flush(); err != nil {
 		return
 	}
+	if endpoint == "pty" {
+		c.servePTY(r.Context(), conn, rw.Reader, PTYTicket{t.TicketTarget, t.TicketIdentity})
+		return
+	}
+	sendControl(conn, wsClose, closeCode(1000))
 }
 
 func singleParam(q url.Values, key, expected string) bool {
 	return len(q[key]) == 1 && q[key][0] == expected
+}
+
+const (
+	wsText      = 1
+	wsBinary    = 2
+	wsClose     = 8
+	wsPing      = 9
+	wsPong      = 10
+	maxPTYFrame = 16 << 10
+)
+
+func closeCode(code uint16) []byte {
+	return binary.BigEndian.AppendUint16(nil, code)
+}
+
+func sendControl(conn net.Conn, opcode byte, payload []byte) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	_, err := conn.Write(append([]byte{0x80 | opcode, byte(len(payload))}, payload...))
+	return err
+}
+
+// Control and data frames from a browser must be masked. Inspect extended
+// lengths before allocating or reading payload bytes.
+func readPTYFrame(r io.Reader) (opcode byte, payload []byte, final bool, failure uint16, err error) {
+	var header [2]byte
+	if _, err = io.ReadFull(r, header[:]); err != nil {
+		return
+	}
+	final = header[0]&0x80 != 0
+	opcode = header[0] & 15
+	size := uint64(header[1] & 127)
+	if header[0]&0x70 != 0 || header[1]&0x80 == 0 || (opcode >= 8 && (!final || size > 125)) {
+		failure = 1002
+		return
+	}
+	switch opcode {
+	case 0, wsText, wsBinary, wsClose, wsPing, wsPong:
+	default:
+		failure = 1002
+		return
+	}
+	switch size {
+	case 126:
+		var n uint16
+		err = binary.Read(r, binary.BigEndian, &n)
+		size = uint64(n)
+		if size < 126 {
+			failure = 1002
+		}
+	case 127:
+		err = binary.Read(r, binary.BigEndian, &size)
+		if size < 65536 || size>>63 != 0 {
+			failure = 1002
+		}
+	}
+	if err != nil || failure != 0 {
+		return
+	}
+	if size > maxPTYFrame {
+		failure = 1009
+		return
+	}
+	var mask [4]byte
+	if _, err = io.ReadFull(r, mask[:]); err != nil {
+		return
+	}
+	payload = make([]byte, int(size))
+	if _, err = io.ReadFull(r, payload); err != nil {
+		return
+	}
+	for i := range payload {
+		payload[i] ^= mask[i%4]
+	}
+	return
+}
+
+func closeReply(payload []byte) []byte {
+	if len(payload) == 0 {
+		return nil
+	}
+	if len(payload) < 2 {
+		return closeCode(1002)
+	}
+	code := binary.BigEndian.Uint16(payload)
+	if code < 1000 || code == 1004 || code == 1005 || code == 1006 || (code > 1014 && code < 3000) || code >= 5000 {
+		return closeCode(1002)
+	}
+	if !utf8.Valid(payload[2:]) {
+		return closeCode(1007)
+	}
+	return payload
+}
+
+func (c *cockpit) servePTY(ctx context.Context, conn net.Conn, r io.Reader, t PTYTicket) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	var fragment byte
+	var pending []byte
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			return
+		}
+		op, payload, final, failure, err := readPTYFrame(r)
+		if err != nil {
+			return
+		}
+		if failure != 0 {
+			sendControl(conn, wsClose, closeCode(failure))
+			return
+		}
+		switch op {
+		case wsClose:
+			sendControl(conn, wsClose, closeReply(payload))
+			return
+		case wsPing:
+			if sendControl(conn, wsPong, payload) != nil {
+				return
+			}
+			continue
+		case wsPong:
+			continue
+		}
+		if t.Purpose != "pty.write" || c.config.Authority == nil {
+			sendControl(conn, wsClose, closeCode(1008))
+			return
+		}
+		if (op == 0) != (fragment != 0) {
+			sendControl(conn, wsClose, closeCode(1002))
+			return
+		}
+		if len(pending)+len(payload) > maxPTYFrame {
+			sendControl(conn, wsClose, closeCode(1009))
+			return
+		}
+		if op != 0 {
+			fragment = op
+		}
+		// Authorize even intermediate fragments. Deliver only a complete
+		// message so rejected or malformed input never reaches the terminal.
+		frameCtx, cancel := context.WithTimeout(ctx, time.Second)
+		failure = 1008
+		err = c.config.Authority.AuthorizePTYInput(frameCtx, t, func() error {
+			pending = append(pending, payload...)
+			if !final {
+				return nil
+			}
+			if fragment == wsText && !utf8.Valid(pending) {
+				failure = 1007
+				return fmt.Errorf("invalid UTF-8")
+			}
+			failure = 1011
+			if c.config.PTYInputSink == nil {
+				return fmt.Errorf("PTY input unavailable")
+			}
+			return c.config.PTYInputSink(frameCtx, t.RunID, pending)
+		})
+		cancel()
+		if err != nil {
+			sendControl(conn, wsClose, closeCode(failure))
+			return
+		}
+		if final {
+			fragment, pending = 0, nil
+		}
+	}
 }

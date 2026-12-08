@@ -72,6 +72,8 @@ func (k *Kernel) ActivateLease(ctx context.Context, id string, pid, startTicks *
 // ReleaseLease records the reconciler's confirmed exit/cleanup and step outcome.
 // A reserved attempt may have spawned a process before its started event arrived.
 func (k *Kernel) ReleaseLease(ctx context.Context, id, outcome string) error {
+	k.writers.Lock()
+	defer k.writers.Unlock()
 	switch outcome {
 	case "succeeded", "failed", "timed_out", "canceled":
 	default:
@@ -129,6 +131,8 @@ func (k *Kernel) ScanStaleLeases(ctx context.Context) ([]StaleLease, error) {
 // AssignRunWriter is a trusted dispatch/handoff operation. CAS on the old
 // writer epoch prevents a delayed handoff from replacing a newer principal.
 func (k *Kernel) AssignRunWriter(ctx context.Context, run, principal, lease string, expected int64) (int64, error) {
+	k.writers.Lock()
+	defer k.writers.Unlock()
 	var epoch int64
 	err := k.submit(ctx, func(tx *sql.Tx) error {
 		now, err := k.runtime.BootElapsed()
@@ -169,4 +173,15 @@ func (k *Kernel) CheckRunWriter(ctx context.Context, run, step, principal, lease
 		}
 		return nil
 	})
+}
+
+// WithRunWriter keeps the checked lease and writer assignment stable during a
+// bounded input delivery. Callers hold the grant epoch fence via WithGrantEpoch.
+func (k *Kernel) WithRunWriter(ctx context.Context, run, step, principal, lease string, epoch int64, deliver func() error) error {
+	k.writers.RLock()
+	defer k.writers.RUnlock()
+	if err := k.CheckRunWriter(ctx, run, step, principal, lease, epoch); err != nil {
+		return err
+	}
+	return deliver()
 }

@@ -264,6 +264,11 @@ func fixtureRun(t *testing.T) (*application, vessel.TokenScope) {
 	t.Helper()
 	c := testConfig(t, "eval")
 	c.sandboxOptions.AllowPGIDFallbackForTest = true
+	return fixtureWithConfig(t, c)
+}
+
+func fixtureWithConfig(t *testing.T, c config) (*application, vessel.TokenScope) {
+	t.Helper()
 	a, err := start(c)
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, a.close()) })
@@ -408,7 +413,16 @@ func TestPreviewTransition(t *testing.T) {
 }
 
 func TestPTYHandoff(t *testing.T) {
-	a, s := fixtureRun(t)
+	delivered := make(chan string, 4)
+	c := testConfig(t, "eval")
+	c.ptyInputSink = func(ctx context.Context, run string, payload []byte) error {
+		if run != "r" {
+			return errors.New("wrong PTY destination")
+		}
+		delivered <- string(payload)
+		return nil
+	}
+	a, s := fixtureWithConfig(t, c)
 	ctx := t.Context()
 	lease, err := a.kernel.ReserveLease(ctx, "s", "in_process", time.Minute)
 	requireOK(t, err)
@@ -443,7 +457,7 @@ func TestPTYHandoff(t *testing.T) {
 		requireOK(t, json.NewDecoder(resp.Body).Decode(&result))
 		return result.Ticket
 	}
-	redeem := func(tok vessel.ScopedToken, ticket string, want int) {
+	redeem := func(tok vessel.ScopedToken, ticket string, want int) io.ReadWriteCloser {
 		t.Helper()
 		r := request("GET", "/api/v1/runs/r/pty?ticket="+ticket, "", tok)
 		r.Header.Set("Connection", "Upgrade")
@@ -452,14 +466,56 @@ func TestPTYHandoff(t *testing.T) {
 		r.Header.Set("Sec-WebSocket-Key", "MDEyMzQ1Njc4OWFiY2RlZg==")
 		resp, err := http.DefaultClient.Do(r)
 		requireOK(t, err)
-		defer resp.Body.Close()
+		t.Cleanup(func() { resp.Body.Close() })
 		if resp.StatusCode != want {
 			t.Fatalf("redeem as %s: HTTP %d, want %d", tok.Subject, resp.StatusCode, want)
 		}
+		if want != 101 {
+			return nil
+		}
+		return resp.Body.(io.ReadWriteCloser)
+	}
+	// A successful first frame proves the writer was live on this same socket.
+	writeInput := func(ws io.Writer, ch byte) {
+		t.Helper()
+		_, err := ws.Write([]byte{0x82, 0x81, 1, 2, 3, 4, ch ^ 1})
+		requireOK(t, err)
+	}
+	assertDenied := func(ws io.ReadWriter) {
+		t.Helper()
+		writeInput(ws, 'x')
+		var reply [4]byte
+		done := make(chan error, 1)
+		go func() { _, err := io.ReadFull(ws, reply[:]); done <- err }()
+		select {
+		case err := <-done:
+			requireOK(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("no WS close after rejected input")
+		}
+		if reply != [4]byte{0x88, 2, 3, 240} {
+			t.Fatalf("expected close 1008, got %x", reply)
+		}
+		select {
+		case extra := <-delivered:
+			t.Fatalf("delivered denied input %q", extra)
+		default:
+		}
+	}
+	active := redeem(old, mint(old, "pty.write", 200), 101)
+	writeInput(active, 'a')
+	select {
+	case got := <-delivered:
+		if got != "a" {
+			t.Fatal(got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("active writer input missing")
 	}
 	pending := mint(old, "pty.write", 200)
 	s.WriterEpoch, err = a.kernel.AssignRunWriter(ctx, "r", "new-owner", lease.ID, s.WriterEpoch)
 	requireOK(t, err)
+	assertDenied(active)
 	redeem(old, pending, 403)
 	mint(old, "pty.write", 403)
 	forged, err := a.issueToken(ctx, "local-gpu", s)
@@ -468,13 +524,15 @@ func TestPTYHandoff(t *testing.T) {
 	s.Subject = "new-owner"
 	next, err := a.issueToken(ctx, "local-gpu", s)
 	requireOK(t, err)
-	redeem(next, mint(next, "pty.write", 200), 101)
+	active = redeem(next, mint(next, "pty.write", 200), 101)
 	s.Subject, s.LeaseID, s.WriterEpoch = "observer", "", 0
 	s.AllowedTools = map[string]struct{}{"cockpit.pty.read": {}}
 	reader, err := a.issueToken(ctx, "local-gpu", s)
 	requireOK(t, err)
-	redeem(reader, mint(reader, "pty.read", 200), 101)
+	assertDenied(redeem(reader, mint(reader, "pty.read", 200), 101))
 	mint(reader, "pty.write", 403)
+	requireOK(t, a.kernel.RevokeGrant(ctx, axis.GrantKey{PrincipalID: "owner", SpaceID: "fixture", Role: "read_full"}))
+	assertDenied(active)
 }
 
 func TestCrashSocketRestart(t *testing.T) {
@@ -744,4 +802,98 @@ func TestSlowMCPWriter(t *testing.T) {
 	}
 	close(w.release)
 	<-done
+}
+
+// The controller represents the surviving kernel subtree while daemon and DB
+// handles are closed and reopened. Recovery must never create a fresh subtree.
+type recoveryCgroup struct {
+	vessel.CgroupController
+	path      string
+	populated bool
+	fail      bool
+	calls     int
+}
+
+func (g *recoveryCgroup) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
+	g.calls++
+	if path != g.path || g.fail {
+		return errors.New("cgroup populated 0 unconfirmed")
+	}
+	g.populated = false
+	return nil
+}
+
+func TestRestartReconcilesBeforeRevoke(t *testing.T) {
+	c := testConfig(t, "prod")
+	group := &recoveryCgroup{populated: true, fail: true}
+	c.sandboxOptions.CgroupController = group
+	a, err := start(c)
+	requireOK(t, err)
+	ctx := t.Context()
+	k := a.kernel
+	key := axis.GrantKey{PrincipalID: "owner", SpaceID: "space", Role: "read_full"}
+	requireOK(t, k.CreateSpace(ctx, axis.Space{ID: "space", Kind: "project", MaxEgressRank: 3}))
+	requireOK(t, k.GrantSpace(ctx, axis.SpaceGrant{GrantKey: key, MaxEgressRank: 3}))
+	requireOK(t, k.CreateMatter(ctx, axis.Matter{ID: "m", SpaceID: "space", Title: "recovery", Domain: "user.task", MaxEgressRank: 3}))
+	requireOK(t, k.CreateRun(ctx, axis.RunInput{ID: "r", MatterID: "m", Strategy: "single_agent"}))
+	reserve := func(step string, ttl time.Duration) {
+		t.Helper()
+		requireOK(t, k.CreateStep(ctx, axis.Step{ID: step, RunID: "r", Kind: "tool", AdapterKind: "subprocess"}))
+		l, err := k.ReserveLease(ctx, step, "subprocess", ttl)
+		requireOK(t, err)
+		group.path = *l.CgroupPath
+	}
+	reserve("prior", time.Hour)
+	requireOK(t, a.close())
+	// An unusable listener address distinguishes a cleanup failure before bind.
+	bad := c
+	bad.listen = "invalid"
+	if _, err := start(bad); err == nil || !strings.Contains(err.Error(), "populated 0 unconfirmed") || group.calls != 1 {
+		t.Fatalf("startup proceeded past unconfirmed lease: %v, calls %d", err, group.calls)
+	}
+	group.fail = false
+	a, err = start(c)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, a.close()) })
+	k = a.kernel
+	stale, err := k.ScanStaleLeases(ctx)
+	requireOK(t, err)
+	if len(stale) != 0 || group.populated || group.calls != 2 {
+		t.Fatal("restart did not clear and release the previous attempt")
+	}
+
+	// A separate reserved attempt expires after startup, outside the active map.
+	reserve("expired", time.Nanosecond)
+	// /proc/uptime advances in ticks. Wait for the actual stale inventory.
+	for deadline := time.Now().Add(time.Second); ; {
+		stale, err = k.ScanStaleLeases(ctx)
+		requireOK(t, err)
+		if len(stale) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("attempt never expired")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	group.populated, group.fail = true, true
+	if err := k.RevokeGrant(ctx, key); err == nil || !strings.Contains(err.Error(), "populated 0 unconfirmed") {
+		t.Fatalf("revoke without empty proof: %v", err)
+	}
+	d, err := k.EvaluateSpaceACL(ctx, key, 0)
+	requireOK(t, err)
+	stale, err = k.ScanStaleLeases(ctx)
+	requireOK(t, err)
+	if !d.Allowed || d.GrantEpoch != 0 || len(stale) != 1 || *stale[0].CgroupPath != group.path {
+		t.Fatal("failed revocation changed ledger state")
+	}
+	group.fail = false
+	requireOK(t, k.RevokeGrant(ctx, key))
+	d, err = k.EvaluateSpaceACL(ctx, key, 0)
+	requireOK(t, err)
+	stale, err = k.ScanStaleLeases(ctx)
+	requireOK(t, err)
+	if group.populated || group.calls != 4 || d.Allowed || d.GrantEpoch != 1 || len(stale) != 0 {
+		t.Fatal("revocation did not wait for cleanup")
+	}
 }

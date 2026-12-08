@@ -31,7 +31,10 @@ func (f *sandboxFence) BeforeRevoke(ctx context.Context, key axis.GrantKey, epoc
 		return errors.New("sandbox fence unavailable")
 	}
 	f.app.previews.invalidate("", 0)
-	return f.sandbox.RevokeEpoch(epoch)
+	if err := f.sandbox.RevokeEpoch(epoch); err != nil {
+		return err
+	}
+	return f.app.reconcileStaleLeases(ctx)
 }
 
 func (f *sandboxFence) promote(ctx context.Context, run string, rank axis.EgressRank) error {
@@ -189,21 +192,46 @@ func (a *application) visibleMatters(r *http.Request) ([]string, error) {
 }
 
 func (a *application) authorize(r *http.Request, target web.TicketTarget) (web.TicketIdentity, error) {
-	s, err := a.session(r, "__Host-ayinos", "cockpit."+target.Purpose)
-	if err != nil || s.RunID != target.RunID || s.MatterID != target.MatterID {
-		return web.TicketIdentity{}, axis.ErrAccessDenied
+	cookie, err := r.Cookie("__Host-ayinos")
+	if err != nil {
+		return web.TicketIdentity{}, err
 	}
-	run, err := a.kernel.GetRun(r.Context(), s.RunID)
-	if err != nil || run.MatterID != s.MatterID || run.State != "running" || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
-		return web.TicketIdentity{}, axis.ErrAccessDenied
-	}
-	if target.Purpose == "pty.write" {
-		if err := a.kernel.CheckRunWriter(r.Context(), s.RunID, s.StepID, s.Subject, s.LeaseID, s.WriterEpoch); err != nil {
-			return web.TicketIdentity{}, err
+	var identity web.TicketIdentity
+	err = a.withTicket(r.Context(), cookie.Value, target, func(id web.TicketIdentity) error {
+		identity = id
+		return nil
+	})
+	return identity, err
+}
+
+func (a *application) withTicket(ctx context.Context, session string, target web.TicketTarget, visit func(web.TicketIdentity) error) error {
+	return a.tokens.WithScope(ctx, session, func(s vessel.TokenScope) error {
+		if _, ok := s.AllowedTools["cockpit."+target.Purpose]; !ok || s.RunID != target.RunID || s.MatterID != target.MatterID {
+			return axis.ErrAccessDenied
 		}
-		return web.TicketIdentity{Subject: s.Subject, WriterEpoch: s.WriterEpoch, LeaseID: s.LeaseID, GrantEpoch: s.GrantEpoch}, nil
+		run, err := a.kernel.GetRun(ctx, s.RunID)
+		if err != nil || run.MatterID != s.MatterID || run.State != "running" || run.TaintEgressRank > axis.EgressRank(s.DestClearance) {
+			return axis.ErrAccessDenied
+		}
+		id := web.TicketIdentity{Subject: s.Subject, WriterEpoch: run.WriterEpoch, GrantEpoch: s.GrantEpoch, Session: session}
+		if target.Purpose == "pty.write" {
+			id.WriterEpoch, id.LeaseID = s.WriterEpoch, s.LeaseID
+			return a.kernel.WithRunWriter(ctx, s.RunID, s.StepID, s.Subject, s.LeaseID, s.WriterEpoch, func() error { return visit(id) })
+		}
+		return visit(id)
+	})
+}
+
+func (a *application) AuthorizePTYInput(ctx context.Context, t web.PTYTicket, deliver func() error) error {
+	if t.Endpoint != "pty" || t.Purpose != "pty.write" {
+		return axis.ErrAccessDenied
 	}
-	return web.TicketIdentity{Subject: s.Subject, WriterEpoch: run.WriterEpoch, GrantEpoch: s.GrantEpoch}, nil
+	return a.withTicket(ctx, t.Session, t.TicketTarget, func(id web.TicketIdentity) error {
+		if id != t.TicketIdentity {
+			return axis.ErrAccessDenied
+		}
+		return deliver()
+	})
 }
 
 func (a *application) preview(r *http.Request, id string) (web.PreviewRun, error) {

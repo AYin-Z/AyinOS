@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -58,7 +59,9 @@ type S1Step struct {
 }
 
 type S1SandboxOptions struct {
-	CgroupController         CgroupController
+	CgroupController CgroupController
+	// A ledger-backed host retires the empty directory after durable lease release.
+	RetainCgroupUntilRelease bool
 	AllowPGIDFallbackForTest bool
 }
 
@@ -109,21 +112,22 @@ func (h *S1Handle) Wait() error {
 }
 
 type sandboxProcess struct {
-	cgroup     string
-	controller CgroupController
-	groupMu    sync.Mutex
-	groupEmpty bool
-	run        string
-	egress     *genericEgress
-	cmd        *exec.Cmd
-	dir        string
-	cancel     context.CancelFunc
-	servers    []*http.Server
-	listeners  []net.Listener
-	serving    sync.WaitGroup
-	done       chan struct{}
-	err        error
-	cleanupErr error
+	cgroup       string
+	controller   CgroupController
+	groupMu      sync.Mutex
+	groupEmpty   bool
+	retireOnExit bool
+	run          string
+	egress       *genericEgress
+	cmd          *exec.Cmd
+	dir          string
+	cancel       context.CancelFunc
+	servers      []*http.Server
+	listeners    []net.Listener
+	serving      sync.WaitGroup
+	done         chan struct{}
+	err          error
+	cleanupErr   error
 }
 
 func (p *sandboxProcess) addSocket(ctx context.Context, name string, handler http.Handler) error {
@@ -192,6 +196,34 @@ type CgroupController interface {
 type linuxCgroupController struct{}
 
 const cgroupRoot = "/sys/fs/cgroup/ayinos"
+
+// LeaseCgroupPath binds one step and one attempt to its delegated subtree.
+func LeaseCgroupPath(stepID, leaseID string) string {
+	return filepath.Join(cgroupRoot, fmt.Sprintf("%x", sha256.Sum256([]byte(stepID))), leaseID)
+}
+
+var leaseCgroupPath = regexp.MustCompile("^" + regexp.QuoteMeta(cgroupRoot) + `/[a-f0-9]{64}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+func (s *S1Sandbox) ReconcileStaleCgroup(ctx context.Context, path string) error {
+	if !leaseCgroupPath.MatchString(path) {
+		return errors.New("invalid stale lease cgroup")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return s.options.CgroupController.FreezeKillAndConfirmEmpty(ctx, path)
+}
+
+// RetireEmptyCgroup removes the native directory after the ledger records the
+// release. Until then cgroup.events remains available across a crash or retry.
+func (s *S1Sandbox) RetireEmptyCgroup(path string) error {
+	if !leaseCgroupPath.MatchString(path) {
+		return errors.New("invalid lease cgroup")
+	}
+	if _, native := s.options.CgroupController.(linuxCgroupController); native {
+		return os.Remove(path)
+	}
+	return nil
+}
 
 func (linuxCgroupController) Prepare(leaseID, path string) (_ *os.File, err error) {
 	if !identifier.MatchString(leaseID) || filepath.Base(path) != leaseID {
@@ -276,7 +308,7 @@ func waitCgroup(ctx context.Context, path, event string) error {
 	}
 }
 
-// Only retire the lease directory after the kernel confirms its subtree empty.
+// Keep the frozen empty subtree available as evidence until ledger release.
 func (linuxCgroupController) FreezeKillAndConfirmEmpty(ctx context.Context, path string) error {
 	if err := writeControl(path, "cgroup.freeze", "1"); err != nil {
 		return err
@@ -285,10 +317,7 @@ func (linuxCgroupController) FreezeKillAndConfirmEmpty(ctx context.Context, path
 	if err := writeControl(path, "cgroup.kill", "1"); err != nil {
 		return errors.Join(freezeErr, err)
 	}
-	if err := errors.Join(freezeErr, waitCgroup(ctx, path, "populated 0")); err != nil {
-		return err
-	}
-	return os.Remove(path)
+	return errors.Join(freezeErr, waitCgroup(ctx, path, "populated 0"))
 }
 
 func (p *sandboxProcess) releaseCgroup() error {
@@ -301,6 +330,11 @@ func (p *sandboxProcess) releaseCgroup() error {
 	defer cancel()
 	if err := p.controller.FreezeKillAndConfirmEmpty(ctx, p.cgroup); err != nil {
 		return err
+	}
+	if p.retireOnExit {
+		if err := os.Remove(p.cgroup); err != nil {
+			return err
+		}
 	}
 	p.groupEmpty = true
 	return nil
@@ -396,7 +430,7 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 	defer hold.Close()
 	p.cmd.ExtraFiles = []*os.File{tree, hold}
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	p.cgroup = filepath.Join(cgroupRoot, fmt.Sprintf("%x", sha256.Sum256([]byte(step.ID))), step.LeaseID)
+	p.cgroup = LeaseCgroupPath(step.ID, step.LeaseID)
 	group, err := s.options.CgroupController.Prepare(step.LeaseID, p.cgroup)
 	if err != nil {
 		unavailable := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)
@@ -405,6 +439,8 @@ func (s *S1Sandbox) Start(ctx context.Context, step S1Step) (*S1Handle, error) {
 		}
 	} else {
 		p.controller = s.options.CgroupController
+		_, native := p.controller.(linuxCgroupController)
+		p.retireOnExit = native && !s.options.RetainCgroupUntilRelease
 	}
 	if group != nil {
 		defer group.Close()

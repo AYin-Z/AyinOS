@@ -278,19 +278,20 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertFalse(self.integrate("protected")[0])
         intent = self.store.get_intent_detail("protected")
         self.assertEqual(intent["status"], "awaiting_approval")
+        pins = {"base_sha": intent["review_base_sha"], "final_tree_sha": intent["review_tree_sha"]}
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), initial)
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", "", approved_by="owner", approval_channel="cli")
+            self.store.approve_candidate("protected", "", **pins, approved_by="owner", approval_channel="cli")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", "0" * 40, approved_by="owner", approval_channel="cli")
+            self.store.approve_candidate("protected", "0" * 40, **pins, approved_by="owner", approval_channel="cli")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="agent", approval_channel="cli")
+            self.store.approve_candidate("protected", intent["candidate_sha"], **pins, approved_by="agent", approval_channel="cli")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="owner", approval_channel="mcp")
+            self.store.approve_candidate("protected", intent["candidate_sha"], **pins, approved_by="owner", approval_channel="mcp")
         with self.assertRaises(ValueError):
-            self.store.approve_candidate("protected", intent["candidate_sha"], approved_by="owner", approval_channel="ui")
+            self.store.approve_candidate("protected", intent["candidate_sha"], **pins, approved_by="owner", approval_channel="ui")
         approved = self.store.approve_candidate(
-            "protected", intent["candidate_sha"], approved_by="ayin", approval_channel="cli"
+            "protected", intent["candidate_sha"], **pins, approved_by="ayin", approval_channel="cli"
         )
         self.assertEqual((approved["approved_by"], approved["approval_channel"]), ("ayin", "cli"))
         self.assertTrue(approved["approved_at"])
@@ -311,7 +312,11 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertFalse(self.integrate("tuple")[0])
         review = self.store.get_intent_detail("tuple")
         base, tree = review["review_base_sha"], review["review_tree_sha"]
-        for wrong_base, wrong_tree in [("0" * 40, tree), (base, "0" * 40)]:
+        for partial in ({"base_sha": base}, {"final_tree_sha": tree}):
+            with self.subTest(partial=partial), self.assertRaises(TypeError):
+                self.store.approve_candidate("tuple", review["candidate_sha"], **partial,
+                                             approved_by="owner", approval_channel="cli")
+        for wrong_base, wrong_tree in [("0" * 40, tree), (base, "0" * 40), ("", tree), (base, "")]:
             with self.assertRaises(ValueError):
                 self.store.approve_candidate("tuple", review["candidate_sha"], base_sha=wrong_base,
                                              final_tree_sha=wrong_tree, approved_by="owner", approval_channel="cli")
@@ -320,12 +325,25 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertEqual((approved["approved_candidate_sha"], approved["approved_base_sha"], approved["approved_tree_sha"]),
                          (review["candidate_sha"], base, tree))
 
+    def test_approval_cli_requires_each_reviewed_sha(self) -> None:
+        cmd = [sys.executable, str(FORGE_DIR / "cli.py"), "--repo", str(self.repo), "--db", str(self.store.db_path),
+               "approve-candidate", "review"]
+        flags = ("--sha", "--base-sha", "--tree-sha")
+        for omitted in flags:
+            with self.subTest(omitted=omitted):
+                args = [arg for flag in flags if flag != omitted for arg in (flag, "a" * 40)]
+                result = subprocess.run(cmd + args, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("required", result.stderr)
+                self.assertIn(omitted, result.stderr.split("required:")[-1])
+
     def test_approval_expires_when_target_base_moves(self) -> None:
         self.goal("moved", scopes=["cmd/ayinosd"])
         self.candidate("moved", "cmd/ayinosd/authority.go", "package main\n")
         self.assertFalse(self.integrate("moved")[0])
         detail = self.store.get_intent_detail("moved")
-        self.store.approve_candidate("moved", detail["candidate_sha"], approved_by="owner", approval_channel="cli")
+        self.store.approve_candidate("moved", detail["candidate_sha"], base_sha=detail["review_base_sha"],
+                                     final_tree_sha=detail["review_tree_sha"], approved_by="owner", approval_channel="cli")
         self.write(self.repo, "business/other.txt", "other\n")
         base = self.commit(self.repo, "advance target")
         self.assertFalse(self.integrate("moved")[0])
@@ -339,7 +357,8 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.candidate("tree-drift", "cmd/ayinosd/authority.go", "package main\n")
         self.assertFalse(self.integrate("tree-drift")[0])
         reviewed = self.store.get_intent_detail("tree-drift")
-        self.store.approve_candidate("tree-drift", reviewed["candidate_sha"], approved_by="owner", approval_channel="cli")
+        self.store.approve_candidate("tree-drift", reviewed["candidate_sha"], base_sha=reviewed["review_base_sha"],
+                                     final_tree_sha=reviewed["review_tree_sha"], approved_by="owner", approval_channel="cli")
 
         def different_tidy(tree: Path, paths: list[str], env: dict[str, str]) -> set[str]:
             self.write(tree, "cmd/go.mod", "module fixture\n")
@@ -648,7 +667,8 @@ class ForgeIntegrationTests(unittest.TestCase):
         self.assertNotIn(secret, cand_log)
         self.assertIn("SAFE = True", cand_log)
 
-        self.store.approve_candidate("clean-history", cand_sha, approved_by="ayin", approval_channel="cli")
+        self.store.approve_candidate("clean-history", cand_sha, base_sha=detail["review_base_sha"],
+                                     final_tree_sha=detail["review_tree_sha"], approved_by="ayin", approval_channel="cli")
         self.assertTrue(self.integrate("clean-history")[0])
         target_log = self.git(self.repo, "log", "-p", f"{base}..HEAD")
         self.assertNotIn(secret, target_log)
@@ -707,10 +727,12 @@ class ForgeIntegrationTests(unittest.TestCase):
         # 2. CLI with --sha on non-TTY stdin (agent subprocess pipe) must fail
         non_tty = subprocess.run(
             [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path),
-             "approve-candidate", "boundary", "--sha", detail["candidate_sha"]],
+             "approve-candidate", "boundary", "--sha", detail["candidate_sha"],
+             "--base-sha", detail["review_base_sha"], "--tree-sha", detail["review_tree_sha"]],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(non_tty.returncode, 0)
+        self.assertIn("TTY", non_tty.stderr)
 
         # 3. Both agent MCP tool AND shared-transport UI MCP tool must reject approval
         html_file = self.root / "board.html"
@@ -732,7 +754,7 @@ class ForgeIntegrationTests(unittest.TestCase):
             tty_ok = subprocess.run(
                 [sys.executable, str(cli_path), "--repo", str(self.repo), "--db", str(self.store.db_path),
                  "approve-candidate", "boundary", "--sha", detail["candidate_sha"],
-                 "--base-sha", detail["review_base_sha"], "--final-tree-sha", detail["review_tree_sha"]],
+                 "--base-sha", detail["review_base_sha"], "--tree-sha", detail["review_tree_sha"]],
                 stdin=slave_fd, capture_output=True, text=True, check=False,
                 env={**os.environ, "USER": "spoofed_user"},
             )

@@ -280,7 +280,7 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
         """Rejected on MCP server: protected-path approval requires the local interactive CLI."""
         raise ValueError(
             "Protected-path approval is disabled on the MCP server; run in a local human terminal: "
-            f"python3 ops/ayin-forge/cli.py approve-candidate {intent_id} --sha {candidate_sha or '<full-candidate-sha>'}"
+            "use approve-candidate with the reviewed --sha, --base-sha and --tree-sha."
         )
 
     @mcp.tool()
@@ -300,7 +300,7 @@ def create_server(repo_path: Path, db_path: Path, html_path: Path) -> FastMCP:
     ) -> types.CallToolResult:
         raise ValueError(
             "Protected-path approval cannot be granted over the shared MCP transport; run in a local human terminal: "
-            f"python3 ops/ayin-forge/cli.py approve-candidate {intent_id} --sha {candidate_sha or '<full-candidate-sha>'}"
+            "use approve-candidate with the reviewed --sha, --base-sha and --tree-sha."
         )
 
     @mcp.tool(name="forge_autopilot_stop", title="Pause Autonomous ARTEX Autopilot")

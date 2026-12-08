@@ -6,6 +6,8 @@
 
 ### 2026-12-08
 
+- **`2026-12-08 17:11:44 +08:00`** 收口 `6da029c` 的三项余项。守护进程在监听及撤权提交前确认同次开机的遗留子进程 cgroup 已清空；PTY 在每帧交付时复核写租约与授权代次；Forge 看板与人工 CLI 显式绑定候选、目标基线和最终树三个 SHA。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
+
 - **`2026-12-08 17:00:18 +08:00`** 收口 `8fff29a` 审查余项。S1 要求 cgroup 清空证明，所有非公开秩均关闭通用出口。恢复 PTY 观察者读票，Forge 可核验显式批准三元组。私有盲评使用只读快照与内存遥测，demo 支持离线回放。Go 门禁默认强制执行可用的 Bubblewrap。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
 
 - **`2026-12-08 16:47:30 +08:00`** 修复 Sprint 1 审查的交付、S1 撤权与出口、预览隔离、PTY 租约、SQLite、实例恢复、Sentinel、Forge 审批及生产动词契约。加入实际 Bubblewrap 严格门禁与并发回归。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)

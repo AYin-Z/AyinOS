@@ -99,10 +99,9 @@ type HandoffPackBuilder interface {
 	Build(context.Context, DispatchEnvelope, Inventory) (HandoffPack, error)
 }
 
-// RevocationFence runs synchronously inside the writer transaction. Return
-// success only after affected attempts (including inherited grants) have been
-// fenced and cleaned up. An error rolls back the grant and epoch. The hook
-// must not reenter the kernel; keep uncertain external cleanup fenced.
+// RevocationFence runs under the exclusive delivery lock before the IAM write.
+// The hook may scan and release leases. It must not acquire the delivery lock.
+// An error leaves the grant and its epoch intact.
 type RevocationFence interface {
 	BeforeRevoke(ctx context.Context, grant GrantKey, nextEpoch int64) error
 }

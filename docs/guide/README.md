@@ -38,7 +38,7 @@
 2. **漂移 ②：审批与门禁摩擦度向“重型审计流程”回弹**
    - **成因**：你在 `d77ac82`（[ADR-0007](../adr/0007-microkernel-stack-feishu-surface-and-triage-arbiter.md)）明确纠偏为“单人个人模式效率优先、护栏防外人不折腾主人”；但后续为了满足红队无条件 `GO`：
      - `packages/axis` 的业务垂直闭环绑定了 `StartGatedRun`（5 道门禁回执 + 独立 reviewer + 独立人工 `Accept`），若直接照搬到日常对话/编码流会过度繁琐；
-     - `ops/ayin-forge` 的受保护路径（`ops/ayin-forge`、`ops/scripts`、`AGENTS.md`、`docs/specs`）审批从侧边栏 UI 一键点击改为了“共享 MCP 禁批，必须切本地终端 TTY 敲完整 40 位 SHA 命令”。
+     - `ops/ayin-forge` 的受保护路径（`ops/ayin-forge`、`ops/scripts`、`AGENTS.md`、`docs/specs`）审批从侧边栏 UI 一键点击改为了“共享 MCP 禁批，必须切本地终端 TTY 显式提交候选、目标基线与最终树三个完整 SHA”。
    - **需要你的裁决**：哪些路径/动作必须保留强物理/终端门禁，哪些降回高效单人档位（见 [决策单 D2](v0.2-realignment-decisions.md#d2-审批与门禁摩擦度重新定档axis--ayin-forge)）。
 3. **漂移 ③：人类视图曾错配为“低信息量科普”，掩盖了实做差距与具体维护对象**
    - **已修正**：已同步修订 [AGENTS.md §1.4](../../AGENTS.md) 与本目录文档体系——今后 `docs/guide/` 一律按总架构师决策视图维护，不再隐藏端口、服务名、真实代码缺口与硬代价。

@@ -96,21 +96,33 @@ func (k *Kernel) GrantSpace(ctx context.Context, g SpaceGrant) error {
 func (k *Kernel) RevokeGrant(ctx context.Context, key GrantKey) error {
 	k.delivery.Lock()
 	defer k.delivery.Unlock()
+	// The delivery lock serializes revocations and blocks mount admission and
+	// byte delivery. Leave the single SQLite writer available for lease recovery.
+	if k.fence != nil {
+		var next int64
+		err := k.submit(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT grant_epoch+1 FROM iam_meta WHERE singleton=1
+			 AND EXISTS(SELECT 1 FROM space_grants WHERE principal_id=? AND space_id=? AND role=? AND revoked_at IS NULL)`,
+				key.PrincipalID, key.SpaceID, key.Role).Scan(&next)
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTransition
+		}
+		if err != nil {
+			return err
+		}
+		if err := k.fence.BeforeRevoke(ctx, key, next); err != nil {
+			return err
+		}
+	}
 	return k.submit(ctx, func(tx *sql.Tx) error {
 		var epoch int64
 		err := tx.QueryRowContext(ctx, `UPDATE iam_meta SET grant_epoch=grant_epoch+1 WHERE singleton=1 RETURNING grant_epoch`).Scan(&epoch)
 		if err != nil {
 			return err
 		}
-		err = changed(tx.ExecContext(ctx, `UPDATE space_grants SET grant_epoch=?,revoked_at=?
+		return changed(tx.ExecContext(ctx, `UPDATE space_grants SET grant_epoch=?,revoked_at=?
 		 WHERE principal_id=? AND space_id=? AND role=? AND revoked_at IS NULL`, epoch, k.timestamp(), key.PrincipalID, key.SpaceID, key.Role))
-		if err != nil {
-			return err
-		}
-		if k.fence != nil {
-			return k.fence.BeforeRevoke(ctx, key, epoch)
-		}
-		return nil
 	})
 }
 

@@ -35,6 +35,7 @@ type application struct {
 	closeStores          []func() error
 	serveErr             chan error
 	serving              sync.WaitGroup
+	stopHTTP             context.CancelFunc
 }
 
 func localListener(addr string) (net.Listener, error) {
@@ -138,11 +139,15 @@ func start(c config) (_ *application, err error) {
 			return nil, fmt.Errorf("expected private directory: %s", dir)
 		}
 	}
+	c.sandboxOptions.RetainCgroupUntilRelease = true
 	a.sandbox, err = vessel.NewS1SandboxWithOptions(root, mountRecorder{a.kernel}, c.sandboxOptions)
 	if err != nil {
 		return nil, err
 	}
 	fence.sandbox = a.sandbox
+	if err := a.reconcileStaleLeases(context.Background()); err != nil {
+		return nil, err
+	}
 	a.tokens = vessel.NewTokenRegistry(a.kernel)
 	mcp, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{
 		"strata.search": {Description: "Search active user records in an authorized space", InputSchema: []byte(`{"type":"object","properties":{"space_id":{"type":"string"},"query":{"type":"string"}},"required":["space_id"],"additionalProperties":false}`), Call: a.search},
@@ -178,12 +183,14 @@ func start(c config) (_ *application, err error) {
 
 	origin := "http://" + a.cockpit.Addr().String()
 	handlers := []http.Handler{
-		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Authorize: a.authorize, VisibleMatters: a.visibleMatters}),
+		web.NewCockpit(web.CockpitConfig{Origin: origin, Profile: string(c.profile), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink, VisibleMatters: a.visibleMatters}),
 		web.NewPreview(web.PreviewConfig{Domain: "localhost", CockpitOrigin: origin, Resolve: a.preview}),
 		mcp,
 	}
+	httpCtx, stopHTTP := context.WithCancel(context.Background())
+	a.stopHTTP = stopHTTP
 	for i, h := range handlers {
-		srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
+		srv := &http.Server{BaseContext: func(net.Listener) context.Context { return httpCtx }, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 		a.servers = append(a.servers, srv)
 		listener := a.listeners[i]
 		a.serving.Go(func() {
@@ -195,10 +202,41 @@ func start(c config) (_ *application, err error) {
 	return a, nil
 }
 
+func (a *application) reconcileStaleLeases(ctx context.Context) error {
+	leases, err := a.kernel.ScanStaleLeases(ctx)
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, lease := range leases {
+		if lease.PreviousBoot || lease.Kind != "subprocess" {
+			continue
+		}
+		if lease.CgroupPath == nil || filepath.Base(*lease.CgroupPath) != lease.ID || *lease.CgroupPath != vessel.LeaseCgroupPath(lease.StepID, lease.ID) {
+			failures = errors.Join(failures, fmt.Errorf("invalid cgroup for stale lease %s", lease.ID))
+			continue
+		}
+		err := a.sandbox.ReconcileStaleCgroup(ctx, *lease.CgroupPath)
+		if err == nil {
+			err = a.kernel.ReleaseLease(ctx, lease.ID, "canceled")
+		}
+		if err == nil {
+			err = a.sandbox.RetireEmptyCgroup(*lease.CgroupPath)
+		}
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("reconcile stale lease %s: %w", lease.ID, err))
+		}
+	}
+	return failures
+}
+
 func (a *application) close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var err error
+	if a.stopHTTP != nil {
+		a.stopHTTP()
+	}
 	for _, srv := range a.servers {
 		if e := srv.Shutdown(ctx); e != nil {
 			err = errors.Join(err, e, srv.Close())

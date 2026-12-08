@@ -39,6 +39,7 @@ type Kernel struct {
 	lock               *os.File
 
 	delivery sync.RWMutex // orders external byte delivery against authority transitions
+	writers  sync.RWMutex // orders PTY input against lease release and writer handoff
 	mu       sync.RWMutex
 	closed   bool
 	requests chan kernelRequest
