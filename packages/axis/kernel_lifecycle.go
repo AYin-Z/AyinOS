@@ -16,6 +16,8 @@ type Matter struct {
 type RunInput struct {
 	ID, MatterID, ParentRunID, Strategy string
 	TaintEgressRank                     EgressRank
+	MaxEgressRank                       EgressRank `json:",omitempty"`
+	ContextBucket                       string     `json:",omitempty"`
 	ExperimentID, TreatmentArm          string
 	Seed, EpochIdx                      *int64
 }
@@ -71,18 +73,19 @@ func (k *Kernel) CreateRun(ctx context.Context, r RunInput) error {
 }
 
 func (k *Kernel) createRunTx(ctx context.Context, tx *sql.Tx, r RunInput) error {
-	if !r.TaintEgressRank.valid() {
+	if !r.TaintEgressRank.valid() || !r.MaxEgressRank.valid() {
 		return ErrTransition
 	}
 
 	now := k.timestamp()
 	if r.ParentRunID != "" {
 		var depth int
-		var parentRank EgressRank
-		err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id,parent,rank,depth) AS (
-			 SELECT id,parent_run_id,taint_egress_rank,1 FROM v2_runs WHERE id=? AND matter_id=? AND state='running'
-			 UNION ALL SELECT r.id,r.parent_run_id,r.taint_egress_rank,a.depth+1 FROM ancestors a JOIN v2_runs r ON r.id=a.parent)
-			 SELECT coalesce(max(depth),0),coalesce(max(rank),0) FROM ancestors`, r.ParentRunID, r.MatterID).Scan(&depth, &parentRank)
+		var parentRank, parentFloor EgressRank
+		var parentBucket string
+		err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id,parent,rank,floor,bucket,depth) AS (
+			 SELECT id,parent_run_id,taint_egress_rank,route_floor,context_bucket,1 FROM v2_runs WHERE id=? AND matter_id=? AND state='running'
+			 UNION ALL SELECT r.id,r.parent_run_id,r.taint_egress_rank,r.route_floor,r.context_bucket,a.depth+1 FROM ancestors a JOIN v2_runs r ON r.id=a.parent)
+			 SELECT coalesce(max(depth),0),coalesce(max(rank),0),coalesce(max(floor),0),coalesce(max(CASE WHEN depth=1 THEN bucket END),'') FROM ancestors`, r.ParentRunID, r.MatterID).Scan(&depth, &parentRank, &parentFloor, &parentBucket)
 		if err != nil {
 			return err
 		}
@@ -90,12 +93,17 @@ func (k *Kernel) createRunTx(ctx context.Context, tx *sql.Tx, r RunInput) error 
 			return ErrTransition
 		}
 		r.TaintEgressRank = max(r.TaintEgressRank, parentRank)
+		r.MaxEgressRank = max(r.MaxEgressRank, parentFloor)
+		if r.ContextBucket == "" {
+			r.ContextBucket = parentBucket
+		}
 	}
+	r.TaintEgressRank = max(r.TaintEgressRank, r.MaxEgressRank)
 	err := changed(tx.ExecContext(ctx, `INSERT INTO v2_runs
-		 (id,matter_id,parent_run_id,strategy,taint_egress_rank,experiment_id,treatment_arm,seed,epoch_idx,created_at,updated_at)
-		 SELECT ?,id,nullif(?,''),?,?,nullif(?,''),nullif(?,''),?,?,?,? FROM matters
+		 (id,matter_id,parent_run_id,strategy,taint_egress_rank,route_floor,context_bucket,experiment_id,treatment_arm,seed,epoch_idx,created_at,updated_at)
+		 SELECT ?,id,nullif(?,''),?,?,?,?,nullif(?,''),nullif(?,''),?,?,?,? FROM matters
 		 WHERE id=? AND state='open' AND max_egress_rank>=?`,
-		r.ID, r.ParentRunID, r.Strategy, r.TaintEgressRank, r.ExperimentID, r.TreatmentArm, r.Seed, r.EpochIdx, now, now, r.MatterID, r.TaintEgressRank))
+		r.ID, r.ParentRunID, r.Strategy, r.TaintEgressRank, r.MaxEgressRank, r.ContextBucket, r.ExperimentID, r.TreatmentArm, r.Seed, r.EpochIdx, now, now, r.MatterID, r.TaintEgressRank))
 	if err != nil {
 		return err
 	}
@@ -116,9 +124,9 @@ func (k *Kernel) GetRun(ctx context.Context, id string) (RunSnapshot, error) {
 	var run RunSnapshot
 	err := k.submit(ctx, func(tx *sql.Tx) error {
 		var state string
-		err := tx.QueryRowContext(ctx, `SELECT id,matter_id,coalesce(parent_run_id,''),strategy,taint_egress_rank,
+		err := tx.QueryRowContext(ctx, `SELECT id,matter_id,coalesce(parent_run_id,''),strategy,taint_egress_rank,route_floor,context_bucket,
 		 coalesce(experiment_id,''),coalesce(treatment_arm,''),seed,epoch_idx,state,writer_epoch,checkpoint_seq,state_blob
-		 FROM v2_runs WHERE id=?`, id).Scan(&run.ID, &run.MatterID, &run.ParentRunID, &run.Strategy, &run.TaintEgressRank,
+		 FROM v2_runs WHERE id=?`, id).Scan(&run.ID, &run.MatterID, &run.ParentRunID, &run.Strategy, &run.TaintEgressRank, &run.MaxEgressRank, &run.ContextBucket,
 			&run.ExperimentID, &run.TreatmentArm, &run.Seed, &run.EpochIdx, &run.State, &run.WriterEpoch, &run.CheckpointSeq, &state)
 		run.StateBlob = json.RawMessage(state)
 		return err

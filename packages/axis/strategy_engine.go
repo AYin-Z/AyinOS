@@ -259,7 +259,7 @@ func (t transition) start(in StartRunInput) error {
 	if err = t.k.createRunTx(t.ctx, t.tx, in.RunInput); err != nil {
 		return err
 	}
-	if err = t.tx.QueryRowContext(t.ctx, "SELECT taint_egress_rank FROM v2_runs WHERE id=?", in.ID).Scan(&in.TaintEgressRank); err != nil {
+	if err = t.tx.QueryRowContext(t.ctx, "SELECT taint_egress_rank,route_floor,context_bucket FROM v2_runs WHERE id=?", in.ID).Scan(&in.TaintEgressRank, &in.MaxEgressRank, &in.ContextBucket); err != nil {
 		return err
 	}
 	if in.TaintEgressRank > cap {
@@ -402,8 +402,8 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 	var r RunInput
 	var phase, blob, plan string
 	var seq int64
-	err = t.tx.QueryRowContext(t.ctx, `SELECT r.id,r.matter_id,coalesce(r.parent_run_id,''),r.strategy,r.taint_egress_rank,r.state,r.state_blob,r.checkpoint_seq,s.plan,coalesce(r.experiment_id,''),coalesce(r.treatment_arm,''),r.seed,r.epoch_idx
- FROM v2_runs r JOIN strategy_runs s ON s.run=r.id WHERE r.id=?`, run).Scan(&r.ID, &r.MatterID, &r.ParentRunID, &r.Strategy, &r.TaintEgressRank, &phase, &blob, &seq, &plan, &r.ExperimentID, &r.TreatmentArm, &r.Seed, &r.EpochIdx)
+	err = t.tx.QueryRowContext(t.ctx, `SELECT r.id,r.matter_id,coalesce(r.parent_run_id,''),r.strategy,r.taint_egress_rank,r.route_floor,r.context_bucket,r.state,r.state_blob,r.checkpoint_seq,s.plan,coalesce(r.experiment_id,''),coalesce(r.treatment_arm,''),r.seed,r.epoch_idx
+ FROM v2_runs r JOIN strategy_runs s ON s.run=r.id WHERE r.id=?`, run).Scan(&r.ID, &r.MatterID, &r.ParentRunID, &r.Strategy, &r.TaintEgressRank, &r.MaxEgressRank, &r.ContextBucket, &phase, &blob, &seq, &plan, &r.ExperimentID, &r.TreatmentArm, &r.Seed, &r.EpochIdx)
 	if err != nil {
 		return err
 	}
