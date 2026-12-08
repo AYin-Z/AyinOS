@@ -18,6 +18,15 @@ type Lease struct {
 }
 
 func (k *Kernel) ReserveLease(ctx context.Context, step, kind string, ttl time.Duration) (Lease, error) {
+	var l Lease
+	err := k.submit(ctx, func(tx *sql.Tx) error { var err error; l, err = k.reserveLeaseTx(ctx, tx, step, kind, ttl); return err })
+	if err != nil {
+		return Lease{}, err
+	}
+	return l, nil
+}
+
+func (k *Kernel) reserveLeaseTx(ctx context.Context, tx *sql.Tx, step, kind string, ttl time.Duration) (Lease, error) {
 	leaseID, err := id()
 	if err != nil {
 		return Lease{}, err
@@ -27,28 +36,23 @@ func (k *Kernel) ReserveLease(ctx context.Context, step, kind string, ttl time.D
 		p := path.Join("/sys/fs/cgroup/ayinos", ArtifactDigest(step), leaseID)
 		l.CgroupPath = &p
 	}
-	err = k.submit(ctx, func(tx *sql.Tx) error {
-		elapsed, err := k.runtime.BootElapsed()
-		if err != nil {
-			return err
-		}
-		if elapsed < 0 || ttl <= 0 || elapsed > math.MaxInt64-ttl {
-			return ErrTransition
-		}
-		l.ExpiresMonoNS = int64(elapsed + ttl)
-		err = changed(tx.ExecContext(ctx, `UPDATE steps SET status='leased' WHERE id=? AND status='pending'`, step))
-		if err != nil {
-			return err
-		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, err = tx.ExecContext(ctx, `INSERT INTO leases(id,step_id,kind,state,boot_id,owner_instance_id,cgroup_path,expires_mono_ns,created_at,updated_at)
-		 VALUES(?,?,?,'reserved',?,?,?,?,?,?)`, l.ID, step, kind, k.bootID, k.instanceID, l.CgroupPath, l.ExpiresMonoNS, now, now)
-		return err
-	})
+
+	elapsed, err := k.runtime.BootElapsed()
 	if err != nil {
 		return Lease{}, err
 	}
-	return l, nil
+	if elapsed < 0 || ttl <= 0 || elapsed > math.MaxInt64-ttl {
+		return Lease{}, ErrTransition
+	}
+	l.ExpiresMonoNS = int64(elapsed + ttl)
+	err = changed(tx.ExecContext(ctx, `UPDATE steps SET status='leased' WHERE id=? AND status='pending'`, step))
+	if err != nil {
+		return Lease{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `INSERT INTO leases(id,step_id,kind,state,boot_id,owner_instance_id,cgroup_path,expires_mono_ns,created_at,updated_at)
+		 VALUES(?,?,?,'reserved',?,?,?,?,?,?)`, l.ID, step, kind, k.bootID, k.instanceID, l.CgroupPath, l.ExpiresMonoNS, now, now)
+	return l, err
 }
 
 // ActivateLease accepts a verified started event for this instance and attempt.
@@ -59,7 +63,8 @@ func (k *Kernel) ActivateLease(ctx context.Context, id string, pid, startTicks *
 			return err
 		}
 		err = changed(tx.ExecContext(ctx, `UPDATE leases SET state='running',pid=?,start_ticks=?,updated_at=?
-		 WHERE id=? AND state='reserved' AND boot_id=? AND owner_instance_id=? AND expires_mono_ns>?`,
+		 WHERE id=? AND state='reserved' AND boot_id=? AND owner_instance_id=? AND expires_mono_ns>?
+ AND EXISTS(SELECT 1 FROM steps s JOIN v2_runs r ON r.id=s.run_id WHERE s.id=leases.step_id AND r.state='running')`,
 			pid, startTicks, time.Now().UTC().Format(time.RFC3339Nano), id, k.bootID, k.instanceID, int64(now)))
 		if err != nil {
 			return err
@@ -135,19 +140,31 @@ func (k *Kernel) AssignRunWriter(ctx context.Context, run, principal, lease stri
 	defer k.writers.Unlock()
 	var epoch int64
 	err := k.submit(ctx, func(tx *sql.Tx) error {
-		now, err := k.runtime.BootElapsed()
-		if err != nil {
-			return err
-		}
-		err = tx.QueryRowContext(ctx, `UPDATE v2_runs SET writer_epoch=writer_epoch+1 WHERE id=? AND state='running' AND writer_epoch=?
-   AND EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id WHERE s.run_id=? AND l.id=? AND l.state='running'
-    AND l.owner_instance_id=? AND l.boot_id=? AND l.expires_mono_ns>?) RETURNING writer_epoch`, run, expected, run, lease, k.instanceID, k.bootID, int64(now)).Scan(&epoch)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO run_writers VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET principal=excluded.principal,lease_id=excluded.lease_id`, run, principal, lease)
+		var err error
+		epoch, err = k.assignWriterTx(ctx, tx, run, principal, lease, expected)
 		return err
 	})
+	if err != nil {
+		return 0, err
+	}
+	return epoch, nil
+}
+
+func (k *Kernel) assignWriterTx(ctx context.Context, tx *sql.Tx, run, principal, lease string, expected int64) (int64, error) {
+	var epoch int64
+	now, err := k.runtime.BootElapsed()
+	if err != nil {
+		return 0, err
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE v2_runs SET writer_epoch=writer_epoch+1,state='running' WHERE id=? AND writer_epoch=?
+ AND (state='running' OR (state='handoff' AND EXISTS(SELECT 1 FROM strategy_commands c WHERE c.run=v2_runs.id AND c.seq=v2_runs.checkpoint_seq AND c.kind='RequestHandoff' AND json_extract(c.args,'$.principal')=?)))
+   AND EXISTS(SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id WHERE s.run_id=? AND l.id=? AND l.state='running'
+    AND l.owner_instance_id=? AND l.boot_id=? AND l.expires_mono_ns>?) RETURNING writer_epoch`, run, expected, principal, run, lease, k.instanceID, k.bootID, int64(now)).Scan(&epoch)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO run_writers VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET principal=excluded.principal,lease_id=excluded.lease_id`, run, principal, lease)
+
 	if err != nil {
 		return 0, err
 	}

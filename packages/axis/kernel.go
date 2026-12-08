@@ -38,6 +38,9 @@ type Kernel struct {
 	beforePromotion    func(context.Context, string, EgressRank) error
 	lock               *os.File
 
+	strategyMu sync.RWMutex
+	strategies map[string]OrchestrationStrategy
+
 	delivery sync.RWMutex // orders external byte delivery against authority transitions
 	writers  sync.RWMutex // orders PTY input against lease release and writer handoff
 	mu       sync.RWMutex
@@ -102,6 +105,7 @@ func OpenKernel(opts KernelOptions) (*Kernel, error) {
 		}
 		k.db = ledger.db
 	}
+	k.strategies = make(map[string]OrchestrationStrategy)
 	go k.serve()
 	return k, nil
 }

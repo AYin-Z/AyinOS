@@ -27,19 +27,22 @@ type Step struct {
 }
 
 func (k *Kernel) CreateMatter(ctx context.Context, m Matter) error {
+	return k.submit(ctx, func(tx *sql.Tx) error { return k.createMatterTx(ctx, tx, m) })
+}
+
+func (k *Kernel) createMatterTx(ctx context.Context, tx *sql.Tx, m Matter) error {
 	if strings.HasPrefix(m.ID, "legacy:") || m.SpaceID == "system:legacy" {
 		return ErrAccessDenied
 	}
 	if m.AssetDomain == "" {
 		m.AssetDomain = "personal"
 	}
-	return k.submit(ctx, func(tx *sql.Tx) error {
-		now := k.timestamp()
-		return changed(tx.ExecContext(ctx, `INSERT INTO matters
+
+	now := k.timestamp()
+	return changed(tx.ExecContext(ctx, `INSERT INTO matters
 		 (id,title,domain,asset_domain,space_id,budget_limit_microusd,token_limit,max_egress_rank,created_at,updated_at)
 		 SELECT ?,?,?,?,id,?,?,?,?,? FROM spaces WHERE id=? AND max_egress_rank>=?`,
-			m.ID, m.Title, m.Domain, m.AssetDomain, m.BudgetLimitMicrousd, m.TokenLimit, m.MaxEgressRank, now, now, m.SpaceID, m.MaxEgressRank))
-	})
+		m.ID, m.Title, m.Domain, m.AssetDomain, m.BudgetLimitMicrousd, m.TokenLimit, m.MaxEgressRank, now, now, m.SpaceID, m.MaxEgressRank))
 }
 
 func (k *Kernel) FinishMatter(ctx context.Context, id, outcome string) error {
@@ -53,38 +56,52 @@ func (k *Kernel) FinishMatter(ctx context.Context, id, outcome string) error {
 }
 
 func (k *Kernel) CreateRun(ctx context.Context, r RunInput) error {
+	return k.submit(ctx, func(tx *sql.Tx) error {
+		if r.ParentRunID != "" {
+			var managed bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM strategy_runs WHERE run=?)", r.ParentRunID).Scan(&managed); err != nil {
+				return err
+			}
+			if managed {
+				return ErrTransition
+			} // Managed children need a reservation and an Init checkpoint.
+		}
+		return k.createRunTx(ctx, tx, r)
+	})
+}
+
+func (k *Kernel) createRunTx(ctx context.Context, tx *sql.Tx, r RunInput) error {
 	if !r.TaintEgressRank.valid() {
 		return ErrTransition
 	}
-	return k.submit(ctx, func(tx *sql.Tx) error {
-		now := k.timestamp()
-		if r.ParentRunID != "" {
-			var depth int
-			var parentRank EgressRank
-			err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id,parent,rank,depth) AS (
+
+	now := k.timestamp()
+	if r.ParentRunID != "" {
+		var depth int
+		var parentRank EgressRank
+		err := tx.QueryRowContext(ctx, `WITH RECURSIVE ancestors(id,parent,rank,depth) AS (
 			 SELECT id,parent_run_id,taint_egress_rank,1 FROM v2_runs WHERE id=? AND matter_id=? AND state='running'
 			 UNION ALL SELECT r.id,r.parent_run_id,r.taint_egress_rank,a.depth+1 FROM ancestors a JOIN v2_runs r ON r.id=a.parent)
 			 SELECT coalesce(max(depth),0),coalesce(max(rank),0) FROM ancestors`, r.ParentRunID, r.MatterID).Scan(&depth, &parentRank)
-			if err != nil {
-				return err
-			}
-			if depth == 0 || depth >= 4 {
-				return ErrTransition
-			}
-			r.TaintEgressRank = max(r.TaintEgressRank, parentRank)
-		}
-		err := changed(tx.ExecContext(ctx, `INSERT INTO v2_runs
-		 (id,matter_id,parent_run_id,strategy,taint_egress_rank,experiment_id,treatment_arm,seed,epoch_idx,created_at,updated_at)
-		 SELECT ?,id,nullif(?,''),?,?,nullif(?,''),nullif(?,''),?,?,?,? FROM matters
-		 WHERE id=? AND state='open' AND max_egress_rank>=?`,
-			r.ID, r.ParentRunID, r.Strategy, r.TaintEgressRank, r.ExperimentID, r.TreatmentArm, r.Seed, r.EpochIdx, now, now, r.MatterID, r.TaintEgressRank))
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO run_input_spaces(run_id,space_id)
-		 SELECT ?,space_id FROM matters WHERE id=? UNION SELECT ?,space_id FROM run_input_spaces WHERE run_id=?`, r.ID, r.MatterID, r.ID, r.ParentRunID)
+		if depth == 0 || depth >= 4 {
+			return ErrTransition
+		}
+		r.TaintEgressRank = max(r.TaintEgressRank, parentRank)
+	}
+	err := changed(tx.ExecContext(ctx, `INSERT INTO v2_runs
+		 (id,matter_id,parent_run_id,strategy,taint_egress_rank,experiment_id,treatment_arm,seed,epoch_idx,created_at,updated_at)
+		 SELECT ?,id,nullif(?,''),?,?,nullif(?,''),nullif(?,''),?,?,?,? FROM matters
+		 WHERE id=? AND state='open' AND max_egress_rank>=?`,
+		r.ID, r.ParentRunID, r.Strategy, r.TaintEgressRank, r.ExperimentID, r.TreatmentArm, r.Seed, r.EpochIdx, now, now, r.MatterID, r.TaintEgressRank))
+	if err != nil {
 		return err
-	})
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO run_input_spaces(run_id,space_id)
+		 SELECT ?,space_id FROM matters WHERE id=? UNION SELECT ?,space_id FROM run_input_spaces WHERE run_id=?`, r.ID, r.MatterID, r.ID, r.ParentRunID)
+	return err
 }
 
 // RunSnapshot carries the committed strategy checkpoint and numeric taint floor.
@@ -120,7 +137,8 @@ func (k *Kernel) FinishRun(ctx context.Context, id, outcome string) error {
 	}
 	return k.submit(ctx, func(tx *sql.Tx) error {
 		return changed(tx.ExecContext(ctx, `UPDATE v2_runs SET state=?,updated_at=? WHERE id=? AND state='running'
-		 AND NOT EXISTS(SELECT 1 FROM steps WHERE run_id=v2_runs.id AND status IN ('pending','leased','running'))
+		 AND NOT EXISTS(SELECT 1 FROM strategy_runs WHERE run=v2_runs.id)
+ AND NOT EXISTS(SELECT 1 FROM steps WHERE run_id=v2_runs.id AND status IN ('pending','leased','running'))
 		 AND NOT EXISTS(SELECT 1 FROM v2_runs child WHERE child.parent_run_id=v2_runs.id AND child.state NOT IN ('succeeded','failed','canceled'))`, outcome, k.timestamp(), id))
 	})
 }
