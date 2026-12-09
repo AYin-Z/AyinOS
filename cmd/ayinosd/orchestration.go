@@ -357,6 +357,14 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 		}
 		return map[string]any{"run_ids": result.RunIDs}, err
 	case "attach", "handoff":
+		// Pi has no resumable worktree or interactive handoff protocol.
+		var snapshot struct{ Config axis.SingleAgentConfig }
+		if err := json.Unmarshal(run.StateBlob, &snapshot); err != nil {
+			return nil, err
+		}
+		if snapshot.Config.AdapterKind == "pi" {
+			return nil, axis.ErrTransition
+		}
 		var q takeoverInput
 		if body(r, &q) != nil || q.Summary == "" || q.Epoch < 1 {
 			return nil, badRequest
@@ -391,6 +399,15 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 }
 
 func (a *application) stopLease(ctx context.Context, l axis.Lease) error {
+	if h, ok := a.piSteps.Load(l.ID); ok {
+		life := h.(piLifetime)
+		life.cancel()
+		select {
+		case <-life.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if l.Kind == "subprocess" {
 		if err := a.sandbox.RevokeAndTerminate(l.StepID); err != nil {
 			return err
@@ -465,11 +482,13 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 	if c.scope != nil && !c.scope.OwnerCockpit() && (q.MatterID != c.scope.MatterID && !adopt || adopt && q.MatterID == c.scope.MatterID) {
 		return nil, axis.ErrAccessDenied
 	}
-	live := !adopt && a.providers.deepseekKey != "" && a.offlineHarness == "" && q.Strategy == "single_agent" && !q.Plan.Single.RequireGate && (q.Plan.Single.AdapterKind == "" || q.Plan.Single.AdapterKind == "in_process") && (q.Plan.Single.Model == "" || q.Plan.Single.Model == deepSeekRoute)
+	live := !adopt && a.providers.deepseekKey != "" && a.offlineHarness == "" && q.Strategy == "single_agent" && !q.Plan.Single.RequireGate && (q.Plan.Single.AdapterKind == "" || q.Plan.Single.AdapterKind == "in_process" || a.piBin != "" && q.Plan.Single.AdapterKind == "pi") && (q.Plan.Single.Model == "" || q.Plan.Single.Model == deepSeekRoute)
 	rank := axis.T2Shareable
 	if live {
 		rank = axis.T0TrustedAPI
 		q.Plan.Single.Model = deepSeekRoute
+		q.Plan.Single.AdapterKind = a.chatAdapterKind()
+		q.Plan.Single.ReadOnly = true
 	}
 	if adopt && a.kernel.Profile() != axis.ProfileDemo {
 		rank = axis.T0LocalOnly

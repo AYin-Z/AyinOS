@@ -252,7 +252,10 @@ END;
 -- has been settled. Active runs always retain the strategy input ceiling.
 DROP TRIGGER IF EXISTS strategy_taint_ceiling;
 CREATE TRIGGER strategy_taint_ceiling BEFORE UPDATE OF taint_egress_rank ON v2_runs
- WHEN NOT (old.state='failed' AND new.state='failed' AND new.taint_egress_rank=3) AND new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
+ WHEN NOT (new.taint_egress_rank=3 AND old.state=new.state AND (old.state='failed' OR
+ (old.state='waiting_children' AND json_extract(old.state_blob,'$.chat_failed')=1 AND EXISTS
+ (SELECT 1 FROM steps s JOIN leases l ON l.step_id=s.id
+  WHERE s.run_id=old.id AND s.id=json_extract(old.state_blob,'$.step_id') AND s.adapter_kind='pi' AND s.status='failed' AND l.state='released')))) AND new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
  BEGIN SELECT RAISE(ABORT,'run egress ceiling exceeded'); END;
 `
 

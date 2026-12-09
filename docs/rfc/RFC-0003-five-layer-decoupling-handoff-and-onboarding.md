@@ -173,3 +173,9 @@ S1 启动前，调度器逐挂载核对来源空间/版本及其最高 `egress_r
 | **`v0.2.x`（4C & Eval）** | 生产禁用 `SentinelMiddleware`/`MCPMiddleware` 挂接 `adapters/eval/`（Cassette 录放 + Chaos 注入）；U06 前仅用总蓝图 §4.1 的有界微型离线夹具。U06 通过并核验挂载后方可用 rootless Podman 跑大盘基准 |
 | **`v0.25 / S1`** | `strata` Qdrant/KG 召回接入 `MCP Gateway`；post-v0.2 懒加载外部 Agent 记忆采集 Skill 经 MCP `strata.ingest` 接入 |
 | **`v0.3+`** | Tier S2 自动化外部仓库纳新管线、**Tier S2-VM 微虚拟机沙箱（网安样本与动态逆向）**、横向 A2A 实接（Hermes / ARTEX）、`external_group` 外派硬隔离 Envoy、跨机 `ayin-node` |
+
+## v0.3-alpha 步骤契约
+
+`--pi-bin` 在 prod / eval 启用 Pi 0.73。Axis 的 `pi` 步骤由对话协调器持有租约，Vessel 在独立 PID、挂载和网络命名空间内运行 CLI。私有回环经单步套接字接入宿主的短时 HTTP 代理。同一令牌约束 MCP 和模型请求，代理逐轮读取 Axis 污点与授权代次。Pi 当前不支持接管。
+
+主人空间内的 `blackboard.write(kind, summary)` 与 `axis.spawn_run(repository, task)` 使用原始人类写授权、生产 Run 身份和实时租约。每步最多创建一个 Codex 子任务。父检查点、子等待门与 L2 摘要绑定在同一个 Axis 事务。父步骤先结束时等待子 Run，拒绝、失败和取消均传回父策略。飞书另行持久化送达意图和回执，Cockpit 可以处理同一待决事项。

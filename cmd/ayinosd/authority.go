@@ -45,7 +45,7 @@ func (f *sandboxFence) promote(ctx context.Context, run string, rank axis.Egress
 func (a *application) withRunRank(ctx context.Context, id string, visit func(vessel.EgressRank) error) error {
 	return a.kernel.WithGrantEpoch(ctx, func(epoch int64) error {
 		run, err := a.kernel.GetRun(ctx, id)
-		if j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt); ok && err == nil && run.ID == j.run && run.State == "failed" && run.TaintEgressRank == axis.T0LocalOnly {
+		if j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt); ok && err == nil && run.ID == j.run && (run.State == "failed" || run.State == "waiting_children") && run.TaintEgressRank == axis.T0LocalOnly {
 			return errLocalChat
 		}
 		if err != nil || run.State != "running" {
@@ -76,6 +76,9 @@ func (a *application) withRunRank(ctx context.Context, id string, visit func(ves
 			})
 		}
 		if evidence, ok := ctx.Value(chatEvidenceKey{}).(*chatEvidence); ok {
+			if evidence.localOnly.Load() {
+				return errLocalChat
+			}
 			return a.tokens.WithScopeAtEpoch(ctx, evidence.token, epoch, func(scope vessel.TokenScope) error {
 				return evidence.deliver(ctx, a, scope.DestClearance, send)
 			})
@@ -186,7 +189,11 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 				return vessel.ToolResult{}, err
 			}
 			if found {
+				if j.evidence != nil {
+					j.evidence.localOnly.Store(true)
+				}
 				err = a.kernel.QuarantineLiveChat(ctx, j.run, j.ID, j.lease, j.grant)
+
 				if err != nil {
 					return vessel.ToolResult{}, err
 				}

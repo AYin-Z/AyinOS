@@ -16,6 +16,7 @@ import (
 
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -106,6 +107,7 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 type chatAttempt struct {
+	inbound       *feishu.InboundMessage
 	externalGroup bool
 	evidence      *chatEvidence
 	axis.DispatchStep
@@ -126,7 +128,7 @@ func chatDispatch(cmds []axis.CommittedCommand) (axis.DispatchStep, string, erro
 	return axis.DispatchStep{}, "", axis.ErrTransition
 }
 
-func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, stepID, spaceID string, rank axis.EgressRank, envoyID, prompt string, onDelta func(string)) (string, int, error) {
+func (a *application) runEnvoyChat(ctx context.Context, matterID, runID, stepID, spaceID string, rank axis.EgressRank, envoyID, prompt string, onDelta func(string)) (string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	p, prompt, err := a.chatPersona(envoyID, prompt)
@@ -137,7 +139,7 @@ func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, step
 		return "", 0, axis.ErrAccessDenied
 	}
 	j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt)
-	if !ok || j.ID != stepID || j.Model != deepSeekRoute || j.AdapterKind != "in_process" || rank > j.DestClearance || j.run != runID || j.matter != matterID || j.space != spaceID {
+	if !ok || j.ID != stepID || j.Model != deepSeekRoute || j.AdapterKind != a.chatAdapterKind() || rank > j.DestClearance || j.run != runID || j.matter != matterID || j.space != spaceID {
 		return "", 0, axis.ErrAccessDenied
 	}
 	inScope := slices.ContainsFunc(p.IAM.Spaces, func(pattern string) bool { ok, _ := path.Match(pattern, spaceID); return ok })
@@ -158,12 +160,18 @@ func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, step
 	}
 	messages = append(messages, chatMessage{"user", prompt})
 	defs := a.readTools()
+	if a.piBin != "" {
+		defs = a.envoyTools()
+	}
 	allowed := map[string]struct{}{}
 	names := map[string]string{}
 	schemas := []any{}
 	for _, name := range p.IAM.Tools {
 		def, ok := defs[name]
 		if !ok || j.externalGroup && name != "strata.search" || name == "ops.read.health" && (spaceID != "owner:personal" || j.grant.Actor != axis.AuthenticatedIdentity("owner", "human")) {
+			continue
+		}
+		if (name == "axis.spawn_run" || name == "blackboard.write") && (j.externalGroup || j.grant.Actor != axis.AuthenticatedIdentity("owner", "human")) {
 			continue
 		}
 		wire := strings.ReplaceAll(name, ".", "_")
@@ -182,6 +190,12 @@ func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, step
 	}
 	j.evidence.token = token.JTI
 	ctx = context.WithValue(ctx, chatEvidenceKey{}, j.evidence)
+	if a.piBin != "" {
+		return a.runPiEnvoy(ctx, j, p, messages, token, onDelta)
+	}
+	return a.runLiveDeepSeek(ctx, runID, rank, messages, schemas, names, token, onDelta)
+}
+func (a *application) runLiveDeepSeek(ctx context.Context, runID string, rank axis.EgressRank, messages, schemas []any, names map[string]string, token vessel.ScopedToken, onDelta func(string)) (string, int, error) {
 	var accumulated strings.Builder
 	total := 0
 	for turn := 0; turn < 6; turn++ {
@@ -239,9 +253,10 @@ var errLocalChat = errors.New(feishu.ClearanceNotice)
 
 type chatEvidenceKey struct{}
 type chatEvidence struct {
-	mu    sync.Mutex
-	token string
-	refs  []strata.VersionRef
+	localOnly atomic.Bool
+	mu        sync.Mutex
+	token     string
+	refs      []strata.VersionRef
 }
 
 func (e *chatEvidence) deliver(ctx context.Context, a *application, cap vessel.EgressRank, send func() error) error {
@@ -389,6 +404,17 @@ func chatSummary(s string) string {
 
 func (a *application) executeChat(ctx context.Context, j chatAttempt, cardDelta func(string)) (string, error) {
 	start := time.Now()
+	if j.AdapterKind == "pi" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		h := piLifetime{cancel: cancel, done: make(chan struct{})}
+		if _, loaded := a.piSteps.LoadOrStore(j.lease, h); loaded {
+			return "", axis.ErrTransition
+		}
+		defer a.piSteps.Delete(j.lease)
+		defer close(h.done)
+	}
 	if err := a.kernel.ActivateLease(ctx, j.lease, nil, nil); err != nil {
 		a.failUnstartedChat(ctx, j, start)
 		return "", err
@@ -398,7 +424,7 @@ func (a *application) executeChat(ctx context.Context, j chatAttempt, cardDelta 
 	}
 	ctx = context.WithValue(ctx, chatAttemptKey{}, j)
 	event := web.StreamEvent{WriterEpoch: 1, GrantEpoch: j.grant.Epoch, Type: "step.delta", RunID: j.run, MatterID: j.matter, StepID: j.ID}
-	reply, tokens, err := a.runLiveDeepSeek(ctx, j.matter, j.run, j.ID, j.space, j.rank, j.envoy, j.Goal, func(delta string) {
+	reply, tokens, err := a.runEnvoyChat(ctx, j.matter, j.run, j.ID, j.space, j.rank, j.envoy, j.Goal, func(delta string) {
 		event.WithActive = func(ctx context.Context, send func() error) error {
 			return j.evidence.deliver(ctx, a, vessel.EgressRank(j.rank), send)
 		}
@@ -450,6 +476,13 @@ func (a *application) publishChatOutcome(ctx context.Context, j chatAttempt, sta
 	signals, _ := json.Marshal(map[string]any{"first_pass": state == "succeeded", "error": state == "failed", "latency_ms": time.Since(start).Milliseconds(), "token_estimate": tokens})
 	if e := a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "chat-" + j.lease, RunID: j.run, StepID: j.ID, ContextBucket: j.space, ModelRoute: deepSeekRoute, ProxySignalsJSON: signals, RecordedAt: a.kernel.DomainClock().Now()}); e != nil {
 		log.Print("failed to record live chat telemetry")
+	}
+	if j.AdapterKind == "pi" {
+		snapshot, err := a.kernel.GetRun(ctx, j.run)
+		if err != nil {
+			return
+		}
+		state = snapshot.State
 	}
 	a.stream.Publish(web.StreamEvent{WriterEpoch: 1, GrantEpoch: j.grant.Epoch, Type: "dag.node_state", RunID: j.run, MatterID: j.matter, StepID: j.ID, State: state})
 }

@@ -31,7 +31,11 @@ type providerSentinel interface {
 }
 
 type application struct {
+	piBin                string
+	deepSeekEndpoint     string
 	localModelEndpoint   string
+	piSlots              chan struct{}
+	piSteps              sync.Map // lease ID -> piLifetime
 	providers            providerConfig
 	previewDomain        string
 	lifetime             context.Context
@@ -163,7 +167,7 @@ func start(c config) (_ *application, err error) {
 	if c.offlineHarness != "" && (c.profile != axis.ProfileEval || !filepath.IsAbs(c.offlineHarness) || filepath.Clean(c.offlineHarness) != c.offlineHarness) {
 		return nil, errors.New("offline S1 fixture requires eval profile and absolute executable path")
 	}
-	a := &application{control: make(controlLock, 1), offlineHarness: c.offlineHarness, registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
+	a := &application{piSlots: make(chan struct{}, 1), piBin: c.piBin, deepSeekEndpoint: policy.Manifest().Providers[deepSeekRoute].Endpoint, control: make(controlLock, 1), offlineHarness: c.offlineHarness, registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
 	if local := policy.Manifest().Providers["local-gpu"]; local.Kind == "local_loopback" {
 		a.localModelEndpoint = local.Endpoint
 	}
@@ -283,7 +287,7 @@ func start(c config) (_ *application, err error) {
 		return nil, err
 	}
 	a.tokens = vessel.NewTokenRegistry(a.kernel)
-	a.mcp, err = vessel.NewMCPGateway(a.tokens, a.readTools())
+	a.mcp, err = vessel.NewMCPGateway(a.tokens, a.envoyTools())
 	if err != nil {
 		return nil, err
 	}

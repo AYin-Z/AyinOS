@@ -202,6 +202,10 @@ func (t transition) strategy(name string, p RunPlan, rank EgressRank) (Orchestra
 	return s, nil
 }
 func (t transition) start(in StartRunInput) error {
+	if in.Plan.Single.AdapterKind == "pi" && (!in.LiveChat || in.Strategy != "single_agent" || !in.Plan.Single.ReadOnly || in.Plan.Single.RequireGate) {
+		return ErrAccessDenied
+	}
+
 	var cap EgressRank
 	var available BudgetReservation
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT max_egress_rank,budget_limit_microusd-budget_spent_microusd,token_limit-token_spent FROM matters WHERE id=? AND space_id!='system:legacy'`, in.MatterID).Scan(&cap, &available.MicroUSD, &available.Tokens); err != nil {
@@ -499,7 +503,12 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 	if err != nil {
 		return err
 	}
+	storedRank := r.TaintEgressRank
 	switch e.Kind {
+	case envoySpawn:
+		if !internal || phase != "running" {
+			return ErrAccessDenied
+		}
 	case StepCompleted, StepFailed:
 		if phase != "running" {
 			return ErrTransition
@@ -591,7 +600,14 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 	if err = json.Unmarshal([]byte(plan), &p); err != nil {
 		return err
 	}
-	view, err := t.readView(&r, p, seq)
+	var view StrategyReadView
+	// Quarantine may exceed a Matter ceiling. Finishing its existing join
+	// consumes only child outcomes and never assembles another dispatch.
+	if internal && phase == "waiting_children" && storedRank == T0LocalOnly && p.Single.AdapterKind == "pi" && (e.Kind == ChildCompleted || e.Kind == ChildFailed || e.Kind == JoinResolved) {
+		view = StrategyReadView{Clock: snapshotClock{t.k.clock.Now()}, CheckpointSeq: seq}
+	} else {
+		view, err = t.readView(&r, p, seq)
+	}
 	if err != nil {
 		return err
 	}
@@ -658,7 +674,7 @@ func (t transition) commit(r RunInput, view StrategyReadView, seq int64, blob js
 		return nil
 	}
 	kind := ChildCompleted
-	if status.Outcome == "failed" {
+	if status.Outcome == "failed" || status.Outcome == "canceled" {
 		kind = ChildFailed
 	}
 	*t.notices = append(*t.notices, childNotice{r.ParentRunID, StrategyEvent{Kind: kind, SourceID: r.ID}})
@@ -730,7 +746,8 @@ func (t transition) apply(r RunInput, view StrategyReadView, c *Command) (string
 			}
 		}
 		kind := "subprocess"
-		if a.AdapterKind == "in_process" {
+		// Live chats have a coordinator-owned lease. Pi owns a private, parent-bound PID namespace.
+		if a.AdapterKind == "in_process" || a.AdapterKind == "pi" {
 			kind = "in_process"
 		}
 		lease, err := t.k.reserveLeaseTx(t.ctx, t.tx, a.ID, kind, 30*time.Second)

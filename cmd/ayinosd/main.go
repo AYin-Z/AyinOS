@@ -27,7 +27,7 @@ type config struct {
 	domainClock                                                    axis.DomainClock
 	feishuEnv, evolutionLogDir                                     string
 	feishuConfig                                                   *feishu.Config
-	offlineHarness                                                 string
+	piBin, offlineHarness                                          string
 	repositoryFile                                                 string
 	profile                                                        axis.InstanceProfile
 	sandboxOptions                                                 vessel.S1SandboxOptions
@@ -43,6 +43,7 @@ func parseArgs(args []string) (config, error) {
 	flags.StringVar(&c.dir, "data-dir", "/srv/data/ayinos", "existing instance data directory")
 	flags.StringVar(&c.registryDir, "registry-dir", "", "Envoy, IAM and skill registry directory (default ./registry or <data-dir>/registry)")
 	flags.StringVar(&c.offlineHarness, "offline-s1-harness", "", "eval-only fixture executable inside S1 for committed harness commands")
+	flags.StringVar(&c.piBin, "pi-bin", "", "Pi Envoy executable (prod or eval)")
 	flags.StringVar(&c.repositoryFile, "adopt-repositories", "", "host-owned JSON map keyed by canonical worktree root, requiring canonical absolute git_dir, source_space_id and min_egress_rank")
 	flags.StringVar(&c.sandboxOptions.CgroupRoot, "cgroup-root", "", "lease cgroup v2 root (default: discover systemd delegation, then "+vessel.DefaultCgroupRoot+")")
 	flags.StringVar(&c.policy, "egress-policy", "", "Ring-0 policy path")
@@ -130,6 +131,30 @@ func validDomain(s string) bool {
 	return true
 }
 func (c *config) validateLive() error {
+	if c.piBin != "" {
+		if c.profile == axis.ProfileDemo || c.profile == axis.ProfilePrivateBench {
+			return errors.New("Pi unavailable in offline profile")
+		}
+		p, err := filepath.Abs(c.piBin)
+		if err != nil {
+			return err
+		}
+		p, err = filepath.EvalSymlinks(p)
+		if err != nil {
+			return err
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+			return errors.New("pi-bin requires an executable regular file")
+		}
+		if err := syscall.Access(p, 1); err != nil {
+			return err
+		}
+		c.piBin = p
+	}
 	if c.providersEnv != "" && (c.profile == axis.ProfileDemo || c.profile == axis.ProfilePrivateBench) {
 		return errors.New("live providers unavailable in offline profile")
 	}

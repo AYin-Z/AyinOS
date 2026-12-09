@@ -3,6 +3,9 @@ Description=AyinOS daemon
 
 [Service]
 ExecStart=/home/ayin/.local/bin/ayinosd --data-dir /srv/data/ayinos --registry-dir /home/ayin/Current_Works/AyinOS/registry --listen 127.0.0.1:8780 --preview-listen 127.0.0.1:8781
+# For live Pi conversations and owner-approved S1 tasks, append to ExecStart:
+# --pi-bin /home/ayin/.local/bin/pi --adopt-repositories /srv/data/ayinos/adopt-repositories.json
+# Configure --providers-env with the private provider file.
 # To enable Feishu, append to ExecStart: --feishu-env /srv/data/ayinos/secrets/feishu-test.env
 Delegate=yes
 DelegateSubgroup=daemon

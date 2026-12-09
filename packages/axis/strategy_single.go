@@ -36,6 +36,7 @@ type singleState struct {
 	Child                string            `json:"child"`
 	Outcome              string            `json:"outcome"`
 	Turn                 int               `json:"turn"`
+	ChatFailed           bool              `json:"chat_failed,omitempty"`
 	AwaitingVerification bool              `json:"awaiting_verification"`
 	Config               SingleAgentConfig `json:"config"`
 	Plan                 RunPlan           `json:"plan"`
@@ -103,15 +104,44 @@ func (SingleAgentStrategy) OnEvent(_ StrategyReadView, blob json.RawMessage, e S
 	switch e.Kind {
 	case HumanOverride:
 		return checkpoint(s)
+	case envoySpawn:
+		if s.Config.AdapterKind != "pi" || s.Child != "" || s.StepID != e.SourceID {
+			return nil, nil, ErrTransition
+		}
+		var child SpawnRun
+		if err := json.Unmarshal(e.Payload, &child); err != nil {
+			return nil, nil, err
+		}
+		s.Child = child.ID
+		return checkpoint(s, command("SpawnRun", child))
+	case JoinResolved:
+		if s.Config.AdapterKind != "pi" || s.Child == "" || e.SourceID != s.StepID+"/children" {
+			return nil, nil, ErrTransition
+		}
+		var joined JoinResult
+		if err := json.Unmarshal(e.Payload, &joined); err != nil {
+			return nil, nil, err
+		}
+		s.Outcome = "failed"
+		if joined.Met && !s.ChatFailed {
+			s.Outcome = "succeeded"
+		}
 	case ChildCompleted, ChildFailed:
 		if s.Child == "" || s.Child != e.SourceID {
 			return nil, nil, ErrTransition
+		}
+		if s.Config.AdapterKind == "pi" {
+			return checkpoint(s)
 		}
 		s.Outcome = "succeeded"
 		if e.Kind == ChildFailed {
 			s.Outcome = "failed"
 		}
 	case StepFailed, StepCompleted:
+		if s.Config.AdapterKind == "pi" && s.StepID == e.SourceID && s.Child != "" {
+			s.ChatFailed = e.Kind == StepFailed
+			return checkpoint(s, command("JoinRuns", JoinRuns{ID: s.StepID + "/children", Mode: "all", RunIDs: []string{s.Child}}))
+		}
 		if s.StepID != e.SourceID || s.Child != "" {
 			return nil, nil, ErrTransition
 		}

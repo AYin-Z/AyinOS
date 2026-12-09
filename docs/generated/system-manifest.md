@@ -32,9 +32,9 @@ Default policy `fail_closed_deny`. Blocked hosts `memos.memtensor.cn`, `relay.*`
 
 | Envoy | Default route | Surface cap | Max egress rank | Allowed MCP tools | Default spaces |
 | --- | --- | --- | --- | --- | --- |
-| architect | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle | owner:personal, project:*, research:* |
-| project-manager | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch | owner:personal, project:*, research:* |
-| secretary | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, strata.ingest | owner:personal, project:*, research:* |
+| architect | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, blackboard.write, axis.spawn_run, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle | owner:personal, project:*, research:* |
+| project-manager | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, blackboard.write, axis.spawn_run, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch | owner:personal, project:*, research:* |
+| secretary | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, blackboard.write, axis.spawn_run, ops.read.health, strata.ingest | owner:personal, project:*, research:* |
 | teacher | local | T0_TRUSTED_API | 2 | — | owner:personal, project:*, research:* |
 
 ## Declarative Skills
@@ -84,4 +84,4 @@ Default policy `fail_closed_deny`. Blocked hosts `memos.memtensor.cn`, `relay.*`
 | Delegate | yes |
 | DelegateSubgroup | daemon |
 
-Registry and workspace source digest (SHA-256) `2e657988f011c2746485cf2498dbb661c19c160a8ce20a9067ebfcc3104427f3`.
+Registry and workspace source digest (SHA-256) `bfa31190ac318fda58b3e2c6526f9e8d25bd24f547f354261e0a3ae551957e99`.

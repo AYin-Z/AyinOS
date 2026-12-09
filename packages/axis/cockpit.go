@@ -428,7 +428,7 @@ func (k *Kernel) QuarantineLiveChat(ctx context.Context, run, step, lease string
 		if err := t.event(run, StrategyEvent{Kind: StepFailed, SourceID: step}, false); err != nil {
 			return err
 		}
-		if err := changed(t.tx.ExecContext(ctx, "UPDATE v2_runs SET taint_egress_rank=3 WHERE id=? AND state='failed'", run)); err != nil {
+		if err := changed(t.tx.ExecContext(ctx, "UPDATE v2_runs SET taint_egress_rank=3 WHERE id=? AND state IN ('failed','waiting_children')", run)); err != nil {
 			return err
 		}
 		if k.beforePromotion != nil {

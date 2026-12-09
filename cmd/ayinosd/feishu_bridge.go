@@ -124,6 +124,7 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	input := axis.StartRunInput{RunInput: axis.RunInput{ID: run, MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: rank}, Plan: axis.RunPlan{Goal: msg.Text, Single: axis.SingleAgentConfig{ReadOnly: true, DestClearance: &rank}}}
 	if a.providers.deepseekKey != "" {
 		input.LiveChat = true
+		input.Plan.Single.AdapterKind = a.chatAdapterKind()
 		input.Plan.Single.Model = deepSeekRoute
 	}
 	input.ContextBucket = m.SpaceID
@@ -180,7 +181,7 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		if !ok {
 			return axis.ErrAccessDenied
 		}
-		chat = &chatAttempt{evidence: &chatEvidence{}, DispatchStep: step, lease: lease, run: run, matter: m.ID, space: m.SpaceID, rank: rank, grant: grant, externalGroup: f.config.SurfaceMode == "project_group"}
+		chat = &chatAttempt{inbound: &msg, evidence: &chatEvidence{}, DispatchStep: step, lease: lease, run: run, matter: m.ID, space: m.SpaceID, rank: rank, grant: grant, externalGroup: f.config.SurfaceMode == "project_group"}
 	}
 	if !msg.ReplyReserved {
 		if chat != nil {
@@ -728,6 +729,9 @@ func (c *attachedCard) scan(row interface{ Scan(...any) error }) error {
 // Only rows present at startup have lost their live stream owner. Poll those
 // attachments until a decision is ready, including gates registered later.
 func (f *liveFeishu) resumeCards(ctx context.Context) error {
+	if err := f.recoverPiNotifications(ctx); err != nil {
+		return err
+	}
 	rows, err := f.app.cockpitDB.QueryContext(ctx, selectAttachedCard+` WHERE tenant=? AND app=? AND state IS NOT 'abandoned' AND
  ((chat=? AND (state='streaming' OR command_stage=1 OR message IS NULL)) OR (coalesce(card_id,'')='' AND state IS NOT 'finalized' AND (chat IS NULL OR chat=?)))`, f.config.TenantKey, f.config.AppID, f.config.ChatID, f.config.ChatID)
 	if err != nil {
@@ -1063,4 +1067,91 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done b
 		return err
 	})
 	return done, err
+}
+
+// A spawned run needs its own IM binding. Reserve a status-only reply, persist
+// the entity and message receipts, then use normal L2 finalization and callbacks.
+func (f *liveFeishu) notifyPiChild(ctx context.Context, msg feishu.InboundMessage, j chatAttempt, item axis.GateApproval) error {
+	if f.config.SurfaceMode == "project_group" || f.subject(msg.SenderOpenID) != "owner" || msg.App != f.config.AppID || msg.ChatID != f.config.ChatID || msg.Tenant != f.config.TenantKey || msg.SpaceID != j.space {
+		return axis.ErrAccessDenied
+	}
+	db := f.app.cockpitDB
+	var card attachedCard
+	find := func() error {
+		return card.scan(db.QueryRowContext(ctx, selectAttachedCard+" WHERE tenant=? AND app=? AND run=? AND step=?", msg.Tenant, msg.App, item.Run, item.StepID))
+	}
+	if err := find(); errors.Is(err, sql.ErrNoRows) {
+		var id int64
+		claim := func(ctx context.Context) error {
+			return db.QueryRowContext(ctx, `INSERT INTO card_runs(tenant,app,run,step,epoch,chat,actor,space,rank,inbound,thread,needs_disable,state,pending_op,command_stage)
+ SELECT ?,?,?,?,?,?,?,?,?,?,?,0,'streaming','pi_create',1 WHERE NOT EXISTS(SELECT 1 FROM card_runs WHERE run=? AND step=?) RETURNING rowid`, msg.Tenant, msg.App, item.Run, item.StepID, j.grant.Epoch, msg.ChatID, msg.SenderOpenID, j.space, j.rank, msg.MessageID, msg.ThreadKey, item.Run, item.StepID).Scan(&id)
+		}
+		err = f.bridge.AttachReplacement(ctx, msg, claim, func(ctx context.Context, entity, mid string, seq int, _ feishu.CardUpdate, _ string) error {
+			if mid == "" {
+				_, e := db.ExecContext(ctx, "UPDATE card_runs SET card_id=?,sequence=?,pending_op=NULL WHERE rowid=?", entity, seq, id)
+				return e
+			}
+			if _, e := db.ExecContext(ctx, "UPDATE card_runs SET message=? WHERE rowid=? AND card_id=?", mid, id, entity); e != nil {
+				return e
+			}
+			return f.inbox.TrackReactionTarget(ctx, msg.App, mid, feishu.ThreadAddress{Tenant: msg.Tenant, Chat: msg.ChatID, Key: msg.ThreadKey})
+		})
+		if err != nil {
+			return err
+		}
+		if err = find(); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if card.card == "" {
+		return errors.New("approval card awaits entity receipt")
+	}
+	_, err := f.reconcileCard(ctx, &card)
+	return err
+}
+
+// Reconcile the two stores after a restart. A claimed create without a
+// CardKit entity ID has an unknown external result and must never be resent.
+func (f *liveFeishu) recoverPiNotifications(ctx context.Context) error {
+	cfg := f.config
+	if cfg.SurfaceMode == "project_group" {
+		return nil
+	}
+	db := f.app.cockpitDB
+	if _, err := db.ExecContext(ctx, "UPDATE card_runs SET state='abandoned' WHERE tenant=? AND app=? AND pending_op='pi_create' AND card_id IS NULL", cfg.TenantKey, cfg.AppID); err != nil {
+		return err
+	}
+	pending, err := f.app.kernel.PendingGateApprovals(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, item := range pending {
+		child, err := f.app.kernel.GetRun(ctx, item.Run)
+		if err != nil {
+			return err
+		}
+		if child.ParentRunID == "" {
+			continue
+		}
+		var msg feishu.InboundMessage
+		var j chatAttempt
+		err = db.QueryRowContext(ctx, `SELECT tenant,app,chat,inbound,thread,actor,space,rank,epoch FROM pi_gate_origins WHERE parent=? AND tenant=? AND app=? AND chat=? AND NOT EXISTS(SELECT 1 FROM card_runs WHERE run=?)`, child.ParentRunID, cfg.TenantKey, cfg.AppID, cfg.ChatID, item.Run).Scan(&msg.Tenant, &msg.App, &msg.ChatID, &msg.MessageID, &msg.ThreadKey, &msg.SenderOpenID, &msg.SpaceID, &j.rank, &j.grant.Epoch)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		j.space = msg.SpaceID
+		f.app.serving.Go(func() {
+			frame, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := f.notifyPiChild(frame, msg, j, item); err != nil {
+				log.Print("Feishu child approval remains available in Cockpit")
+			}
+		})
+	}
+	return nil
 }

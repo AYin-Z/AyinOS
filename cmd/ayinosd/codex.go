@@ -164,6 +164,7 @@ func (f *liveFeishu) codexCommand(ctx context.Context, msg feishu.InboundMessage
 // Only consume the checkpoint committed by this successful L2 transition.
 // Replayed Feishu callbacks and concurrent Cockpit decisions cannot redispatch it.
 func (a *application) launchApproved(ctx context.Context, run axis.RunSnapshot, m axis.Matter, epoch int64, item axis.GateApproval) {
+	defer a.publishParent(ctx, run)
 	post, err := a.kernel.StrategyCommands(ctx, run.ID, run.CheckpointSeq)
 	if err != nil {
 		log.Print("could not read approved checkpoint")
@@ -322,4 +323,16 @@ func (a *application) failApprovedAttempt(ctx context.Context, run, step, lease 
 		return err
 	}
 	return a.sandbox.RetireEmptyCgroup(path)
+}
+
+func (a *application) publishParent(ctx context.Context, child axis.RunSnapshot) {
+	if child.ParentRunID == "" {
+		return
+	}
+	parent, err := a.kernel.GetRun(ctx, child.ParentRunID)
+	if err != nil {
+		log.Print("could not read parent checkpoint")
+		return
+	}
+	a.stream.Publish(web.StreamEvent{Type: "dag.node_state", RunID: parent.ID, MatterID: parent.MatterID, State: parent.State, WriterEpoch: parent.WriterEpoch})
 }

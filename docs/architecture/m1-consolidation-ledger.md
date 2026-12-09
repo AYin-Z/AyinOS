@@ -528,3 +528,5 @@ find ~/.hermes/scripts -maxdepth 1 -type f | wc -l
 ### W1 · Stage A 调用方与迁移范围
 
 飞书普通消息与 Cockpit 对话共用 Sentinel 和只读 MCPGateway。飞书显式 `/codex` 与 Cockpit 的 L2 决定共用 Axis 等待门，批准后复用 Vessel 的子进程 Runner、Bubblewrap 及按租约分配的 cgroup。原宿主状态 MCP、Paseo 和带外运维按原登记独立运行。新入口的验收覆盖网络命名空间、隔离工作树、来源撤权与重复决定。
+
+W1 Pi 批次收纳飞书与 Cockpit 对话的步骤装配及工具声明。外部 Pi 保持独立，通过 JSONL、显式扩展和私有步骤目录对接。子任务复用既有 Codex S1、Axis 审批及宿主仓库登记。未配置 Pi 的入口继续使用 Stage A 的直接调用。

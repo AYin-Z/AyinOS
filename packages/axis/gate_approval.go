@@ -47,28 +47,30 @@ UPDATE blackboard_entries SET summary='' WHERE kind='gate_receipt' AND summary!=
 }
 
 func (k *Kernel) RegisterGateApproval(ctx context.Context, a GateApproval) error {
+	return k.submit(ctx, func(tx *sql.Tx) error { return k.registerGateApprovalTx(ctx, tx, a) })
+}
+func (k *Kernel) registerGateApprovalTx(ctx context.Context, tx *sql.Tx, a GateApproval) error {
 	if a.StepID == "" || a.ExpectedWriterEpoch < 1 || a.Level != "L2" || !validDigest(a.Digest) || a.ID == "" || a.Host == "" || a.Path == "" || a.Rollback == "" {
 		return ErrTransition
 	}
-	return k.submit(ctx, func(tx *sql.Tx) error {
-		var repo, goal string
-		if err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(plan,'$.single.repository'),''),coalesce(json_extract(plan,'$.goal'),'') FROM strategy_runs WHERE run=?`, a.Run).Scan(&repo, &goal); err != nil {
-			return err
-		}
-		if repo != "" && (a.Title != goal || a.Path != repo || a.Host != "S1" || a.Rollback != CodexRollback || a.Digest != CodexActionDigest(repo, goal, a.StepID, a.ExpectedWriterEpoch)) {
-			return ErrAccessDenied
-		}
-		if a.Expires.UnixMilli() <= k.clock.Now().UnixMilli() {
-			return ErrTransition
-		}
-		// Older built-in checkpoints predate RequestGate.StepID. Their state blob
-		// contains the same single-agent step ID or blocked DAG node.
-		return changed(tx.ExecContext(ctx, `INSERT INTO l2_approvals(id,run,matter,gate,step,revision,writer_epoch,digest,title,host,path,rollback,expires_ms)
+
+	var repo, goal string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(plan,'$.single.repository'),''),coalesce(json_extract(plan,'$.goal'),'') FROM strategy_runs WHERE run=?`, a.Run).Scan(&repo, &goal); err != nil {
+		return err
+	}
+	if repo != "" && (a.Title != goal || a.Path != repo || a.Host != "S1" || a.Rollback != CodexRollback || a.Digest != CodexActionDigest(repo, goal, a.StepID, a.ExpectedWriterEpoch)) {
+		return ErrAccessDenied
+	}
+	if a.Expires.UnixMilli() <= k.clock.Now().UnixMilli() {
+		return ErrTransition
+	}
+	// Older built-in checkpoints predate RequestGate.StepID. Their state blob
+	// contains the same single-agent step ID or blocked DAG node.
+	return changed(tx.ExecContext(ctx, `INSERT INTO l2_approvals(id,run,matter,gate,step,revision,writer_epoch,digest,title,host,path,rollback,expires_ms)
  SELECT ?,g.run,g.matter,g.gate,g.step,g.revision,g.writer_epoch,?,?,?,?,?,? FROM current_approval_gates g
  WHERE g.run=? AND g.step=? AND g.writer_epoch=? AND NOT EXISTS (SELECT 1 FROM l2_approvals a WHERE a.run=g.run AND a.gate=g.gate
  AND a.revision=g.revision AND a.writer_epoch=g.writer_epoch AND a.decision='' AND a.expires_ms>?)`,
-			a.ID, a.Digest, a.Title, a.Host, a.Path, a.Rollback, a.Expires.UnixMilli(), a.Run, a.StepID, a.ExpectedWriterEpoch, k.clock.Now().UnixMilli()))
-	})
+		a.ID, a.Digest, a.Title, a.Host, a.Path, a.Rollback, a.Expires.UnixMilli(), a.Run, a.StepID, a.ExpectedWriterEpoch, k.clock.Now().UnixMilli()))
 }
 
 func (k *Kernel) PendingGateApprovals(ctx context.Context, run string) ([]GateApproval, error) {

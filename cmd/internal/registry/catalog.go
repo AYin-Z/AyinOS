@@ -46,6 +46,7 @@ type Skill struct {
 	Triggers  []string `json:"triggers"`
 	Floor     *int     `json:"egress_floor"`
 	Body      string   `json:"-"`
+	Source    string   `json:"-"`
 }
 type Catalog struct {
 	Envoys []Envoy          `json:"envoys"`
@@ -195,6 +196,7 @@ func Read(dir string) (Catalog, error) {
 		if !ok || !end || !utf8.Valid(data) || strings.TrimSpace(body) == "" || decodeRegistry(front, &s) != nil || !registryID.MatchString(s.ID) || s.ID != d.Name() || s.Lifecycle == "" || s.Floor == nil || *s.Floor < 0 || *s.Floor > 3 || !validNames(s.Tools, registryID) || !validNames(s.Triggers, registryID) || len(s.Triggers) == 0 {
 			return r, fmt.Errorf("%s: %w", file, invalidRegistry)
 		}
+		s.Source = string(data)
 		s.Body = body
 		r.Skills[s.ID] = s
 	}

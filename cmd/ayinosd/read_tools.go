@@ -13,6 +13,7 @@ import (
 
 	"ayinos/axis"
 	"ayinos/vessel"
+	"ayinos/web"
 )
 
 func (a *application) readTools() map[string]vessel.MCPTool {
@@ -176,4 +177,80 @@ func (a *application) checkToolRun(ctx context.Context, s vessel.TokenScope) err
 		return axis.ErrAccessDenied
 	}
 	return nil
+}
+
+func (a *application) envoyTools() map[string]vessel.MCPTool {
+	tools := a.readTools()
+	tools["blackboard.write"] = vessel.MCPTool{Description: "Write a summary or artifact note to the current matter", InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["summary","artifact"]},"summary":{"type":"string","maxLength":800}},"required":["kind","summary"],"additionalProperties":false}`), Call: a.writePiNote}
+	tools["axis.spawn_run"] = vessel.MCPTool{Description: "Request one L2-gated S1 Codex task for this chat step in a registered repository", InputSchema: json.RawMessage(`{"type":"object","properties":{"repository":{"type":"string"},"task":{"type":"string"}},"required":["repository","task"],"additionalProperties":false}`), Call: a.spawnPiRun}
+	return tools
+}
+
+func piToolAttempt(ctx context.Context, s vessel.TokenScope, text string) (chatAttempt, axis.PiChatAttempt, error) {
+	j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt)
+	q := axis.PiChatAttempt{Run: s.RunID, Step: s.StepID, Lease: s.LeaseID, Matter: s.MatterID, Rank: axis.EgressRank(s.DestClearance)}
+	if !ok || j.AdapterKind != "pi" || j.externalGroup || j.grant.Actor != axis.AuthenticatedIdentity("owner", "human") || j.grant.Epoch != s.GrantEpoch || j.ID != s.StepID || j.run != s.RunID || j.matter != s.MatterID || j.lease != s.LeaseID || s.Subject != "run:"+j.run || s.WriterEpoch != 1 {
+		return j, q, axis.ErrAccessDenied
+	}
+	// Durable notes and task descriptions cannot replay retractable Strata text.
+	j.evidence.mu.Lock()
+	defer j.evidence.mu.Unlock()
+	if len(j.evidence.refs) > 0 && !strings.Contains(j.Goal, text) {
+		return j, q, axis.ErrAccessDenied
+	}
+	return j, q, nil
+}
+func (a *application) writePiNote(ctx context.Context, s vessel.TokenScope, args json.RawMessage) (vessel.ToolResult, error) {
+	var in struct{ Kind, Summary string }
+	if err := toolArgs(args, &in); err != nil {
+		return vessel.ToolResult{}, err
+	}
+	j, q, err := piToolAttempt(ctx, s, in.Summary)
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	ref := surfaceID("pi-note", s.StepID, in.Kind, in.Summary)
+	err = a.kernel.WritePiNote(j.grant.Context(ctx), q, in.Kind, in.Summary, ref)
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	return a.toolJSON(ctx, s, j.space, q.Rank, map[string]string{"ref_id": ref})
+}
+func (a *application) spawnPiRun(ctx context.Context, s vessel.TokenScope, args json.RawMessage) (vessel.ToolResult, error) {
+	var in struct{ Repository, Task string }
+	if err := toolArgs(args, &in); err != nil {
+		return vessel.ToolResult{}, err
+	}
+	j, q, err := piToolAttempt(ctx, s, in.Task)
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	repo, err := a.registeredRepo(in.Repository)
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	if msg := j.inbound; msg != nil {
+		if a.feishu == nil || a.feishu.subject(msg.SenderOpenID) != "owner" {
+			return vessel.ToolResult{}, axis.ErrAccessDenied
+		}
+		_, err = a.cockpitDB.ExecContext(ctx, `INSERT INTO pi_gate_origins VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(parent) DO NOTHING`, j.run, msg.Tenant, msg.App, msg.ChatID, msg.MessageID, msg.ThreadKey, msg.SenderOpenID, j.space, j.rank, j.grant.Epoch)
+		if err != nil {
+			return vessel.ToolResult{}, err
+		}
+	}
+	item, err := a.kernel.SpawnPiChild(j.grant.Context(ctx), q, repo, in.Task)
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	a.stream.Publish(web.StreamEvent{Type: "approval.pending", MatterID: j.matter, RunID: item.Run})
+	a.stream.Publish(web.StreamEvent{Type: "approval.pending", MatterID: j.matter, RunID: j.run})
+	if j.inbound != nil {
+		if a.feishu == nil {
+			return vessel.ToolResult{}, axis.ErrAccessDenied
+		}
+		if err = a.feishu.notifyPiChild(ctx, *j.inbound, j, item); err != nil {
+			return vessel.ToolResult{}, err
+		}
+	}
+	return a.toolJSON(ctx, s, j.space, q.Rank, map[string]string{"run_id": item.Run, "state": "waiting_gate", "approval_id": item.ID})
 }

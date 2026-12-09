@@ -34,6 +34,8 @@ PROTECTED_PATHS = (
     "cmd/ayinosd/rsi.go",
     "cmd/ayinosd/feishu_bridge.go",
     "cmd/ayinosd/live_llm.go",
+    "cmd/ayinosd/pi_envoy.go",
+    "packages/vessel/pi_runner.go",
     "cmd/ayinosd/authority.go",
     "cmd/ayinosd/read_tools.go",
     "cmd/ayinosd/codex.go",

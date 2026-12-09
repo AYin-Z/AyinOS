@@ -13,11 +13,6 @@ func loadRegistry(dir string) (registry.Catalog, error) {
 	if err != nil {
 		return r, err
 	}
-	for _, s := range r.Skills {
-		if s.Lifecycle != "active" {
-			return r, fmt.Errorf("skills/%s/SKILL.md: unsupported lifecycle", s.ID)
-		}
-	}
 	for i := range r.Envoys {
 		e := &r.Envoys[i]
 		cap := e.IAM
@@ -26,6 +21,10 @@ func loadRegistry(dir string) (registry.Catalog, error) {
 			s, ok := r.Skills[id]
 			if !ok {
 				return r, fmt.Errorf("envoys/%s.yaml: unknown skill %s", e.Persona.ID, id)
+			}
+			if s.Lifecycle != "active" {
+				e.Skipped = append(e.Skipped, registry.SkillSkip{ID: id, Reason: "lifecycle_" + s.Lifecycle})
+				continue
 			}
 			for _, tool := range s.Tools {
 				if !slices.Contains(cap.Tools, tool) {

@@ -66,6 +66,7 @@ func (a *application) initCockpit(c config, policy *vessel.EgressPolicy) error {
 	a.closeStores = append(a.closeStores, db.Close)
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,run TEXT NOT NULL,level TEXT NOT NULL CHECK(level IN ('L1','L2')),digest TEXT NOT NULL,title TEXT NOT NULL,host TEXT NOT NULL,path TEXT NOT NULL,rollback TEXT NOT NULL,expires INTEGER NOT NULL,decision TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL DEFAULT '');
  UPDATE approvals SET decision='stale_unbound' WHERE level='L2' AND decision='';
+ CREATE TABLE IF NOT EXISTS pi_gate_origins(parent TEXT PRIMARY KEY,tenant TEXT NOT NULL,app TEXT NOT NULL,chat TEXT NOT NULL,inbound TEXT NOT NULL,thread TEXT NOT NULL,actor TEXT NOT NULL,space TEXT NOT NULL,rank INTEGER NOT NULL,epoch INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS card_runs(tenant TEXT,app TEXT,message TEXT,run TEXT NOT NULL,step TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(tenant,app,message));
  CREATE TABLE IF NOT EXISTS pilot_active(space TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, matter TEXT NOT NULL, contract BLOB NOT NULL, prior BLOB NOT NULL, candidate BLOB NOT NULL, diff TEXT NOT NULL, gate TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS canary_receipts(evolution_id TEXT NOT NULL,signal_id TEXT NOT NULL,breach TEXT NOT NULL,PRIMARY KEY(evolution_id,signal_id));
@@ -342,6 +343,9 @@ func (a *application) decideL2(ctx context.Context, c caller, d axis.GateApprova
 			return nil
 		})
 	})
+	if err == nil && applied != nil && d.Decision == "reject" {
+		a.publishParent(ctx, *applied)
+	}
 	if err == nil && applied != nil && d.Decision == "approve" {
 		a.serving.Go(func() { a.launchApproved(a.lifetime, *applied, matter, grantEpoch, approval) })
 	}

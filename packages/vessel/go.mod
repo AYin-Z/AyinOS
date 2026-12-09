@@ -3,6 +3,7 @@ module ayinos/vessel
 go 1.25.0
 
 require (
+	ayinos/axis v0.0.0
 	ayinos/strata v0.0.0
 	modernc.org/sqlite v1.52.0
 )
@@ -18,5 +19,7 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+replace ayinos/axis => ../axis
 
 replace ayinos/strata => ../strata
