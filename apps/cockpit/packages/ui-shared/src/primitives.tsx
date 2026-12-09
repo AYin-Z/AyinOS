@@ -2,6 +2,8 @@ import { ArrowUpRight, CircleHelp, GitCommitHorizontal, ShieldCheck, X } from "l
 import { useEffect, useId, useRef } from "react";
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
 import { forgeURL } from "./api";
+import { shortID } from "./display";
+import { CopyButton, Markdown } from "./markdown";
 import type { ApprovalItem, BlackboardEntry, ForgeCandidate } from "./models";
 
 type Tone = "neutral" | "success" | "warning" | "danger" | "accent";
@@ -18,14 +20,19 @@ export function Badge({ tone = "neutral", dot, children }: { tone?: Tone; dot?: 
 
 const states: Record<string, [string, Tone]> = {
   running: ["运行中", "accent"], active: ["活跃", "accent"], online: ["在线", "success"],
-  pending: ["待处理", "warning"], waiting_gate: ["等待审批", "warning"], open: ["开放", "success"],
+  pending: ["待处理", "warning"], waiting_gate: ["待审批", "warning"], open: ["开放", "success"],
+  dispatched: ["运行中", "accent"], leased: ["运行中", "accent"], skipped: ["已跳过", "neutral"],
   queued: ["排队中", "neutral"], failed: ["失败", "danger"], offline: ["离线", "danger"],
   canceled: ["已取消", "neutral"], succeeded: ["已完成", "success"], done: ["已完成", "success"],
   closed: ["闭合", "success"], half_open: ["半开", "warning"], tripped: ["已熔断", "danger"],
 };
 
+export function stateDisplay(state?: string): [string, Tone] {
+  return state && Object.hasOwn(states, state) ? states[state] : [state || "状态未知", "neutral"];
+}
+
 export function StateBadge({ state }: { state?: string }) {
-  const [label, tone]: [string, Tone] = state && Object.hasOwn(states, state) ? states[state] : [state || "状态未知", "neutral"];
+  const [label, tone] = stateDisplay(state);
   return <Badge tone={tone} dot>{label}</Badge>;
 }
 
@@ -81,20 +88,31 @@ export function BlackboardFeed({ entries }: { entries: readonly BlackboardEntry[
         const human = entry.kind === "human_override" || entry.kind === "human_worktree_delta";
         return (
           <li key={entry.ref_id} className={human ? "blackboard-human" : ""}>
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={human ? "warning" : "neutral"}>
-                {human ? `Tier-1 · ${entry.kind === "human_override" ? "人工接管" : "工作树变更"}` : entry.kind}
-              </Badge>
-              <span className="mono muted">{entry.ref_id}</span>
+            <div className="blackboard-meta">
+              <Badge tone={human ? "warning" : "neutral"}>{blackboardLabel(entry.kind)}</Badge>
+              <CopyButton className="ref-chip" label="复制黑板引用" text={entry.ref_id}>{shortID(entry.ref_id)}</CopyButton>
             </div>
-            <p className="whitespace-pre-wrap">{entry.summary}</p>
-            {entry.producer_run_id && <span className="mono muted">{entry.producer_run_id}</span>}
-            {entry.supersedes_ref && <small className="muted">替代 {entry.supersedes_ref}</small>}
+            <Markdown text={entry.summary} />
+            {entry.supersedes_ref && <div className="blackboard-meta">
+              <small className="muted">替代</small>
+              <CopyButton className="ref-chip" label="复制被替代引用" text={entry.supersedes_ref}>{shortID(entry.supersedes_ref)}</CopyButton>
+            </div>}
           </li>
         );
       })}
     </ol>
   );
+}
+
+const blackboardLabels: Record<string, string> = {
+  human_message: "用户", assistant_message: "参谋", human_override: "人工覆写",
+  human_worktree_delta: "工作树变更", verification: "验证记录",
+  gate_receipt: "门禁回执", gate_decision: "门禁回执", approval_receipt: "门禁回执",
+  step_result: "步骤结果", evolution: "进化记录",
+};
+
+function blackboardLabel(kind: string) {
+  return Object.hasOwn(blackboardLabels, kind) ? blackboardLabels[kind] : "黑板记录";
 }
 
 export function ApprovalCard({

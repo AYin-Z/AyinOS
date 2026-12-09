@@ -1,5 +1,5 @@
-import { Button, Drawer, cockpit } from "@ayinos/ui-shared";
-import type { EnvoyProfile, StartRunReceipt, StartRunRequest } from "@ayinos/ui-shared";
+import { Button, Drawer, cockpit, envoyTitle, humanTitle } from "@ayinos/ui-shared";
+import type { EnvoyProfile, Matter, StartRunReceipt, StartRunRequest } from "@ayinos/ui-shared";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import type { FormEvent } from "react";
@@ -13,12 +13,12 @@ export function singleAgentRun(goal: string, model?: string): StartRunRequest {
 }
 
 export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
-  mode: "run" | "adopt";
-  matter?: string;
+  mode: "run" | "adopt" | "execute";
+  matter?: Matter;
   envoy?: EnvoyProfile;
   envoys: EnvoyProfile[];
   onClose: () => void;
-  onStarted: (result: StartRunReceipt, goal: string) => void;
+  onStarted: (result: StartRunReceipt, goal: string, title?: string, envoy?: string) => void;
 }) {
   const adopt = mode === "adopt";
   const [strategy, setStrategy] = useState<StartRunRequest["strategy"]>("single_agent");
@@ -43,10 +43,12 @@ export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
       if (adopt) {
         return cockpit.adoptWorktree({ ...request, repo_path: String(form.get("repo") ?? "").trim(), target_envoy: adoptEnvoy });
       }
-      return cockpit.startRun({ ...request, ...(matter ? { matter_id: matter } : {}) });
+      return cockpit.startRun({ ...request, ...(matter ? { matter_id: matter.id } : {}) });
     },
     onSuccess: (result, form) => {
-      onStarted(result, String(form.get("goal")).trim());
+      const name = adopt ? envoys.find(({ persona }) => persona.id === adoptEnvoy)?.persona.display_name : envoy?.persona.display_name;
+      onStarted(result, String(form.get("goal")).trim(), String(form.get("title") ?? "").trim(),
+        !adopt && strategy === "single_agent" ? name ?? "秘书" : undefined);
       onClose();
     },
   });
@@ -60,7 +62,7 @@ export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
   }
 
   return (
-    <Drawer modal title={adopt ? "纳入工作树" : "新建 Run"} onClose={() => { if (!mutation.isPending) onClose(); }}>
+    <Drawer modal title={adopt ? "纳入工作树" : mode === "execute" ? "新建执行" : "新建对话"} onClose={() => { if (!mutation.isPending) onClose(); }}>
       <form className="form" onSubmit={submit}>
         {adopt ? (
           <>
@@ -68,13 +70,13 @@ export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
             <label>目标 Envoy
               <select required value={adoptEnvoy} onChange={(event) => setAdoptEnvoy(event.target.value)}>
                 <option value="">选择参谋</option>
-                {envoys.map(({ persona }) => <option key={persona.id} value={persona.id}>{persona.display_name}</option>)}
+                {envoys.map(({ persona }) => <option key={persona.id} value={persona.id}>{envoyTitle(persona.display_name)}</option>)}
               </select>
             </label>
           </>
-        ) : matter ? <p className="mono muted">{matter}</p> : null}
+        ) : matter ? <p className="muted">{humanTitle(matter)}</p> : null}
         {(adopt || !matter) && <label>事项名称（可选）<input name="title" maxLength={160} /></label>}
-        <label>目标<textarea name="goal" required rows={3} maxLength={4000} /></label>
+        <label>{mode === "run" ? "第一条消息" : "目标"}<textarea name="goal" required rows={3} maxLength={4000} /></label>
         <label>策略
           <select value={strategy} onChange={(event) => setStrategy(event.target.value === "supervisor_dag" ? "supervisor_dag" : "single_agent")}>
             <option value="single_agent">单参谋</option><option value="supervisor_dag">Supervisor DAG</option>
@@ -85,7 +87,7 @@ export function Launcher({ mode, matter, envoy, envoys, onClose, onStarted }: {
         )}
         <Feedback error={mutation.error} />
         <Button type="submit" variant="primary" disabled={mutation.isPending || (adopt && !adoptEnvoy)}>
-          {mutation.isPending ? "正在提交…" : adopt ? "纳入并启动" : "启动 Run"}
+          {mutation.isPending ? "正在提交…" : adopt ? "纳入并启动" : mode === "run" ? "发送" : "启动执行"}
         </Button>
       </form>
     </Drawer>

@@ -4,22 +4,24 @@ import type { Edge, Node, NodeProps } from "@xyflow/react";
 import { Box, Workflow } from "lucide-react";
 import { useMemo } from "react";
 import "@xyflow/react/dist/style.css";
+import { shortID } from "./display";
 import type { RunNode } from "./models";
 import { EmptyState, StateBadge } from "./primitives";
 
 type FlowNode = Node<{ run: RunNode }, "runNode">;
-const width = 180;
-const height = 64;
+const width = 208;
+const height = 68;
 
 function FlowCard({ data, selected }: NodeProps<FlowNode>) {
   const { run } = data;
   const Icon = run.kind === "step" ? Box : Workflow;
+  const label = run.label && run.label !== run.id ? run.label : run.kind === "step" ? "步骤" : "执行";
   return (
     <div className={`flow-card ${selected ? "flow-card-selected" : ""}`} style={{ width, height }}>
-      <Handle type="target" position={Position.Left} isConnectable={false} />
-      <span className="flow-label"><Icon size={14} aria-hidden="true" /> <strong title={run.label || run.id}>{run.label || run.id}</strong></span>
-      <StateBadge state={run.state} />
-      <Handle type="source" position={Position.Right} isConnectable={false} />
+      <Handle type="target" position={Position.Top} isConnectable={false} />
+      <span className="flow-label"><Icon size={14} aria-hidden="true" /> <strong title={label}>{label}</strong></span>
+      <div className="flow-meta"><StateBadge state={run.state} /><span className="mono muted">{shortID(run.id)}</span></div>
+      <Handle type="source" position={Position.Bottom} isConnectable={false} />
     </div>
   );
 }
@@ -28,7 +30,7 @@ const nodeTypes = { runNode: FlowCard };
 
 function layout(items: readonly RunNode[]) {
   const graph = new dagre.graphlib.Graph().setDefaultEdgeLabel(() => ({}));
-  graph.setGraph({ rankdir: "LR", nodesep: 22, ranksep: 48 });
+  graph.setGraph({ rankdir: "TB", nodesep: 22, ranksep: 32 });
   const edges = new Map<string, Edge>();
   for (const item of items) graph.setNode(item.id, { width, height });
   for (const item of items) {
@@ -45,6 +47,7 @@ function layout(items: readonly RunNode[]) {
       const { x, y } = graph.node(item.id);
       return {
         id: item.id, data: { run: item }, type: "runNode", draggable: false,
+        ariaLabel: item.label && item.label !== item.id ? item.label : shortID(item.id),
         position: { x: x - width / 2, y: y - height / 2 },
       };
     }),
@@ -56,7 +59,7 @@ export function DagMiniGraph({
   items, selected, onSelect,
 }: { items: readonly RunNode[]; selected?: string; onSelect: (node: RunNode) => void }) {
   const { nodes, edges } = useMemo(() => layout(items), [items]);
-  if (!nodes.length) return <EmptyState title="暂无 Run / Step">创建 Run 后可查看编排节点。</EmptyState>;
+  if (!nodes.length) return <EmptyState title="暂无执行节点" />;
   return (
     <div className="dag-canvas">
       <ReactFlow

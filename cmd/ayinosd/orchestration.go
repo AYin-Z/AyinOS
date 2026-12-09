@@ -283,19 +283,7 @@ func (a *application) operation(r *http.Request, c caller, op string) (any, erro
 		return a.cockpitExtension(r, c, op)
 	case "matters":
 		if c.scope != nil && c.scope.OwnerCockpit() {
-			spaces, err := a.readableSpaces(ctx, c)
-			if err != nil {
-				return nil, err
-			}
-			matters := []string{}
-			for _, s := range spaces {
-				ids, err := a.kernel.SpaceMatters(ctx, s.id, s.rank)
-				if err != nil {
-					return nil, err
-				}
-				matters = append(matters, ids...)
-			}
-			return map[string][]string{"matters": matters}, nil
+			return a.cockpitMatters(ctx, c)
 		}
 		if c.scope == nil {
 			return nil, axis.ErrAccessDenied
@@ -499,10 +487,10 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 			q.Space = "owner:personal"
 		}
 		if q.Title == "" {
-			q.Title = q.Plan.Goal
+			q.Title = humanSnippet(q.Plan.Goal, 36)
 		}
 		if q.Title == "" {
-			q.Title = q.MatterID
+			q.Title = untitledMatter
 		}
 		ceiling := axis.T0LocalOnly
 		if live || q.Rank != nil || a.kernel.Profile() == axis.ProfileDemo {

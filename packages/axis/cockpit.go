@@ -102,6 +102,19 @@ func (b BlackboardRecord) HumanAuthored() bool {
 // Blackboard summaries require read_summary or read_full at the entry rank.
 // Only a full reader receives content references.
 func (k *Kernel) ListBlackboard(ctx context.Context, actor Identity, matter string, ceiling EgressRank) ([]BlackboardRecord, error) {
+	return k.listBlackboard(ctx, actor, matter, ceiling, false)
+}
+
+// FirstHumanSummary uses the same clearance and sequence as the full blackboard.
+func (k *Kernel) FirstHumanSummary(ctx context.Context, actor Identity, matter string, ceiling EgressRank) (string, error) {
+	entries, err := k.listBlackboard(ctx, actor, matter, ceiling, true)
+	if len(entries) == 0 {
+		return "", err
+	}
+	return entries[0].Summary, err
+}
+
+func (k *Kernel) listBlackboard(ctx context.Context, actor Identity, matter string, ceiling EgressRank, firstHuman bool) ([]BlackboardRecord, error) {
 	out := []BlackboardRecord{}
 	err := k.submit(ctx, func(tx *sql.Tx) error {
 		var space string
@@ -136,7 +149,13 @@ func (k *Kernel) ListBlackboard(ctx context.Context, actor Identity, matter stri
 		if max(full, summary) < 0 {
 			return ErrAccessDenied
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT b.ref_id,b.kind,b.summary,b.egress_rank,coalesce(b.producer_run_id,''),b.content_uri,b.content_sha256,coalesce(b.supersedes_ref,''),coalesce(b.evolution_verdict,'') FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id WHERE matter_id=? AND space_id=? AND egress_rank<=? ORDER BY s.seq`, matter, space, max(full, summary))
+		query := `SELECT b.ref_id,b.kind,b.summary,b.egress_rank,coalesce(b.producer_run_id,''),b.content_uri,b.content_sha256,coalesce(b.supersedes_ref,''),coalesce(b.evolution_verdict,'') FROM blackboard_entries b JOIN blackboard_sequence s ON s.ref=b.ref_id WHERE matter_id=? AND space_id=? AND egress_rank<=?`
+		if firstHuman {
+			query += ` AND b.kind IN ('human_message','human_override') ORDER BY s.seq LIMIT 1`
+		} else {
+			query += ` ORDER BY s.seq`
+		}
+		rows, err := tx.QueryContext(ctx, query, matter, space, max(full, summary))
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -490,6 +491,28 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 			return nil, err
 		}
 		messages := []map[string]string{}
+		firstHuman := ""
+		foundHuman := false
+		runPrompts := map[string]string{}
+		for _, b := range board {
+			if !foundHuman && (b.Kind == "human_message" || b.Kind == "human_override") {
+				firstHuman, foundHuman = b.Summary, true
+			}
+			if b.Kind == "human_message" && b.ProducerRunID != "" {
+				if _, exists := runPrompts[b.ProducerRunID]; !exists {
+					runPrompts[b.ProducerRunID] = b.Summary
+				}
+			}
+		}
+		envoys := map[string]string{}
+		for run, prompt := range runPrompts {
+			// Legacy Feishu runs use digest IDs and accept an Envoy mention
+			// in the prompt. Web runs can also carry an explicit mention.
+			persona, clean, err := a.chatPersona("", prompt)
+			if err == nil && (feishuRunID.MatchString(run) || clean != strings.TrimSpace(prompt)) {
+				envoys[run] = persona.Persona.DisplayName
+			}
+		}
 		for _, b := range board {
 			role := "assistant"
 			if b.HumanAuthored() {
@@ -502,9 +525,13 @@ func (a *application) cockpitExtension(r *http.Request, c caller, op string) (an
 			if b.Kind == "assistant_message" {
 				messageID = strings.TrimPrefix(b.RefID, "chat-assistant:")
 			}
-			messages = append(messages, map[string]string{"id": messageID, "role": role, "text": b.Summary})
+			message := map[string]string{"id": messageID, "role": role, "text": b.Summary, "run_id": b.ProducerRunID}
+			if b.Kind == "assistant_message" && envoys[b.ProducerRunID] != "" {
+				message["envoy"] = envoys[b.ProducerRunID]
+			}
+			messages = append(messages, message)
 		}
-		return map[string]any{"matter": map[string]string{"id": m.ID, "title": m.Title, "space_id": m.SpaceID}, "nodes": nodes, "messages": messages}, nil
+		return map[string]any{"matter": summarizeMatter(m, firstHuman), "nodes": labelNodes(nodes, runPrompts, envoys), "messages": messages}, nil
 	case "approvals":
 		if state := r.URL.Query().Get("state"); state != "" && state != "pending" {
 			return nil, badRequest
@@ -679,6 +706,105 @@ func (a *application) dailyDigest(ctx context.Context, spaces []spaceClearance, 
 		digestSpaces = append(digestSpaces, map[string]any{"space_id": space, "summary": fmt.Sprintf("%d 个可见进化契约", len(contracts)), "contracts": contracts})
 	}
 	return map[string]any{"date": now.Format("2006-01-02"), "spaces": digestSpaces, "forge_board": forge}, nil
+}
+
+type matterSummary struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	SpaceID string `json:"space_id"`
+	State   string `json:"state"`
+	Preview string `json:"preview"`
+}
+
+const untitledMatter = "未命名对话"
+
+var (
+	envoyPrefix = regexp.MustCompile(`(?i)^@(?:envoy|secretary|architect|project-manager|teacher|pm|秘书|架构师|项目经理|老师)(?:[ :：,，]+|$)`)
+	feishuRunID = regexp.MustCompile(`^run-[a-f0-9]{64}$`)
+)
+
+func humanSnippet(text string, limit int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	text = strings.TrimSpace(envoyPrefix.ReplaceAllString(text, ""))
+	for i := range text {
+		if limit == 0 {
+			return strings.TrimSpace(text[:i])
+		}
+		limit--
+	}
+	return text
+}
+
+func summarizeMatter(m axis.Matter, firstHuman string) matterSummary {
+	title := strings.TrimSpace(m.Title)
+	if title == "" || title == "Feishu thread" || title == m.ID {
+		title = humanSnippet(firstHuman, 36)
+	}
+	if title == "" {
+		title = untitledMatter
+	}
+	return matterSummary{ID: m.ID, Title: title, SpaceID: m.SpaceID, State: m.State, Preview: humanSnippet(firstHuman, 120)}
+}
+
+func (a *application) cockpitMatters(ctx context.Context, c caller) (any, error) {
+	spaces, err := a.readableSpaces(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	result := struct {
+		Matters []string         `json:"matters"`
+		Items   *[]matterSummary `json:"items,omitempty"`
+	}{Matters: []string{}}
+	_, canReadTree := c.scope.AllowedTools["cockpit.tree"]
+	items := []matterSummary{}
+	if canReadTree {
+		result.Items = &items
+	}
+	for _, s := range spaces {
+		ids, err := a.kernel.SpaceMatters(ctx, s.id, s.rank)
+		if err != nil {
+			return nil, err
+		}
+		result.Matters = append(result.Matters, ids...)
+		if !canReadTree {
+			continue
+		}
+		for _, id := range ids {
+			m, err := a.kernel.GetMatter(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			first, err := a.kernel.FirstHumanSummary(ctx, c.actor(), id, m.MaxEgressRank)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, summarizeMatter(m, first))
+		}
+	}
+	return result, nil
+}
+
+type labeledRunNode struct {
+	axis.RunNode
+	Label string `json:"label"`
+}
+
+func labelNodes(nodes []axis.RunNode, prompts, envoys map[string]string) []labeledRunNode {
+	out := make([]labeledRunNode, 0, len(nodes))
+	steps := map[string]int{}
+	for _, node := range nodes {
+		label := "执行"
+		if node.Kind == "step" {
+			steps[node.RunID]++
+			label = fmt.Sprintf("步骤 #%d", steps[node.RunID])
+		} else if envoy := envoys[node.ID]; envoy != "" {
+			label = "对话 · " + envoy
+		} else if goal := humanSnippet(prompts[node.ID], 28); goal != "" {
+			label = goal
+		}
+		out = append(out, labeledRunNode{RunNode: node, Label: label})
+	}
+	return out
 }
 
 func (a *application) clearedNodes(ctx context.Context, c caller, matter string, cap axis.EgressRank) ([]axis.RunNode, error) {

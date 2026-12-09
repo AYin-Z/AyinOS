@@ -1,9 +1,9 @@
-// The current /matters projection is an array of IDs. The tree can enrich it.
 export interface Matter {
   id: string;
   title?: string;
   space_id?: string;
   state?: string;
+  preview?: string;
 }
 
 export interface EnvoyProfile {
@@ -55,6 +55,8 @@ export interface ConversationMessage {
   id: string;
   role: "assistant" | "user" | "system";
   text: string;
+  run_id?: string;
+  envoy?: string;
 }
 
 export interface MatterTree {

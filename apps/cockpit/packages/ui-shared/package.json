@@ -8,12 +8,19 @@
     "./theme.css": "./src/theme.css",
     "./dag": "./src/dag.tsx"
   },
-  "scripts": { "typecheck": "tsc -p tsconfig.json" },
-  "peerDependencies": { "react": "^19.0.0" },
-  "devDependencies": { "@types/react": "^19.2.0" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0"
+  },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.5",
     "@xyflow/react": "^12.10.0",
-    "lucide-react": "^0.577.0"
+    "lucide-react": "^0.577.0",
+    "marked": "^18.4.1"
   }
 }

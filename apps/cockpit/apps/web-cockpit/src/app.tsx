@@ -1,6 +1,6 @@
 import { Badge, Button, authError, cockpit } from "@ayinos/ui-shared";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, ArrowUpRight, Columns3, Crosshair, Layers3, LockKeyhole, RefreshCw, ShieldCheck, Waypoints } from "lucide-react";
+import { Activity, ArrowUpRight, Columns3, Layers3, LockKeyhole, RefreshCw, ShieldCheck, Waypoints } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Approvals, Health, Previews } from "./views";
 import { MatterDeck } from "./matter";
@@ -28,6 +28,7 @@ export function App() {
   });
   const demo = authError(matters.error);
   const connected = matters.isSuccess;
+  const chatView = view.id === "matters";
 
   useEffect(() => {
     const readHash = () => setView(currentView());
@@ -39,7 +40,7 @@ export function App() {
   }, [client, demo]);
 
   return (
-    <div className="app">
+    <div className={`app${chatView ? " app-chat" : ""}`}>
       <a href="#cockpit-content" className="skip-link" onClick={(event) => {
         event.preventDefault();
         document.getElementById("cockpit-content")?.focus();
@@ -47,7 +48,7 @@ export function App() {
       <header className="topbar">
         <a href="#matters" className="brand" aria-label="AyinOS 事项总控台">
           <span className="brand-mark"><Waypoints size={22} aria-hidden="true" /></span>
-          <span><strong>AyinOS</strong><small>COCKPIT</small></span>
+          <strong>AyinOS</strong>
         </a>
         <nav aria-label="Cockpit 视图">
           {views.map(({ id, title, icon: Icon }) => (
@@ -56,11 +57,16 @@ export function App() {
             </a>
           ))}
         </nav>
-        <Button className="icon-button refresh" disabled={matters.isFetching} aria-label="刷新 Cockpit" title="刷新 Cockpit"
-          onClick={() => void client.invalidateQueries()}><RefreshCw size={16} /></Button>
+        <div className="topbar-actions">
+          <Badge tone={connected ? "success" : demo ? "warning" : "neutral"} dot>
+            {connected ? "在线" : demo ? "只读示例" : matters.isPending ? "连接中" : "连接不可用"}
+          </Badge>
+          <Button variant="ghost" className="icon-button refresh" disabled={matters.isFetching} aria-label="刷新 Cockpit" title="刷新 Cockpit"
+            onClick={() => void client.invalidateQueries()}><RefreshCw size={16} /></Button>
+        </div>
       </header>
 
-      <main className="workspace" id="cockpit-content" tabIndex={-1}>
+      <main className={`workspace${chatView ? " workspace-chat" : ""}`} id="cockpit-content" tabIndex={-1}>
         {demo && (
           <aside className="demo-banner" aria-label="只读预览">
             <LockKeyhole size={16} aria-hidden="true" />
@@ -69,22 +75,15 @@ export function App() {
           </aside>
         )}
         {matters.error && !demo && <Feedback error={matters.error} />}
-        <div className="page-heading">
+        {!chatView && <div className="page-heading">
           <div className="page-title"><view.icon size={24} aria-hidden="true" /><h1>{view.title}</h1></div>
-          <Badge tone={connected ? "success" : demo ? "warning" : "neutral"} dot>
-            {connected ? "Cockpit 在线" : demo ? "示例工作区" : matters.isPending ? "连接中" : "连接不可用"}
-          </Badge>
-        </div>
+        </div>}
         {view.id === "matters" && <MatterDeck key={demo ? "demo" : "session"} matters={connected ? matters.data : []} demo={demo} connected={connected} />}
         {view.id === "approvals" && <Approvals key={demo ? "demo" : "session"} connected={connected} demo={demo} />}
         {view.id === "previews" && <Previews key={demo ? "demo" : "session"} connected={connected} demo={demo} />}
         {view.id === "health" && <Health key={demo ? "demo" : "session"} connected={connected} demo={demo} />}
       </main>
 
-      <footer className="footer">
-        <span><Crosshair size={14} aria-hidden="true" /> AyinOS v0.2</span>
-        <span className="mono">COCKPIT <b>/</b> :8780</span>
-      </footer>
     </div>
   );
 }

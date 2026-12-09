@@ -1,4 +1,4 @@
-import { Button, Drawer, EmptyState, cockpit } from "@ayinos/ui-shared";
+import { Button, CopyButton, Drawer, EmptyState, cockpit, shortID } from "@ayinos/ui-shared";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { QueryState } from "./ui";
@@ -14,7 +14,7 @@ export function TraceDrawer({ run, onClose }: { run: string; onClose: () => void
 
   return (
     <Drawer title="Trace / 溯源" onClose={onClose}>
-      <p className="mono muted">{run}</p>
+      <CopyButton className="ref-chip" text={run} label="复制执行 ID">{shortID(run)}</CopyButton>
       <QueryState query={trace} unavailable="Trace 暂不可用">
         {trace.data?.events?.length ? (
           <ol className="event-list">

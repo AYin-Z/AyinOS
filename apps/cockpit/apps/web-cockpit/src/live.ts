@@ -65,7 +65,7 @@ export function useRunStream(matter: string, run: string, enabled: boolean, fini
           const text = ((current?.text ?? "") + delta).slice(-64_000);
           const messages: ConversationMessage[] = current
             ? previous.map((message) => message.id === id ? { ...message, text } : message)
-            : [...previous.slice(-99), { id, text, role: "assistant" }];
+            : [...previous.slice(-99), { id, text, role: "assistant", run_id: run }];
           return { scope, messages };
         });
         return;
@@ -127,6 +127,6 @@ export function useRunStream(matter: string, run: string, enabled: boolean, fini
 
   return {
     transport: enabled && !finished && connection?.scope === scope ? connection.transport : "polling",
-    messages: enabled && live?.scope === scope ? live.messages : [],
+    messages: enabled && !finished && live?.scope === scope ? live.messages : [],
   };
 }

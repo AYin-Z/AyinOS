@@ -104,7 +104,11 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		rank = axis.T2Shareable
 	}
 	c := caller{subject: f.subject(msg.SenderOpenID)}
-	m := axis.Matter{ID: surfaceID("matter", msg.Tenant, msg.App, msg.ChatID, msg.SpaceID, msg.ThreadKey), Title: "Feishu thread", SpaceID: msg.SpaceID, Domain: "user.task", MaxEgressRank: rank}
+	title := humanSnippet(msg.Text, 36)
+	if title == "" {
+		title = untitledMatter
+	}
+	m := axis.Matter{ID: surfaceID("matter", msg.Tenant, msg.App, msg.ChatID, msg.SpaceID, msg.ThreadKey), Title: title, SpaceID: msg.SpaceID, Domain: "user.task", MaxEgressRank: rank}
 	run := surfaceID("run", msg.Tenant, msg.App, msg.ChatID, msg.MessageID)
 	checked, err := a.writable(ctx, c, m)
 	if err != nil {

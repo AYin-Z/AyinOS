@@ -73,8 +73,10 @@ export function normalizeMatters(matters: (string | Matter)[] | null | undefined
 }
 
 export const cockpit = {
-  matters: async (signal?: AbortSignal) =>
-    normalizeMatters((await get<{ matters: (string | Matter)[] | null }>(`${base}/matters`, signal)).matters),
+  matters: async (signal?: AbortSignal) => {
+    const response = await get<{ items?: Matter[] | null; matters: (string | Matter)[] | null }>(`${base}/matters`, signal);
+    return normalizeMatters(response.items ?? response.matters);
+  },
   envoys: (signal?: AbortSignal) => get<{ envoys: EnvoyProfile[] | null }>(`${base}/envoys`, signal),
   blackboard: (id: string, signal?: AbortSignal) =>
     get<{ entries: BlackboardEntry[] | null }>(`${matterPath(id)}/blackboard`, signal),

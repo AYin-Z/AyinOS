@@ -1,4 +1,4 @@
-import { Button, Drawer, EmptyState, cockpit } from "@ayinos/ui-shared";
+import { Button, CopyButton, Drawer, EmptyState, StateBadge, cockpit, shortID } from "@ayinos/ui-shared";
 import type { RunNode, TakeoverReceipt } from "@ayinos/ui-shared";
 import { useMutation } from "@tanstack/react-query";
 import { Cable, Hand, RotateCw, Square, TerminalSquare } from "lucide-react";
@@ -9,7 +9,7 @@ import { Feedback } from "./ui";
 const RunTerminal = lazy(() => import("./terminal"));
 
 type Operation = "attach" | "handoff" | "cancel";
-const labels: Record<Operation, string> = { attach: "接管 · Attach", handoff: "交接 · Handoff", cancel: "取消 · Cancel" };
+const labels: Record<Operation, string> = { attach: "接管", handoff: "交接", cancel: "取消执行" };
 
 function TakeoverForm({ run, operation, onClose, onSuccess }: {
   run: RunNode; operation: Operation; onClose: () => void; onSuccess: (receipt?: TakeoverReceipt) => void;
@@ -40,7 +40,7 @@ function TakeoverForm({ run, operation, onClose, onSuccess }: {
   return (
     <Drawer modal title={labels[operation]} onClose={() => { if (!mutation.isPending) onClose(); }}>
       <form className="form" onSubmit={submit}>
-        <p className="mono muted">{run.id}</p>
+        <CopyButton className="ref-chip" text={run.id} label="复制执行 ID">{shortID(run.id)}</CopyButton>
         {operation !== "cancel" && (
           <>
             <label>当前 Writer Epoch
@@ -56,7 +56,7 @@ function TakeoverForm({ run, operation, onClose, onSuccess }: {
         </label>
         <Feedback error={mutation.error} />
         <Button type="submit" disabled={mutation.isPending} variant={operation === "cancel" ? "danger" : "primary"}>
-          {mutation.isPending ? "正在提交…" : "确认" + labels[operation].split(" · ")[0]}
+          {mutation.isPending ? "正在提交…" : "确认" + labels[operation]}
         </Button>
       </form>
     </Drawer>
@@ -81,10 +81,16 @@ export function RunControl({ matter, run, terminalTab, canWrite, onChange }: {
     setSession((current) => ({ epoch: run.writer_epoch, mode, attempt: (current?.attempt ?? 0) + 1 }));
   }
 
+  const heading = <div className="blackboard-meta">
+    <strong>{run.label && run.label !== run.id ? run.label : "当前执行"}</strong>
+    <StateBadge state={run.state} />
+    <CopyButton className="ref-chip" text={run.id} label="复制执行 ID">{shortID(run.id)}</CopyButton>
+  </div>;
+
   if (terminalTab) {
     return (
       <div className="side-content">
-        <p className="mono muted">{run.id}</p>
+        {heading}
         <div className="flex flex-wrap gap-2">
           <Button disabled={!canWrite || terminalRun} onClick={() => connect("pty.read")}><Cable size={15} /> 只读连接</Button>
           <Button disabled={!canWrite || terminalRun} onClick={() => connect("pty.write")}><TerminalSquare size={15} /> 输入连接</Button>
@@ -101,11 +107,11 @@ export function RunControl({ matter, run, terminalTab, canWrite, onChange }: {
 
   return (
     <div className="side-content">
-      <p className="mono muted">{run.id}</p>
+      {heading}
       <div className="flex flex-wrap gap-2">
-        <Button disabled={!canWrite || terminalRun} onClick={() => setOperation("attach")}><Hand size={15} /> Attach</Button>
-        <Button disabled={!canWrite || terminalRun} onClick={() => setOperation("handoff")}><RotateCw size={15} /> Handoff</Button>
-        <Button disabled={!canWrite || terminalRun} variant="danger" onClick={() => setOperation("cancel")}><Square size={14} /> Cancel</Button>
+        <Button disabled={!canWrite || terminalRun} onClick={() => setOperation("attach")}><Hand size={15} /> 接管</Button>
+        <Button disabled={!canWrite || terminalRun} onClick={() => setOperation("handoff")}><RotateCw size={15} /> 交接</Button>
+        <Button disabled={!canWrite || terminalRun} variant="danger" onClick={() => setOperation("cancel")}><Square size={14} /> 取消</Button>
       </div>
       <Feedback message={status} />
       {receipt && (

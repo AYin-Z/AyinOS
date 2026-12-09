@@ -34,3 +34,5 @@
 3. **单一迁移铁律**：任何旧服务收缩或退役均按 `/srv/ops/filesystem-sop.md` 执行——先核实真实调用方、落一致性备份与回退检查点、验证替代链路后再停旧。
 
 Stage A 收纳既有 Cockpit 与飞书入口的只读取数和显式代码任务。两者共用 MCPGateway、Axis 审批事务及 Vessel 的 S1 派发。宿主健康数据由守护进程读取 procfs、文件大小与 statfs；独立的 AyinServer 状态 MCP 继续服务原调用方。迁移范围见 [M1 台账](m1-consolidation-ledger.md)。
+
+Cockpit 对话界面优化沿用已有飞书与 Web 入口、Axis 黑板投影和 IDE 只读客户端。浏览器会话在原有授权围栏内读取事项摘要，运行绑定工具继续使用事项 ID。旧控制面处置沿用 M1 台账。
