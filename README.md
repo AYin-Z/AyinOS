@@ -25,8 +25,10 @@ Feishu and Cockpit are entry points to the same daemon. **ayin-forge** works out
 | Live | Ring-2 RSI | Routing changes run in a canary cohort. Lens records outcomes for promotion or rollback, with a cooldown after rollback. |
 | Live | Read-only chat tools | Feishu and Cockpit can query Strata, Matters, blackboard summaries and daemon health within the Envoy and space grants. Project groups get only scoped Strata search. Each cloud turn passes Sentinel, with a six-turn, 90-second limit. |
 | Live, repository binding required | Feishu `/codex <repo> <task>` | The owner approves a registered repository and task in Feishu or Cockpit before S1 starts on an independent Git worktree. The production unit currently has no repository bindings. Native Codex uses the local model route. |
-| Next · Stage B | Strata lake and MemOS migration | The proposed lake lives under `/srv/vol1`. Migration and cutover are pending. |
+| Owner CLI · Stage B | Strata ingestion and lake export | `ayinos strata sanitize` stages MemOS exports under `/srv/vol1/strata/quarantine`. The first batch awaits owner review. Search, explicit commit, JSONL lake export and golden evaluation have passed isolated smoke tests. |
 | Dormant | Windows hands | Execution on the owner's Windows desktop remains a future node capability. |
+
+For local review, run `ayinos strata --help`. Each batch directory contains the sanitized JSONL, checksum, rejection ledger and reports. The CLI accepts JSONL, JSON arrays and read-only SQLite exports with a `memories`, `memory` or `records` table. Commit verifies the reviewed bytes and publishes each source atomically. Tombstones and protected heads block replay. Conflicting versions without an explicit correction remain in staging for review. Blob IDs resolve under the selected CAS directory as `<first two hash digits>/<sha256>`. Run the DuckDB hint from the exported manifest’s directory. The five-case synthetic baseline exercises space isolation, clearance, withdrawal and correction. [Smoke dataset](tests/baselines/strata-eval-smoke.jsonl) · [Review status](docs/project/status.md)
 
 ## Vocabulary Freeze & Three-Painpoint Rule
 

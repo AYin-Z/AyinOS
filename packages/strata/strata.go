@@ -105,9 +105,15 @@ func (s *Store) put(ctx context.Context, e Envelope, body []byte, text string, v
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.putTx(ctx, tx, e, body, text, v2); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (s *Store) putTx(ctx context.Context, tx *sql.Tx, e Envelope, body []byte, text string, v2 *EnvelopeV2) error {
 	var old []byte
 	var oldText string
-	err = tx.QueryRowContext(ctx, `SELECT body,text FROM events WHERE (space=? AND id=?) OR (instance=? AND epoch=? AND source_key=? AND version=?)`, e.SpaceID, e.EventID, e.Source.Instance, e.Source.Epoch, e.Source.Key, e.Source.Version).Scan(&old, &oldText)
+	err := tx.QueryRowContext(ctx, `SELECT body,text FROM events WHERE (space=? AND id=?) OR (instance=? AND epoch=? AND source_key=? AND version=?)`, e.SpaceID, e.EventID, e.Source.Instance, e.Source.Epoch, e.Source.Key, e.Source.Version).Scan(&old, &oldText)
 	if err == nil {
 		if string(old) == string(body) && oldText == text {
 			return nil
@@ -153,7 +159,7 @@ func (s *Store) put(ctx context.Context, e Envelope, body []byte, text string, v
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 func scan(row interface{ Scan(...any) error }) (Record, error) {
 	var r Record

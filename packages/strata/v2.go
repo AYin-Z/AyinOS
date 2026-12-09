@@ -52,18 +52,25 @@ func validEgressRank(rank int) bool { return rank >= EgressShareable && rank <= 
 // PutV2 appends a bounded UTF-8 chunk. Store a larger original with PutOriginal
 // and include its blob receipt in Blobs alongside each indexed chunk.
 func (s *Store) PutV2(ctx context.Context, e EnvelopeV2, text string) error {
+	common, body, err := s.encodeV2(&e, text)
+	if err != nil {
+		return err
+	}
+	return s.put(ctx, common, body, text, &e)
+}
+func (s *Store) encodeV2(e *EnvelopeV2, text string) (Envelope, []byte, error) {
 	common := Envelope{
 		SchemaVersion: e.SchemaVersion, SpaceID: e.SpaceID, EventID: e.EventID, EventType: e.EventType,
 		Source: e.Source, OccurredAt: e.OccurredAt, ReceivedAt: e.ReceivedAt, CommittedAt: e.CommittedAt,
 		Modality: e.Modality, Span: e.Span, Blobs: e.Blobs, CorrectsVersion: e.CorrectsVersion,
 	}
 	if e.SchemaVersion != "2.0" || !s.validEnvelope(common) || !validEgressRank(e.EgressRank) || e.AuthorityRank < 0 {
-		return errors.New("invalid v2 envelope")
+		return common, nil, errors.New("invalid v2 envelope")
 	}
 	if !utf8.ValidString(e.SpaceID) || strings.TrimSpace(e.SpaceID) == "" ||
 		(s.domain != "system" && strings.HasPrefix(e.SpaceID, "system:")) ||
 		(e.EgressRank != EgressShareable && strings.HasPrefix(e.SpaceID, "external:")) {
-		return errors.New("invalid space for archive domain or egress rank")
+		return common, nil, errors.New("invalid space for archive domain or egress rank")
 	}
 	if e.MemoryLayer == "" {
 		e.MemoryLayer = "raw_event"
@@ -72,19 +79,19 @@ func (s *Store) PutV2(ctx context.Context, e EnvelopeV2, text string) error {
 	case "raw_event":
 	case "episode", "semantic_fact", "procedural", "declassification":
 		if len(e.EvidenceIDs) == 0 || e.RecipeID == "" {
-			return errors.New("derived event requires evidence and recipe")
+			return common, nil, errors.New("derived event requires evidence and recipe")
 		}
 	default:
-		return errors.New("invalid memory layer")
+		return common, nil, errors.New("invalid memory layer")
 	}
 	if !utf8.ValidString(text) || utf8.RuneCountInString(text) > MaxChunkRunes {
-		return errors.New("chunk must be valid UTF-8 with at most 8000 runes")
+		return common, nil, errors.New("chunk must be valid UTF-8 with at most 8000 runes")
 	}
 	body, err := json.Marshal(e)
 	if err != nil {
-		return err
+		return common, nil, err
 	}
-	return s.put(ctx, common, body, text, &e)
+	return common, body, nil
 }
 
 // QueryFilter restricts a query to explicit spaces and a recipient's maximum
@@ -112,47 +119,56 @@ const activeEvent = notRevoked + ` AND NOT EXISTS (
 // caller supplies already-authorized spaces and handles delivery-time rechecks.
 // Legacy results retain SchemaVersion 1.0 with local-only egress and low authority.
 func (s *Reader) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV2, error) {
+	var records []RecordV2
+	err := s.visitActive(ctx, filter, func(r RecordV2) error { records = append(records, r); return nil })
+	if err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+func (s *Reader) visitActive(ctx context.Context, filter QueryFilter, visit func(RecordV2) error) error {
 	if filter.Limit <= 0 || !validEgressRank(filter.MaxEgressRank) {
-		return nil, errors.New("invalid query limit or egress rank")
+		return errors.New("invalid query limit or egress rank")
 	}
 	if len(filter.SpaceIDs) == 0 {
-		return nil, nil
+		return nil
 	}
 	for _, space := range filter.SpaceIDs {
 		if space == "" || !utf8.ValidString(space) {
-			return nil, errors.New("invalid query space")
+			return errors.New("invalid query space")
 		}
 	}
 	spaces, err := json.Marshal(filter.SpaceIDs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	from, args := activeQuery(filter, string(spaces))
 	statement := `SELECT e.body,e.text,coalesce(m.egress_rank,3),coalesce(m.authority_rank,?)` + from + ` ORDER BY e.id,e.space LIMIT ?`
 	args = append([]any{LegacyAuthorityRank}, args...)
 	rows, err := s.db.QueryContext(ctx, statement, append(args, filter.Limit)...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var records []RecordV2
 	for rows.Next() {
 		var r RecordV2
 		var body []byte
 		var egress, authority int
 		if err := rows.Scan(&body, &r.Text, &egress, &authority); err != nil {
-			return nil, err
+			return err
 		}
 		if err := json.Unmarshal(body, &r.Envelope); err != nil {
-			return nil, err
+			return err
 		}
 		r.Envelope.EgressRank, r.Envelope.AuthorityRank = egress, authority
 		if r.Envelope.SchemaVersion == "1.0" {
 			r.Envelope.MemoryLayer = "raw_event"
 		}
-		records = append(records, r)
+		if err := visit(r); err != nil {
+			return err
+		}
 	}
-	return records, rows.Err()
+	return rows.Err()
 }
 
 func activeQuery(filter QueryFilter, spaces string) (string, []any) {

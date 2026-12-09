@@ -19,12 +19,14 @@ func run(args []string, out io.Writer) error {
 		args = append(append([]string{}, args[2:]...), args[:2]...)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: ayinos version | inspect | profile-check | health | envoys | run | attach | adopt | handoff | cancel")
+		return errors.New("usage: ayinos version | strata | inspect | profile-check | health | envoys | run | attach | adopt | handoff | cancel")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
 	case "envoys", "run", "attach", "adopt", "handoff", "cancel":
 		return directDrive(args[0], args[1:], out)
+	case "strata":
+		return strataCommand(args[1:], out)
 	case "inspect":
 		return inspect(args[1:], out)
 	case "version":

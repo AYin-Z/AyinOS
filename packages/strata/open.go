@@ -86,6 +86,22 @@ func OpenSnapshot(dir, domain string) (*Reader, error) {
 		}
 	}
 	location := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1&_pragma=temp_store(MEMORY)&_pragma=query_only(ON)"}
+	return openArchiveReader(location, domain, "")
+}
+
+// OpenUserReader reads the current WAL and participates in the live delivery fence.
+func OpenUserReader(dir string) (*Reader, error) {
+	if dir == "" {
+		return nil, errors.New("archive directory required")
+	}
+	path, err := filepath.Abs(filepath.Join(dir, "strata-user.db"))
+	if err != nil {
+		return nil, err
+	}
+	location := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)"}
+	return openArchiveReader(location, "user", path+".delivery.lock")
+}
+func openArchiveReader(location url.URL, domain, fence string) (*Reader, error) {
 	db, err := sql.Open("sqlite", location.String())
 	if err != nil {
 		return nil, err
@@ -98,7 +114,7 @@ func OpenSnapshot(dir, domain string) (*Reader, error) {
 	if stored != domain {
 		return nil, errors.Join(ErrDomainMismatch, db.Close())
 	}
-	return &Reader{db: db}, nil
+	return &Reader{db: db, fencePath: fence}, nil
 }
 
 func checkDistinctDatabases(userPath, systemPath string) error {
@@ -167,6 +183,8 @@ func Open(path, root, domain string) (*Store, error) {
 	return &Store{Reader: &Reader{db: db, fencePath: filename + ".delivery.lock"}, root: root, domain: domain}, nil
 }
 
+const sourceFamilyExpr = `CASE WHEN instr(source_key,'#part')>0 THEN substr(source_key,1,instr(source_key,'#part')-1) ELSE source_key END`
+
 func initialize(db *sql.DB, domain string) error {
 	// Switching a fresh database into WAL can return BUSY without invoking
 	// SQLite's busy handler when another connection is also opening it.
@@ -200,7 +218,9 @@ func initialize(db *sql.DB, domain string) error {
 			space TEXT NOT NULL,id TEXT NOT NULL,instance TEXT NOT NULL,epoch INTEGER NOT NULL,
 			source_key TEXT NOT NULL,version TEXT NOT NULL,body BLOB NOT NULL,text TEXT NOT NULL,
 			PRIMARY KEY(space,id),UNIQUE(instance,epoch,source_key,version));
-		CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(space UNINDEXED,id UNINDEXED,text);
+		CREATE INDEX IF NOT EXISTS events_ingest_family ON events(space,` + sourceFamilyExpr + `);
+        CREATE TABLE IF NOT EXISTS ingest_aliases(space TEXT NOT NULL,source_key TEXT NOT NULL,alias TEXT NOT NULL,PRIMARY KEY(space,source_key,alias));
+        CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(space UNINDEXED,id UNINDEXED,text);
 		CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY,receipt TEXT NOT NULL);
 		CREATE TABLE IF NOT EXISTS storage_targets(
 			root TEXT PRIMARY KEY NOT NULL,failure_domain TEXT NOT NULL);

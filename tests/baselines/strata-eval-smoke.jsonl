@@ -1,0 +1,5 @@
+{"id":"catalog","space_id":"eval:orbit","max_egress_rank":2,"query":"catalog","expected_keys":["catalog"]}
+{"id":"local-floor","space_id":"eval:orbit","max_egress_rank":2,"query":"observatory","forbidden_keys":["private"]}
+{"id":"other-space","space_id":"eval:orbit","max_egress_rank":3,"query":"beacon","forbidden_keys":["remote"]}
+{"id":"tombstone","space_id":"eval:orbit","max_egress_rank":3,"query":"capsule","forbidden_keys":["withdrawn"]}
+{"id":"corrected","space_id":"eval:orbit","max_egress_rank":2,"query":"itinerary","expected_keys":["route@second"],"forbidden_keys":["route@first"],"must_match_text":"violet harbor"}

@@ -6,6 +6,8 @@
 
 ### 2026-12-09
 
+- **`2026-12-09 13:24:36 +08:00`** Stage B 交付 Strata 离线洗涤、隔离报告、原件 CAS、带墓碑与纠错保护的显式导入、冷层 JSONL 清单及黄金评测 CLI。MemOS 首批只读投影已隔离待复核。[项目交接](docs/project/status.md)
+
 - **`2026-12-09 13:07:46 +08:00`** Stage A 接入只读多轮工具与逐轮 Sentinel 清关。飞书主人显式 `/codex` 绑定登记仓库、步骤和代次；Axis 接受 L2 后才派发隔离工作树，卡片及 Cockpit 共用决定回执。
 
 - **`2026-12-09 12:43:57 +08:00`** Stage C 新增离线 `ayinos inspect`，从 Go 工作区、注册表、Cockpit 路由及 systemd 单元编译 JSON 和 Markdown。第九项仓库门禁逐字节核对[系统清单](docs/generated/system-manifest.md)。[项目交接](docs/project/status.md)仅保留当前运行面与下一阶段。
