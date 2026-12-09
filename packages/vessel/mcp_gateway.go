@@ -107,20 +107,11 @@ func (g *MCPGateway) dispatch(ctx context.Context, scope TokenScope, req rpcRequ
 		if json.Unmarshal(req.Params, &params) != nil {
 			return nil, &rpcError{-32602, "invalid tool parameters"}
 		}
-		if params.Arguments == nil {
-			params.Arguments = json.RawMessage("{}")
-		}
-		if params.Arguments[0] != '{' {
-			return nil, &rpcError{-32602, "invalid tool parameters"}
-		}
-		tool, found := g.tools[params.Name]
-		if _, allowed := scope.AllowedTools[params.Name]; !allowed || !found {
-			return nil, &rpcError{-32602, "tool unavailable"}
-		}
-		// Adapters receive their own scope copy and cannot relax the output check.
-		out, err := tool.Call(ctx, scope.clone(), params.Arguments)
-		cap, allowed := scope.AllowedSpaces[out.SpaceID]
-		if err != nil || !allowed || !out.EgressRank.valid() || out.EgressRank > cap || out.EgressRank > scope.DestClearance {
+		out, err := g.call(ctx, scope, params.Name, params.Arguments)
+		if err != nil {
+			if errors.Is(err, errMCPParams) {
+				return nil, &rpcError{-32602, "tool unavailable or invalid parameters"}
+			}
 			return nil, &rpcError{-32001, "tool result withheld"}
 		}
 		*matched = out
@@ -231,4 +222,48 @@ func (g *MCPGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !started {
 		w.WriteHeader(http.StatusUnauthorized)
 	}
+}
+
+// Invoke runs a buffered in-process call through the same allowlist, adapter,
+// scope and active-version fences as a socket request.
+func (g *MCPGateway) Invoke(ctx context.Context, token ScopedToken, name string, args json.RawMessage) (ToolResult, error) {
+	var scope TokenScope
+	if err := g.tokens.WithScope(ctx, token.JTI, func(s TokenScope) error { scope = s; return nil }); err != nil {
+		return ToolResult{}, err
+	}
+	out, err := g.call(ctx, scope, name, args)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	err = g.tokens.WithScope(ctx, token.JTI, func(s TokenScope) error {
+		if out.WithActive != nil {
+			return out.WithActive(ctx, int(min(s.DestClearance, s.AllowedSpaces[out.SpaceID])), func() error { return nil })
+		}
+		return nil
+	})
+	if err != nil {
+		return ToolResult{}, err
+	}
+	return out, nil
+}
+
+var errMCPParams = errors.New("tool unavailable or invalid parameters")
+
+func (g *MCPGateway) call(ctx context.Context, scope TokenScope, name string, args json.RawMessage) (ToolResult, error) {
+	if len(args) == 0 {
+		args = json.RawMessage("{}")
+	}
+	tool, found := g.tools[name]
+	if _, allowed := scope.AllowedTools[name]; !allowed || !found || args[0] != '{' || !json.Valid(args) {
+		return ToolResult{}, errMCPParams
+	}
+	out, err := tool.Call(ctx, scope.clone(), args)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	cap, allowed := scope.AllowedSpaces[out.SpaceID]
+	if !allowed || !out.EgressRank.valid() || out.EgressRank > min(cap, scope.DestClearance) {
+		return ToolResult{}, errUnauthorized
+	}
+	return out, nil
 }

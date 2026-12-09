@@ -541,14 +541,15 @@ func (c *cockpit) servePTY(ctx context.Context, conn net.Conn, r io.Reader, t PT
 }
 
 type StreamEvent struct {
-	WriterEpoch int64  `json:"-"`
-	GrantEpoch  int64  `json:"-"`
-	Type        string `json:"type"`
-	MatterID    string `json:"matter_id"`
-	RunID       string `json:"run_id"`
-	StepID      string `json:"step_id,omitempty"`
-	Delta       string `json:"delta,omitempty"`
-	State       string `json:"state,omitempty"`
+	WithActive  func(context.Context, func() error) error `json:"-"`
+	WriterEpoch int64                                     `json:"-"`
+	GrantEpoch  int64                                     `json:"-"`
+	Type        string                                    `json:"type"`
+	MatterID    string                                    `json:"matter_id"`
+	RunID       string                                    `json:"run_id"`
+	StepID      string                                    `json:"step_id,omitempty"`
+	Delta       string                                    `json:"delta,omitempty"`
+	State       string                                    `json:"state,omitempty"`
 }
 
 // Slow consumers reconnect and refresh their projections. Never block a kernel
@@ -630,7 +631,13 @@ func (c *cockpit) stream(r *http.Request, t PTYTicket, events <-chan StreamEvent
 			if err != nil {
 				return err
 			}
-			if err := visit(func() error { return send(wsText, p) }); err != nil {
+			if err := visit(func() error {
+				write := func() error { return send(wsText, p) }
+				if event.WithActive != nil {
+					return event.WithActive(r.Context(), write)
+				}
+				return write()
+			}); err != nil {
 				return err
 			}
 			if event.Type == "dag.node_state" && (event.State == "succeeded" || event.State == "failed") && event.WriterEpoch != 0 {

@@ -15,6 +15,7 @@ import (
 	"slices"
 
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -22,7 +23,9 @@ import (
 
 	"ayinos/axis"
 	"ayinos/cmd/internal/registry"
+	"ayinos/feishu"
 	"ayinos/lens"
+	"ayinos/strata"
 	"ayinos/vessel"
 	"ayinos/web"
 )
@@ -104,6 +107,7 @@ type chatMessage struct {
 }
 type chatAttempt struct {
 	externalGroup bool
+	evidence      *chatEvidence
 	axis.DispatchStep
 	lease, run, matter, space, envoy string
 	rank                             axis.EgressRank
@@ -137,14 +141,14 @@ func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, step
 		return "", 0, axis.ErrAccessDenied
 	}
 	inScope := slices.ContainsFunc(p.IAM.Spaces, func(pattern string) bool { ok, _ := path.Match(pattern, spaceID); return ok })
-	if !inScope && !(j.externalGroup && rank == axis.T2Shareable && strings.HasPrefix(spaceID, "external:")) {
+	if j.externalGroup && (rank != axis.T2Shareable || !strings.HasPrefix(spaceID, "external:")) || !j.externalGroup && !inScope {
 		return "", 0, axis.ErrAccessDenied
 	}
 	board, err := a.kernel.RecentChatHistory(ctx, runID, stepID, matterID, spaceID, rank)
 	if err != nil {
 		return "", 0, err
 	}
-	messages := []chatMessage{{"system", p.Persona.RolePrompt + "\n" + p.Persona.ResponseStyle}}
+	messages := []any{chatMessage{"system", p.Persona.RolePrompt + "\n" + p.Persona.ResponseStyle}}
 	for _, b := range board {
 		role := "assistant"
 		if b.HumanAuthored() {
@@ -153,83 +157,226 @@ func (a *application) runLiveDeepSeek(ctx context.Context, matterID, runID, step
 		messages = append(messages, chatMessage{role, b.Summary})
 	}
 	messages = append(messages, chatMessage{"user", prompt})
-	data, err := json.Marshal(struct {
-		Model    string        `json:"model"`
-		Stream   bool          `json:"stream"`
-		Messages []chatMessage `json:"messages"`
-	}{a.providers.deepseekModel, true, messages})
+	defs := a.readTools()
+	allowed := map[string]struct{}{}
+	names := map[string]string{}
+	schemas := []any{}
+	for _, name := range p.IAM.Tools {
+		def, ok := defs[name]
+		if !ok || j.externalGroup && name != "strata.search" || name == "ops.read.health" && (spaceID != "owner:personal" || j.grant.Actor != axis.AuthenticatedIdentity("owner", "human")) {
+			continue
+		}
+		wire := strings.ReplaceAll(name, ".", "_")
+		allowed[name] = struct{}{}
+		names[wire] = name
+		schemas = append(schemas, map[string]any{"type": "function", "function": map[string]any{"name": wire, "description": def.Description, "parameters": def.InputSchema}})
+	}
+	deadline, _ := ctx.Deadline()
+	token, err := a.issueToken(ctx, deepSeekRoute, vessel.TokenScope{Subject: "run:" + runID, MatterID: matterID, RunID: runID, StepID: stepID, LeaseID: j.lease, WriterEpoch: 1, GrantEpoch: j.grant.Epoch, DestClearance: vessel.EgressRank(rank), AllowedSpaces: map[string]vessel.EgressRank{spaceID: vessel.EgressRank(rank)}, AllowedTools: allowed, ExpiresAt: deadline})
 	if err != nil {
 		return "", 0, err
 	}
+	defer a.tokens.Revoke(token.JTI)
+	if j.evidence == nil {
+		j.evidence = &chatEvidence{}
+	}
+	j.evidence.token = token.JTI
+	ctx = context.WithValue(ctx, chatEvidenceKey{}, j.evidence)
+	var accumulated strings.Builder
+	total := 0
+	for turn := 0; turn < 6; turn++ {
+		payload := map[string]any{"model": a.providers.deepseekModel, "stream": true, "messages": messages}
+		if len(schemas) > 0 {
+			payload["tools"] = schemas
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return "", total, err
+		}
+		result, err := a.deepSeekTurn(ctx, runID, rank, data, onDelta)
+		tokens := result.tokens
+		if tokens == 0 && err == nil {
+			tokens = (len(data) + len(result.content) + 3) / 4
+		}
+		total += tokens
+		if err != nil {
+			return "", total, err
+		}
+		accumulated.WriteString(result.content)
+		if result.finish == "stop" {
+			return accumulated.String(), total, nil
+		}
+		if turn == 5 {
+			break
+		}
+		messages = append(messages, map[string]any{"role": "assistant", "content": result.content, "tool_calls": result.calls})
+		for _, call := range result.calls {
+			name, ok := names[call.Function.Name]
+			if !ok {
+				return "", total, errors.New("DeepSeek requested an unavailable tool")
+			}
+			out, err := a.mcp.Invoke(ctx, token, name, json.RawMessage(call.Function.Arguments))
+			if err != nil && !errors.Is(err, errLocalChat) {
+				return "", total, err
+			}
+			content := "Tool result withheld"
+			if err == nil {
+				content = out.Text
+				if len(content) > 4096 {
+					content = strings.ToValidUTF8(content[:4093], "") + "…"
+				}
+			}
+			messages = append(messages, map[string]string{"role": "tool", "tool_call_id": call.ID, "content": content})
+			if errors.Is(err, errLocalChat) {
+				break
+			}
+		}
+	}
+	return "", total, errors.New("DeepSeek reached the six-turn limit")
+}
+
+var errLocalChat = errors.New(feishu.ClearanceNotice)
+
+type chatEvidenceKey struct{}
+type chatEvidence struct {
+	mu    sync.Mutex
+	token string
+	refs  []strata.VersionRef
+}
+
+func (e *chatEvidence) deliver(ctx context.Context, a *application, cap vessel.EgressRank, send func() error) error {
+	e.mu.Lock()
+	refs := slices.Clone(e.refs)
+	e.mu.Unlock()
+	if len(refs) == 0 {
+		return send()
+	}
+	return a.user.WithActiveVersions(ctx, refs, int(cap), send)
+}
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+type deepSeekResult struct {
+	content, finish string
+	calls           []toolCall
+	tokens          int
+}
+
+func (a *application) deepSeekTurn(ctx context.Context, runID string, rank axis.EgressRank, data []byte, onDelta func(string)) (deepSeekResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.deepseek.com/v1/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return "", 0, err
+		return deepSeekResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.providers.deepseekKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := a.sentinel.Client(runID, "deepseek-official", vessel.EgressRank(rank)).Do(req)
 	if err != nil {
-		return "", 0, err
+		return deepSeekResult{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("DeepSeek HTTP %d", resp.StatusCode)
+		return deepSeekResult{}, fmt.Errorf("DeepSeek HTTP %d", resp.StatusCode)
 	}
-	reply, tokens, err := readDeepSeekStream(resp.Body, onDelta)
-	if tokens == 0 {
-		chars := utf8.RuneCountInString(reply)
-		for _, m := range messages {
-			chars += utf8.RuneCountInString(m.Content)
-		}
-		tokens = (chars + 3) / 4
-	}
-	return reply, tokens, err
+	return readDeepSeekStream(resp.Body, onDelta)
 }
-
-func readDeepSeekStream(body io.Reader, onDelta func(string)) (string, int, error) {
+func readDeepSeekStream(body io.Reader, onDelta func(string)) (deepSeekResult, error) {
+	var out deepSeekResult
 	scan := bufio.NewScanner(body)
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	var reply strings.Builder
-	var tokens int
+	size := 0
 	for scan.Scan() {
 		data, ok := strings.CutPrefix(scan.Text(), "data:")
 		if !ok {
 			continue
 		}
 		data = strings.TrimSpace(data)
-		if data == "[DONE]" && reply.Len() > 0 {
-			return reply.String(), tokens, nil
+		if data == "[DONE]" {
+			out.content = reply.String()
+			if out.finish == "" && reply.Len() > 0 && len(out.calls) == 0 {
+				out.finish = "stop"
+			}
+			switch out.finish {
+			case "stop":
+				if len(out.calls) == 0 && reply.Len() > 0 {
+					return out, nil
+				}
+			case "tool_calls":
+				if len(out.calls) > 0 {
+					ids := map[string]bool{}
+					for _, c := range out.calls {
+						if c.ID == "" || ids[c.ID] || c.Function.Name == "" || !json.Valid([]byte(c.Function.Arguments)) {
+							return out, errors.New("invalid tool call")
+						}
+						ids[c.ID] = true
+					}
+					return out, nil
+				}
+			}
+			return out, errors.New("incomplete DeepSeek turn")
+		}
+		size += len(data)
+		if size > 4<<20 {
+			return out, errors.New("DeepSeek response exceeded limit")
 		}
 		var chunk struct {
-			Choices []struct{ Delta struct{ Content string } }
-			Usage   struct {
-				TotalTokens int `json:"total_tokens"`
+			Choices []struct {
+				Delta struct {
+					Content string
+					Calls   []struct {
+						Index int
+						toolCall
+					} `json:"tool_calls"`
+				}
+				Finish string `json:"finish_reason"`
+			}
+			Usage struct {
+				Total int `json:"total_tokens"`
 			}
 			Error json.RawMessage
 		}
 		if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Error) > 0 && string(chunk.Error) != "null" {
-			return "", tokens, errors.New("invalid DeepSeek stream")
+			return out, errors.New("invalid DeepSeek stream")
 		}
-		if chunk.Usage.TotalTokens > 0 {
-			tokens = chunk.Usage.TotalTokens
+		if chunk.Usage.Total > 0 {
+			out.tokens = chunk.Usage.Total
 		}
 		if len(chunk.Choices) == 0 {
 			continue
 		}
-		delta := chunk.Choices[0].Delta.Content
-		if reply.Len()+len(delta) > 4<<20 {
-			return "", tokens, errors.New("DeepSeek reply exceeded limit")
+		c := chunk.Choices[0]
+		if out.finish != "" {
+			return out, errors.New("unexpected data after finish")
 		}
-		reply.WriteString(delta)
-		if delta != "" && onDelta != nil {
-			onDelta(delta)
+		for _, part := range c.Delta.Calls {
+			if part.Index < 0 || part.Index >= 16 {
+				return out, errors.New("invalid tool call index")
+			}
+			for len(out.calls) <= part.Index {
+				out.calls = append(out.calls, toolCall{Type: "function"})
+			}
+			call := &out.calls[part.Index]
+			call.ID += part.ID
+			call.Function.Name += part.Function.Name
+			call.Function.Arguments += part.Function.Arguments
 		}
+		reply.WriteString(c.Delta.Content)
+		if onDelta != nil && c.Delta.Content != "" {
+			onDelta(c.Delta.Content)
+		}
+		out.finish = c.Finish
 	}
 	if err := scan.Err(); err != nil {
-		return "", tokens, err
+		return out, err
 	}
-	return "", tokens, io.ErrUnexpectedEOF
+	return out, io.ErrUnexpectedEOF
 }
 
 func chatSummary(s string) string {
@@ -246,9 +393,15 @@ func (a *application) executeChat(ctx context.Context, j chatAttempt, cardDelta 
 		a.failUnstartedChat(ctx, j, start)
 		return "", err
 	}
+	if j.evidence == nil {
+		j.evidence = &chatEvidence{}
+	}
 	ctx = context.WithValue(ctx, chatAttemptKey{}, j)
 	event := web.StreamEvent{WriterEpoch: 1, GrantEpoch: j.grant.Epoch, Type: "step.delta", RunID: j.run, MatterID: j.matter, StepID: j.ID}
 	reply, tokens, err := a.runLiveDeepSeek(ctx, j.matter, j.run, j.ID, j.space, j.rank, j.envoy, j.Goal, func(delta string) {
+		event.WithActive = func(ctx context.Context, send func() error) error {
+			return j.evidence.deliver(ctx, a, vessel.EgressRank(j.rank), send)
+		}
 		event.Delta = delta
 		a.stream.Publish(event)
 		if cardDelta != nil {
@@ -259,11 +412,22 @@ func (a *application) executeChat(ctx context.Context, j chatAttempt, cardDelta 
 	defer stop()
 	state := "succeeded"
 	if err == nil {
-		err = a.kernel.CompleteChatStep(j.grant.Context(end), j.run, j.ID, j.lease, 1, j.matter, j.rank, chatSummary(j.Goal), chatSummary(reply))
+		summary := chatSummary(reply)
+		// Source versions can be withdrawn later. Keep an independent receipt
+		// in durable history instead of replaying text derived from Strata.
+		if len(j.evidence.refs) > 0 {
+			summary = "本轮已查询 Strata；后续对话需重新检索。"
+		}
+		err = a.kernel.CompleteChatStep(j.grant.Context(end), j.run, j.ID, j.lease, 1, j.matter, j.rank, chatSummary(j.Goal), summary)
 	}
 	if err != nil {
+		if errors.Is(err, errLocalChat) {
+			event.WithActive = nil
+			event.Delta = errLocalChat.Error()
+			a.stream.Publish(event)
+		}
 		state = "failed"
-		if e := a.kernel.SettleStrategyStep(end, j.run, j.ID, j.lease, 1, axis.StepFailed); e != nil {
+		if e := a.kernel.SettleStrategyStep(end, j.run, j.ID, j.lease, 1, axis.StepFailed); e != nil && !(errors.Is(e, axis.ErrTransition) && errors.Is(err, errLocalChat)) {
 			return "", errors.Join(err, e)
 		}
 	}

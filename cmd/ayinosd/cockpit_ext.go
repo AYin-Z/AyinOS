@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -296,7 +297,11 @@ func (a *application) decideApproval(ctx context.Context, c caller, id, digest, 
 // strategy transition. The token or card binding is verified at that epoch.
 func (a *application) decideL2(ctx context.Context, c caller, d axis.GateApprovalDecision, authorize func(run string, epoch int64, visit func() error) error) error {
 	d.Actor = c.actor()
-	return a.kernel.DecideGateApproval(ctx, d, func(runID string, epoch int64, commit func() error) error {
+	var applied *axis.RunSnapshot
+	var matter axis.Matter
+	var approval axis.GateApproval
+	var grantEpoch int64
+	err := a.kernel.DecideGateApproval(ctx, d, func(runID string, epoch int64, commit func() error) error {
 		return authorize(runID, epoch, func() error {
 			run, err := a.kernel.GetRun(ctx, runID)
 			if err != nil {
@@ -312,13 +317,41 @@ func (a *application) decideL2(ctx context.Context, c caller, d axis.GateApprova
 			if _, err := a.writable(ctx, c, m); err != nil {
 				return err
 			}
+			if run.State == "waiting_gate" {
+				pending, err := a.kernel.PendingGateApprovals(ctx, runID)
+				if err != nil {
+					return err
+				}
+				for _, item := range pending {
+					if item.ID == d.ID {
+						approval = item
+						break
+					}
+				}
+			}
 			if err := commit(); err != nil {
 				return err
+			}
+			if approval.ID != "" {
+				applied = &run
+				matter = m
+				grantEpoch = epoch
 			}
 			a.stream.Publish(web.StreamEvent{Type: "approval.decided", MatterID: m.ID, RunID: run.ID, State: d.Decision})
 			return nil
 		})
 	})
+	if err == nil && applied != nil && d.Decision == "approve" {
+		a.serving.Go(func() { a.launchApproved(a.lifetime, *applied, matter, grantEpoch, approval) })
+	}
+	if err == nil && applied != nil && d.Decision == "reject" && strings.HasPrefix(approval.ID, "codex-") && a.feishu != nil {
+		a.serving.Go(func() {
+			if e := a.feishu.finishCommand(a.lifetime, applied.ID); e != nil {
+				log.Print("Feishu rejection card awaits reconciliation")
+			}
+		})
+	}
+	return err
 }
 
 func (a *application) decideWebApproval(w http.ResponseWriter, r *http.Request, c caller) error {

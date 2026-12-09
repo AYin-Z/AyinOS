@@ -463,7 +463,23 @@ func TestConcurrentStepReplayAndBudget(t *testing.T) {
 	must(t, k.ApplyStrategyEvent(ctx, "s", StrategyEvent{GateDecided, "s-turn-1/continue", json.RawMessage(`{"approved":true}`)}))
 	e = settleStep(t, k, "s", true, StepResult{NeedsWrite: true})
 	must(t, k.ApplyStrategyEvent(ctx, "s", e))
-	d, _ := lastDispatch(t, k, "s/worker")
+	worker := "s/worker"
+	pending, err := k.StrategyCommands(ctx, worker, 0)
+	must(t, err)
+	if len(pending) != 1 || pending[0].Kind != "RequestGate" || snapshot(t, k, worker).State != "waiting_gate" {
+		t.Fatal("child dispatched before authorization", pending)
+	}
+	var gate RequestGate
+	must(t, json.Unmarshal(pending[0].Arguments, &gate))
+	if err := k.ApplyStrategyEvent(ctx, worker, StrategyEvent{GateDecided, gate.ID, json.RawMessage(`{"approved":true}`)}); !errors.Is(err, ErrAccessDenied) {
+		t.Fatal("unbound decision", err)
+	}
+	grant(t, k, "owner", "project", "write", 3)
+	grant(t, k, "owner", "project", "read_full", 3)
+	item := GateApproval{ID: "review-worker", StepID: gate.StepID, ExpectedWriterEpoch: 1, Run: worker, Level: "L2", Digest: ArtifactDigest("worker"), Title: "worker", Host: "S1", Path: "work", Rollback: "discard", Expires: k.clock.Now().Add(time.Minute)}
+	must(t, k.RegisterGateApproval(ctx, item))
+	must(t, k.DecideGateApproval(ctx, GateApprovalDecision{ID: item.ID, Digest: item.Digest, Decision: "approve", Actor: AuthenticatedIdentity("owner", "human")}, func(_ string, _ int64, commit func() error) error { return commit() }))
+	d, _ := lastDispatch(t, k, worker)
 	if d.ReadOnly || d.AdapterKind != "codex" {
 		t.Fatal(d)
 	}

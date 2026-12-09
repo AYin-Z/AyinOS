@@ -28,7 +28,7 @@ func (k *Kernel) EnsureOwnerSpace(ctx context.Context) error {
 func (k *Kernel) GetMatter(ctx context.Context, id string) (Matter, error) {
 	m := Matter{ID: id}
 	err := k.submit(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, "SELECT title,domain,asset_domain,space_id,max_egress_rank,budget_limit_microusd,token_limit,token_spent,budget_spent_microusd FROM matters WHERE id=? AND space_id!='system:legacy'", id).Scan(&m.Title, &m.Domain, &m.AssetDomain, &m.SpaceID, &m.MaxEgressRank, &m.BudgetLimitMicrousd, &m.TokenLimit, &m.TokensSpent, &m.SpentMicrousd)
+		return tx.QueryRowContext(ctx, "SELECT state,title,domain,asset_domain,space_id,max_egress_rank,budget_limit_microusd,token_limit,token_spent,budget_spent_microusd FROM matters WHERE id=? AND space_id!='system:legacy'", id).Scan(&m.State, &m.Title, &m.Domain, &m.AssetDomain, &m.SpaceID, &m.MaxEgressRank, &m.BudgetLimitMicrousd, &m.TokenLimit, &m.TokensSpent, &m.SpentMicrousd)
 	})
 	return m, err
 }
@@ -360,4 +360,61 @@ func (k *Kernel) RunInputSpaces(ctx context.Context, run string) ([]string, erro
 		return rows.Err()
 	})
 	return out, err
+}
+
+// delegateRead derives an attempt grant from an authenticated human's existing full-read grant.
+func (t transition) delegateRead(g HumanGrant, run, space string, cap EgressRank) error {
+	for rank := cap; rank >= 0; rank-- {
+		d, err := evaluateGrant(t.ctx, t.tx, GrantKey{g.Actor.id, space, "read_full"}, rank)
+		if err != nil {
+			return err
+		}
+		if d.GrantEpoch != g.Epoch {
+			return ErrAccessDenied
+		}
+		if d.Allowed {
+			_, err = t.tx.ExecContext(t.ctx, `INSERT INTO space_grants(principal_id,space_id,role,max_egress_rank,grant_epoch) VALUES(?,?,'read_full',?,?) ON CONFLICT DO NOTHING`, "run:"+run, space, rank, d.GrantEpoch)
+			return err
+		}
+	}
+	return nil
+}
+
+// QuarantineLiveChat records a local classification without admitting content
+// above the Matter ceiling. Only the authenticated owner's current chat lease
+// can be restricted this way. No read grant or clearance changes.
+func (k *Kernel) QuarantineLiveChat(ctx context.Context, run, step, lease string, g HumanGrant) error {
+	if g.Actor != AuthenticatedIdentity("owner", "human") {
+		return ErrAccessDenied
+	}
+	return k.orchestrationTx(ctx, func(t transition) error {
+		d, err := evaluateGrant(ctx, t.tx, GrantKey{"owner", g.SpaceID, "read_full"}, T0LocalOnly)
+		if err != nil {
+			return err
+		}
+		if !d.Allowed || d.GrantEpoch != g.Epoch {
+			return ErrAccessDenied
+		}
+		var active bool
+		err = t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM live_chat_leases c JOIN leases l ON l.id=c.lease JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id JOIN matters m ON m.id=r.matter_id WHERE r.id=? AND r.writer_epoch=1 AND r.state='running' AND s.id=? AND l.id=? AND l.state='running' AND m.space_id=?)`, run, step, lease, g.SpaceID).Scan(&active)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return ErrTransition
+		}
+		if err := releaseLeaseTx(ctx, t.tx, lease, "failed", k.timestamp()); err != nil {
+			return err
+		}
+		if err := t.event(run, StrategyEvent{Kind: StepFailed, SourceID: step}, false); err != nil {
+			return err
+		}
+		if err := changed(t.tx.ExecContext(ctx, "UPDATE v2_runs SET taint_egress_rank=3 WHERE id=? AND state='failed'", run)); err != nil {
+			return err
+		}
+		if k.beforePromotion != nil {
+			return k.beforePromotion(ctx, run, T0LocalOnly)
+		}
+		return nil
+	})
 }

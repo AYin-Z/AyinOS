@@ -524,3 +524,7 @@ find ~/.hermes/scripts -maxdepth 1 -type f | wc -l
 | **CAS** | 内容寻址存储（Content-Addressable Storage） |
 | **Tier-0** | 最高隐私等级的个人原始数据 |
 | **Restic 依赖** | 备份/导出脚本对旧服务或旧 release 的硬引用 |
+
+### W1 · Stage A 调用方与迁移范围
+
+飞书普通消息与 Cockpit 对话共用 Sentinel 和只读 MCPGateway。飞书显式 `/codex` 与 Cockpit 的 L2 决定共用 Axis 等待门，批准后复用 Vessel 的子进程 Runner、Bubblewrap 及按租约分配的 cgroup。原宿主状态 MCP、Paseo 和带外运维按原登记独立运行。新入口的验收覆盖网络命名空间、隔离工作树、来源撤权与重复决定。

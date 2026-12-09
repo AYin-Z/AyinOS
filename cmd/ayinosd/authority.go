@@ -45,12 +45,18 @@ func (f *sandboxFence) promote(ctx context.Context, run string, rank axis.Egress
 func (a *application) withRunRank(ctx context.Context, id string, visit func(vessel.EgressRank) error) error {
 	return a.kernel.WithGrantEpoch(ctx, func(epoch int64) error {
 		run, err := a.kernel.GetRun(ctx, id)
+		if j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt); ok && err == nil && run.ID == j.run && run.State == "failed" && run.TaintEgressRank == axis.T0LocalOnly {
+			return errLocalChat
+		}
 		if err != nil || run.State != "running" {
 			return axis.ErrAccessDenied
 		}
 		if j, ok := ctx.Value(chatAttemptKey{}).(chatAttempt); ok {
-			if j.grant.Epoch != epoch || run.MatterID != j.matter || run.WriterEpoch != 1 || run.ID != j.run || run.TaintEgressRank > j.rank {
+			if j.grant.Epoch != epoch || run.MatterID != j.matter || run.WriterEpoch != 1 || run.ID != j.run {
 				return axis.ErrAccessDenied
+			}
+			if run.TaintEgressRank > j.rank {
+				return errLocalChat
 			}
 			spaces, err := a.kernel.RunInputSpaces(ctx, id)
 			if err != nil {
@@ -60,7 +66,21 @@ func (a *application) withRunRank(ctx context.Context, id string, visit func(ves
 				return axis.ErrAccessDenied
 			}
 		}
-		return visit(vessel.EgressRank(run.TaintEgressRank))
+		send := func() error { return visit(vessel.EgressRank(run.TaintEgressRank)) }
+		if jti, ok := ctx.Value(sandboxModelTokenKey{}).(string); ok {
+			return a.tokens.WithScopeAtEpoch(ctx, jti, epoch, func(scope vessel.TokenScope) error {
+				if scope.RunID != run.ID || scope.MatterID != run.MatterID || scope.WriterEpoch != run.WriterEpoch || vessel.EgressRank(run.TaintEgressRank) > scope.DestClearance {
+					return axis.ErrAccessDenied
+				}
+				return send()
+			})
+		}
+		if evidence, ok := ctx.Value(chatEvidenceKey{}).(*chatEvidence); ok {
+			return a.tokens.WithScopeAtEpoch(ctx, evidence.token, epoch, func(scope vessel.TokenScope) error {
+				return evidence.deliver(ctx, a, scope.DestClearance, send)
+			})
+		}
+		return send()
 	})
 }
 
@@ -153,6 +173,27 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 	if cap < vessel.T2Shareable {
 		return vessel.ToolResult{}, axis.ErrAccessDenied
 	}
+	// The local coordinator may discover a restricted match. Quarantine the
+	// authorized owner attempt before a result can enter the cloud transcript.
+	if j, live := ctx.Value(chatAttemptKey{}).(chatAttempt); live && !j.externalGroup && j.grant.Actor == axis.AuthenticatedIdentity("owner", "human") && j.space == args.Space && j.run == scope.RunID {
+		local, err := a.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: "owner", SpaceID: j.space, Role: "read_full"}, axis.T0LocalOnly)
+		if err != nil {
+			return vessel.ToolResult{}, err
+		}
+		if local.Allowed && local.GrantEpoch == scope.GrantEpoch {
+			found, err := a.user.MatchesLocalOnly(ctx, j.space, args.Query)
+			if err != nil {
+				return vessel.ToolResult{}, err
+			}
+			if found {
+				err = a.kernel.QuarantineLiveChat(ctx, j.run, j.ID, j.lease, j.grant)
+				if err != nil {
+					return vessel.ToolResult{}, err
+				}
+				return vessel.ToolResult{}, errLocalChat
+			}
+		}
+	}
 	records, err := a.user.QueryActive(ctx, strata.QueryFilter{SpaceIDs: []string{args.Space}, MaxEgressRank: int(cap), Query: args.Query, Limit: 100})
 	if err != nil {
 		return vessel.ToolResult{}, err
@@ -182,11 +223,15 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 	result.WithActive = func(ctx context.Context, clearance int, send func() error) error {
 		// MCP invokes this inside the Axis delivery fence. A later input
 		// may have raised this run above the destination of the captured token.
-		run, err := a.kernel.GetRun(ctx, scope.RunID)
-		if err != nil || run.State != "running" || run.TaintEgressRank > axis.EgressRank(scope.DestClearance) {
-			return axis.ErrAccessDenied
+		if err := a.checkToolRun(ctx, scope); err != nil {
+			return err
 		}
 		return a.user.WithActiveVersions(ctx, refs, clearance, send)
+	}
+	if evidence, ok := ctx.Value(chatEvidenceKey{}).(*chatEvidence); ok {
+		evidence.mu.Lock()
+		evidence.refs = append(evidence.refs, refs...)
+		evidence.mu.Unlock()
 	}
 	result.Text = string(body)
 	return result, err

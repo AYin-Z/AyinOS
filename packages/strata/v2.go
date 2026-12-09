@@ -127,23 +127,9 @@ func (s *Reader) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV
 	if err != nil {
 		return nil, err
 	}
-	statement := `SELECT e.body,e.text,coalesce(m.egress_rank,?),coalesce(m.authority_rank,?) FROM events e
-		LEFT JOIN event_meta m ON m.space=e.space AND m.id=e.id`
-	args := []any{EgressLocalOnly, LegacyAuthorityRank, string(spaces), EgressLocalOnly, filter.MaxEgressRank}
-	if filter.Query != "" {
-		statement += ` JOIN search f ON f.space=e.space AND f.id=e.id`
-	}
-	statement += ` WHERE e.space IN (SELECT value FROM json_each(?)) AND coalesce(m.egress_rank,?)<=?
-		AND (m.id IS NOT NULL OR json_extract(CAST(e.body AS TEXT),'$.schema_version')='1.0')` + activeEvent
-	if filter.EventID != "" {
-		statement += " AND e.id=?"
-		args = append(args, filter.EventID)
-	}
-	if filter.Query != "" {
-		statement += ` AND search MATCH ?`
-		args = append(args, filter.Query)
-	}
-	statement += ` ORDER BY e.id,e.space LIMIT ?`
+	from, args := activeQuery(filter, string(spaces))
+	statement := `SELECT e.body,e.text,coalesce(m.egress_rank,3),coalesce(m.authority_rank,?)` + from + ` ORDER BY e.id,e.space LIMIT ?`
+	args = append([]any{LegacyAuthorityRank}, args...)
 	rows, err := s.db.QueryContext(ctx, statement, append(args, filter.Limit)...)
 	if err != nil {
 		return nil, err
@@ -167,4 +153,36 @@ func (s *Reader) QueryActive(ctx context.Context, filter QueryFilter) ([]RecordV
 		records = append(records, r)
 	}
 	return records, rows.Err()
+}
+
+func activeQuery(filter QueryFilter, spaces string) (string, []any) {
+	statement := ` FROM events e LEFT JOIN event_meta m ON m.space=e.space AND m.id=e.id`
+	args := []any{spaces, EgressLocalOnly, filter.MaxEgressRank}
+	if filter.Query != "" {
+		statement += ` JOIN search f ON f.space=e.space AND f.id=e.id`
+	}
+	statement += ` WHERE e.space IN (SELECT value FROM json_each(?)) AND coalesce(m.egress_rank,?)<=?
+		AND (m.id IS NOT NULL OR json_extract(CAST(e.body AS TEXT),'$.schema_version')='1.0')` + activeEvent
+	if filter.EventID != "" {
+		statement += " AND e.id=?"
+		args = append(args, filter.EventID)
+	}
+	if filter.Query != "" {
+		statement += ` AND search MATCH ?`
+		args = append(args, filter.Query)
+	}
+
+	return statement, args
+}
+
+// MatchesLocalOnly classifies a local search without loading event bodies into a cloud-bound buffer.
+func (s *Reader) MatchesLocalOnly(ctx context.Context, space, query string) (bool, error) {
+	spaces, err := json.Marshal([]string{space})
+	if err != nil {
+		return false, err
+	}
+	from, args := activeQuery(QueryFilter{Query: query, MaxEgressRank: EgressLocalOnly}, string(spaces))
+	var found bool
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+from+` AND coalesce(m.egress_rank,3)=3)`, args...).Scan(&found)
+	return found, err
 }

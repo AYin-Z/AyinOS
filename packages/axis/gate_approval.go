@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -49,6 +51,13 @@ func (k *Kernel) RegisterGateApproval(ctx context.Context, a GateApproval) error
 		return ErrTransition
 	}
 	return k.submit(ctx, func(tx *sql.Tx) error {
+		var repo, goal string
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(plan,'$.single.repository'),''),coalesce(json_extract(plan,'$.goal'),'') FROM strategy_runs WHERE run=?`, a.Run).Scan(&repo, &goal); err != nil {
+			return err
+		}
+		if repo != "" && (a.Title != goal || a.Path != repo || a.Host != "S1" || a.Rollback != CodexRollback || a.Digest != CodexActionDigest(repo, goal, a.StepID, a.ExpectedWriterEpoch)) {
+			return ErrAccessDenied
+		}
 		if a.Expires.UnixMilli() <= k.clock.Now().UnixMilli() {
 			return ErrTransition
 		}
@@ -150,11 +159,53 @@ func (t transition) applyGateApproval(run string, d GateApprovalDecision) error 
 	if !live {
 		return ErrTransition
 	}
+	if strings.HasSuffix(gate, "/authorize") {
+		var plan string
+		if err := t.tx.QueryRowContext(ctx, "SELECT plan FROM strategy_runs WHERE run=?", run).Scan(&plan); err != nil {
+			return err
+		}
+		var p RunPlan
+		if err := json.Unmarshal([]byte(plan), &p); err != nil {
+			return err
+		}
+		if p.Single.Repository == "" && d.Decision == "approve" {
+			key := GrantKey{d.Actor.id, space, "read_full"}
+			acl, err := evaluateGrant(ctx, t.tx, key, rank)
+			if err != nil {
+				return err
+			}
+			if !acl.Allowed {
+				return ErrAccessDenied
+			}
+			if err := t.delegateRead(HumanGrant{Actor: d.Actor, Epoch: acl.GrantEpoch}, run, space, rank); err != nil {
+				return err
+			}
+		}
+		if repo := p.Single.Repository; repo != "" {
+			source, ok := k.RepositorySource(repo)
+			if !ok || d.Actor != AuthenticatedIdentity("owner", "human") || d.Digest != CodexActionDigest(repo, p.Goal, step, writer) {
+				return ErrAccessDenied
+			}
+			if d.Decision == "approve" {
+				key := GrantKey{d.Actor.id, source.SourceSpaceID, "read_full"}
+				acl, err := evaluateGrant(ctx, t.tx, key, source.MinEgressRank)
+				if err != nil {
+					return err
+				}
+				if !acl.Allowed {
+					return ErrAccessDenied
+				}
+				if err = t.delegateRead(HumanGrant{Actor: d.Actor, Epoch: acl.GrantEpoch}, run, source.SourceSpaceID, source.MinEgressRank); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	payload, err := json.Marshal(GateDecision{Approved: d.Decision == "approve"})
 	if err != nil {
 		return err
 	}
-	if err := t.event(run, StrategyEvent{Kind: GateDecided, SourceID: gate, Payload: payload}, false); err != nil {
+	if err := t.event(run, StrategyEvent{Kind: GateDecided, SourceID: gate, Payload: payload}, true); err != nil {
 		return err
 	}
 	ref := "gate-receipt-" + ArtifactDigest(d.ID)
@@ -170,4 +221,14 @@ func (t transition) applyGateApproval(run string, d GateApprovalDecision) error 
 	}
 	projection := sql.NullString{String: ref, Valid: rows == 1}
 	return changed(t.tx.ExecContext(ctx, `UPDATE l2_approvals SET decision=?,actor=?,delivery_id=?,receipt=?,applied_at_ms=? WHERE id=? AND decision=''`, d.Decision, d.Actor.id, d.DeliveryID, projection, k.clock.Now().UnixMilli(), d.ID))
+}
+
+const CodexRollback = "独立 git worktree，保留源仓库 HEAD"
+
+func CodexActionDigest(repo, task, step string, epoch int64) string {
+	raw, err := json.Marshal([]string{"codex", repo, task, step, strconv.FormatInt(epoch, 10)})
+	if err != nil {
+		panic(err)
+	}
+	return ArtifactDigest(string(raw))
 }

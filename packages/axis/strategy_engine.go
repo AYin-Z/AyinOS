@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -258,6 +259,11 @@ func (t transition) start(in StartRunInput) error {
 		if err := t.tx.QueryRowContext(t.ctx, "SELECT space_id FROM matters WHERE id=?", in.MatterID).Scan(&space); err != nil {
 			return err
 		}
+		if in.LiveChat {
+			if err := t.delegateRead(grant, in.ID, space, min(grant.Rank, cap)); err != nil {
+				return err
+			}
+		}
 		if err := t.delegateSummary(grant, in.ID, space, cap); err != nil {
 			return err
 		}
@@ -415,6 +421,9 @@ func (k *Kernel) settleStrategyStep(ctx context.Context, run, step, lease string
 				return err
 			}
 		}
+		if err := t.recordApprovedOutcome(run, step, lease, outcome); err != nil {
+			return err
+		}
 		if err := releaseLeaseTx(ctx, t.tx, lease, outcome, k.timestamp()); err != nil {
 			return err
 		}
@@ -530,6 +539,9 @@ func (t transition) event(run string, e StrategyEvent, internal bool) error {
 		if decision.Approved == nil {
 			return ErrTransition
 		}
+		if strings.HasSuffix(e.SourceID, "/authorize") && !internal {
+			return ErrAccessDenied
+		}
 		if phase != "waiting_gate" {
 			return ErrTransition
 		}
@@ -634,7 +646,7 @@ func (t transition) commit(r RunInput, view StrategyReadView, seq int64, blob js
 		}
 		return nil
 	}
-	if status.Outcome != "succeeded" && status.Outcome != "failed" {
+	if status.Outcome != "succeeded" && status.Outcome != "failed" && status.Outcome != "canceled" {
 		return ErrTransition
 	}
 	if err := changed(t.tx.ExecContext(t.ctx, `UPDATE v2_runs SET state=? WHERE id=? AND state='running' AND NOT EXISTS
@@ -940,4 +952,72 @@ func (k *Kernel) CancelRunCascade(ctx context.Context, run, reason string) (Casc
 		return CascadeResult{}, err
 	}
 	return out, nil
+}
+
+// FailBeforeSpawn reconciles host setup errors only while Axis still has
+// proof that the attempt could not have spawned into a prepared cgroup.
+func (k *Kernel) FailBeforeSpawn(ctx context.Context, run, step, lease string, epoch int64) error {
+	return k.orchestrationTx(ctx, func(t transition) error {
+		var ok bool
+		if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pre_cgroup_leases p JOIN leases l ON l.id=p.lease JOIN steps s ON s.id=l.step_id JOIN v2_runs r ON r.id=s.run_id WHERE l.id=? AND l.state='reserved' AND l.owner_instance_id=? AND s.id=? AND r.id=? AND r.writer_epoch=?)`, lease, k.instanceID, step, run, epoch).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return ErrTransition
+		}
+		if err := t.recordApprovedOutcome(run, step, lease, "failed"); err != nil {
+			return err
+		}
+		if err := releaseLeaseTx(ctx, t.tx, lease, "failed", k.timestamp()); err != nil {
+			return err
+		}
+		return t.event(run, StrategyEvent{Kind: StepFailed, SourceID: step}, false)
+	})
+}
+
+// FailInterruptedApprovals runs at startup after physical lease reconciliation.
+// A prior boot proves exit without consulting a reused PID or cgroup path.
+func (k *Kernel) FailInterruptedApprovals(ctx context.Context) error {
+	return k.orchestrationTx(ctx, func(t transition) error {
+		rows, err := t.tx.QueryContext(ctx, `SELECT r.id,s.id,l.id,l.state FROM l2_approvals a JOIN v2_runs r ON r.id=a.run JOIN steps s ON s.id=a.step AND s.run_id=r.id JOIN leases l ON l.step_id=s.id
+ WHERE a.gate=a.step||'/authorize' AND a.decision='approve' AND r.state='running' AND r.writer_epoch=a.writer_epoch AND l.kind='subprocess' AND l.owner_instance_id!=? AND (s.status IN ('failed','canceled','timed_out') OR l.boot_id!=?)`, k.instanceID, k.bootID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var attempts [][4]string
+		for rows.Next() {
+			var v [4]string
+			if err := rows.Scan(&v[0], &v[1], &v[2], &v[3]); err != nil {
+				return err
+			}
+			attempts = append(attempts, v)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, v := range attempts {
+			if err := t.recordApprovedOutcome(v[0], v[1], v[2], "failed"); err != nil {
+				return err
+			}
+			if v[3] != "released" {
+				if err := releaseLeaseTx(ctx, t.tx, v[2], "failed", k.timestamp()); err != nil {
+					return err
+				}
+			}
+			if err := t.event(v[0], StrategyEvent{Kind: StepFailed, SourceID: v[1]}, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// recordApprovedOutcome projects host-confirmed status only into single-source Matters.
+func (t transition) recordApprovedOutcome(run, step, lease, outcome string) error {
+	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO blackboard_entries(ref_id,matter_id,producer_run_id,kind,space_id,egress_rank,summary,created_at)
+ SELECT ?,m.id,r.id,'step_result',m.space_id,r.taint_egress_rank,?,? FROM v2_runs r JOIN matters m ON m.id=r.matter_id
+ WHERE r.id=? AND EXISTS(SELECT 1 FROM l2_approvals a WHERE a.run=r.id AND a.step=? AND a.decision='approve' AND a.gate=a.step||'/authorize')
+ AND NOT EXISTS(SELECT 1 FROM run_input_spaces i WHERE i.run_id=r.id AND i.space_id!=m.space_id)`, "s1:"+lease, "S1 "+outcome, t.k.timestamp(), run, step)
+	return err
 }

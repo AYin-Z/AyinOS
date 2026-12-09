@@ -14,6 +14,8 @@ import (
 	"ayinos/axis"
 	"ayinos/feishu"
 	"ayinos/lens"
+	"ayinos/strata"
+	"ayinos/vessel"
 	"ayinos/web"
 )
 
@@ -60,6 +62,7 @@ func (a *application) startFeishu(ctx context.Context, c config) error {
 		return err
 	}
 	live := &liveFeishu{lifetime: ctx, slots: make(chan struct{}, 32), app: a, config: f, inbox: inbox, bridge: b}
+	a.feishu = live
 	if err := live.resumeCards(ctx); err != nil {
 		return err
 	}
@@ -92,6 +95,9 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	a := f.app
 	if msg.SenderOpenID == "" {
 		return axis.ErrAccessDenied
+	}
+	if command, args := splitCommand(msg.Text); command == "/codex" {
+		return f.codexCommand(ctx, msg, args)
 	}
 	rank := axis.T1OwnerCloud
 	if f.config.SurfaceMode == "project_group" {
@@ -170,7 +176,7 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		if !ok {
 			return axis.ErrAccessDenied
 		}
-		chat = &chatAttempt{DispatchStep: step, lease: lease, run: run, matter: m.ID, space: m.SpaceID, rank: rank, grant: grant, externalGroup: f.config.SurfaceMode == "project_group"}
+		chat = &chatAttempt{evidence: &chatEvidence{}, DispatchStep: step, lease: lease, run: run, matter: m.ID, space: m.SpaceID, rank: rank, grant: grant, externalGroup: f.config.SurfaceMode == "project_group"}
 	}
 	if !msg.ReplyReserved {
 		if chat != nil {
@@ -320,8 +326,12 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 		} else {
 			digest = ""
 		}
+		commandStage := 0
+		if command, _ := splitCommand(msg.Text); command == "/codex" {
+			commandStage = 1
+		}
 		if mid == "" {
-			_, err := a.cockpitDB.ExecContext(ctx, `INSERT INTO card_runs(tenant,app,run,step,epoch,card_id,sequence,chat,actor,space,rank,needs_disable,inbound,thread,state,final_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, msg.Tenant, msg.App, run, step, grantEpoch, card, seq, msg.ChatID, msg.SenderOpenID, m.SpaceID, rank, u.Streaming, msg.MessageID, msg.ThreadKey, state, digest)
+			_, err := a.cockpitDB.ExecContext(ctx, `INSERT INTO card_runs(tenant,app,run,step,epoch,card_id,sequence,chat,actor,space,rank,needs_disable,inbound,thread,state,final_digest,command_stage) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, msg.Tenant, msg.App, run, step, grantEpoch, card, seq, msg.ChatID, msg.SenderOpenID, m.SpaceID, rank, u.Streaming, msg.MessageID, msg.ThreadKey, state, digest, commandStage)
 			return err
 		}
 		_, err := a.cockpitDB.ExecContext(ctx, "UPDATE card_runs SET message=? WHERE tenant=? AND app=? AND card_id=? AND message IS NULL", mid, msg.Tenant, msg.App, card)
@@ -361,8 +371,17 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 			reply, err := a.executeChat(cardCtx, *chat, func(delta string) { send(feishu.CardEvent{Delta: delta}) })
 			if err != nil {
 				reply = "回复生成失败"
+				if errors.Is(err, errLocalChat) {
+					reply = errLocalChat.Error()
+				}
 			}
-			send(feishu.CardEvent{Final: &feishu.CardFinal{Body: reply, Summary: chatSummary(reply)}})
+			send(feishu.CardEvent{Final: &feishu.CardFinal{Body: reply, Summary: chatSummary(reply), ClearanceDenied: errors.Is(err, errLocalChat)}})
+			return
+		}
+		if command, _ := splitCommand(msg.Text); command == "/codex" {
+			// A Cockpit decision can win before CardKit attaches. PrepareFinal
+			// resolves live bindings; a terminal run is reconciled after attachment.
+			send(feishu.CardEvent{Final: &feishu.CardFinal{Body: "请在 Cockpit 查看任务状态", Summary: "请在 Cockpit 查看任务状态"}})
 			return
 		}
 		// Subscribe before querying the first snapshot so new approvals cannot be missed.
@@ -417,7 +436,16 @@ func (f *liveFeishu) runCard(ctx context.Context, msg feishu.InboundMessage, run
 		return a.kernel.WithGrantEpoch(frame, func(epoch int64) error {
 			if u.Operation != feishu.CardCreate {
 				_, mid := session.IDs()
-				return f.publishAttached(frame, session, mid, u)
+				publish := func() error { return f.publishAttached(frame, session, mid, u) }
+				if chat != nil && chat.evidence != nil {
+					if err := chat.evidence.deliver(frame, a, vessel.EgressRank(rank), publish); errors.Is(err, strata.ErrProjection) {
+						u.JSON = u.StatusOnlyJSON
+						return publish()
+					} else {
+						return err
+					}
+				}
+				return publish()
 			}
 			if err := session.Publish(frame, u); err != nil {
 				return err
@@ -458,7 +486,17 @@ func (f *liveFeishu) prepareFinal(ctx context.Context, msg feishu.InboundMessage
 			if level == "L1" {
 				kinds = []feishu.ActionKind{feishu.ActionUndo}
 			}
-			final.Body = item.Title + " · " + item.Host + " " + item.Path + " · " + item.Rollback
+			targetPath := item.Path
+			if src, ok := f.app.kernel.RepositorySource(item.Path); ok && (src.MinEgressRank > axis.T1OwnerCloud || src.SourceSpaceID != m.SpaceID) {
+				targetPath = filepath.Base(item.Path)
+			}
+			final.Body = item.Title + " · " + item.Host + " " + targetPath + " · " + item.Rollback
+			if strings.HasPrefix(item.ID, "codex-") {
+				final.Body += " · SHA256 " + item.Digest[:12]
+				if origin := f.app.cockpitOrigin; origin != "" {
+					final.CockpitURL = origin + "/#approvals"
+				}
+			}
 			final.Summary = final.Body
 			for _, kind := range kinds {
 				button, err := f.inbox.BindCardAction(ctx, feishu.ActionBinding{Tenant: msg.Tenant, App: msg.App, Chat: msg.ChatID, MessageID: mid, Actor: msg.SenderOpenID, ApprovalID: item.ID, ActionDigest: item.Digest, Kind: kind, Level: feishu.ActionLevel(level)})
@@ -616,6 +654,15 @@ func migrateCardRuns(db *sql.DB) error {
 			}
 		}
 	}
+	var commandStage bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('card_runs') WHERE name='command_stage')").Scan(&commandStage); err != nil {
+		return err
+	}
+	if !commandStage {
+		if _, err := tx.Exec("ALTER TABLE card_runs ADD COLUMN command_stage INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -678,7 +725,7 @@ func (c *attachedCard) scan(row interface{ Scan(...any) error }) error {
 // attachments until a decision is ready, including gates registered later.
 func (f *liveFeishu) resumeCards(ctx context.Context) error {
 	rows, err := f.app.cockpitDB.QueryContext(ctx, selectAttachedCard+` WHERE tenant=? AND app=? AND state IS NOT 'abandoned' AND
- ((chat=? AND (state='streaming' OR message IS NULL)) OR (coalesce(card_id,'')='' AND state IS NOT 'finalized' AND (chat IS NULL OR chat=?)))`, f.config.TenantKey, f.config.AppID, f.config.ChatID, f.config.ChatID)
+ ((chat=? AND (state='streaming' OR command_stage=1 OR message IS NULL)) OR (coalesce(card_id,'')='' AND state IS NOT 'finalized' AND (chat IS NULL OR chat=?)))`, f.config.TenantKey, f.config.AppID, f.config.ChatID, f.config.ChatID)
 	if err != nil {
 		return err
 	}
@@ -823,14 +870,31 @@ func (f *liveFeishu) reconcileCard(ctx context.Context, c *attachedCard) (done b
 	f.recoveryMu.Lock()
 	defer f.recoveryMu.Unlock()
 	var state string
-	if err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(state,''),coalesce(message,'') FROM card_runs WHERE rowid=?", c.id).Scan(&state, &c.message); err != nil {
+	var stage int
+	if err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT coalesce(state,''),coalesce(message,''),command_stage FROM card_runs WHERE rowid=?", c.id).Scan(&state, &c.message, &stage); err != nil {
 		return false, err
 	}
 	if state == "abandoned" {
 		return true, feishu.ErrPermanent
 	}
 	if state == "finalized" && c.message != "" {
-		return true, nil
+		if stage != 1 {
+			return true, nil
+		}
+		run, err := f.app.kernel.GetRun(ctx, c.run)
+		if err != nil {
+			return false, err
+		}
+		if run.State != "succeeded" && run.State != "failed" && run.State != "canceled" {
+			return true, nil
+		}
+		if err := f.bridge.ReserveRecoveryCall(ctx); err != nil {
+			return false, err
+		}
+		if _, err := f.app.cockpitDB.ExecContext(ctx, "UPDATE card_runs SET command_stage=2,state='streaming' WHERE rowid=? AND state='finalized'", c.id); err != nil {
+			return false, err
+		}
+
 	}
 	// Debit the durable budget before every charged lookup, including each
 	// page and entity conversion. A crash may consume a slot, never refill it.

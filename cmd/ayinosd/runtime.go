@@ -31,6 +31,7 @@ type providerSentinel interface {
 }
 
 type application struct {
+	localModelEndpoint   string
 	providers            providerConfig
 	previewDomain        string
 	lifetime             context.Context
@@ -46,6 +47,10 @@ type application struct {
 	user                 *strata.Reader
 	traces               *lens.Store
 	tokens               *vessel.TokenRegistry
+	mcp                  *vessel.MCPGateway
+	feishu               *liveFeishu
+	cockpitOrigin        string
+	repositories         map[string]axis.RepositoryBinding
 	sentinel             providerSentinel
 	sandbox              *vessel.S1Sandbox
 	previews             previewRequests
@@ -159,7 +164,11 @@ func start(c config) (_ *application, err error) {
 		return nil, errors.New("offline S1 fixture requires eval profile and absolute executable path")
 	}
 	a := &application{control: make(controlLock, 1), offlineHarness: c.offlineHarness, registry: catalog, runDir: filepath.Join(c.dir, "run"), serveErr: make(chan error, 4)}
+	if local := policy.Manifest().Providers["local-gpu"]; local.Kind == "local_loopback" {
+		a.localModelEndpoint = local.Endpoint
+	}
 	a.previewDomain = c.previewDomain
+	a.cockpitOrigin = c.cockpitOrigin
 	if c.providersEnv != "" {
 		a.providers, err = LoadProvidersEnv(c.providersEnv)
 		if err != nil {
@@ -194,6 +203,7 @@ func start(c config) (_ *application, err error) {
 	if err != nil {
 		return nil, err
 	}
+	a.repositories = repos
 	a.kernel, err = axis.OpenKernel(axis.KernelOptions{CgroupRoot: c.sandboxOptions.CgroupRoot, DomainClock: c.domainClock, SelectDispatch: a.selectDispatch, Repositories: repos, Profile: c.profile, DataDir: c.dir, RevocationFence: fence, BeforePromotion: fence.promote})
 	if err != nil {
 		return nil, err
@@ -269,10 +279,11 @@ func start(c config) (_ *application, err error) {
 	if err := a.reconcileStaleLeases(context.Background()); err != nil {
 		return nil, err
 	}
+	if err := a.kernel.FailInterruptedApprovals(context.Background()); err != nil {
+		return nil, err
+	}
 	a.tokens = vessel.NewTokenRegistry(a.kernel)
-	mcp, err := vessel.NewMCPGateway(a.tokens, map[string]vessel.MCPTool{
-		"strata.search": {Description: "Search active user records in an authorized space", InputSchema: []byte(`{"type":"object","properties":{"space_id":{"type":"string"},"query":{"type":"string"}},"required":["space_id"],"additionalProperties":false}`), Call: a.search},
-	})
+	a.mcp, err = vessel.NewMCPGateway(a.tokens, a.readTools())
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +326,7 @@ func start(c config) (_ *application, err error) {
 	handlers := []http.Handler{
 		web.NewCockpit(web.CockpitConfig{TrustedAccessEmail: c.trustedAccessEmail, MintOwnerSession: a.mintOwnerSession, Stream: &a.stream, DeliverEvent: a.deliverEvent, Origin: origin, Profile: string(c.profile), Orchestration: http.HandlerFunc(a.orchestration), Authorize: a.authorize, Authority: a, PTYInputSink: c.ptyInputSink}),
 		web.NewPreview(web.PreviewConfig{Domain: c.previewDomain, CockpitOrigin: origin, Resolve: a.preview}),
-		mcp, web.LocalCockpit(http.HandlerFunc(a.orchestration)),
+		a.mcp, web.LocalCockpit(http.HandlerFunc(a.orchestration)),
 	}
 	httpCtx, stopHTTP := context.WithCancel(context.Background())
 	a.lifetime, a.stopHTTP = httpCtx, stopHTTP

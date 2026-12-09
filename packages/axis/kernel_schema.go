@@ -248,8 +248,11 @@ INSERT INTO blackboard_sequence(ref) SELECT b.ref_id FROM blackboard_entries b W
 CREATE TRIGGER IF NOT EXISTS blackboard_sequence_insert AFTER INSERT ON blackboard_entries BEGIN
  INSERT INTO blackboard_sequence(ref) VALUES(new.ref_id);
 END;
-CREATE TRIGGER IF NOT EXISTS strategy_taint_ceiling BEFORE UPDATE OF taint_egress_rank ON v2_runs
- WHEN new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
+-- A failed chat can retain a conservative quarantine rank after its lease
+-- has been settled. Active runs always retain the strategy input ceiling.
+DROP TRIGGER IF EXISTS strategy_taint_ceiling;
+CREATE TRIGGER strategy_taint_ceiling BEFORE UPDATE OF taint_egress_rank ON v2_runs
+ WHEN NOT (old.state='failed' AND new.state='failed' AND new.taint_egress_rank=3) AND new.taint_egress_rank>(SELECT ceiling FROM strategy_runs WHERE run=new.id)
  BEGIN SELECT RAISE(ABORT,'run egress ceiling exceeded'); END;
 `
 

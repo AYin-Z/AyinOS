@@ -712,13 +712,14 @@ func TestSprint3Pilot(t *testing.T) {
 }
 
 func TestSprint3Feishu(t *testing.T) {
-	for _, scenario := range []string{"live", "deepseek", "deepseek-revoked", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-token-retry", "upgrade-token-exhausted", "upgrade-lost-create-receipt", "upgrade-stale-epoch"} {
+	for _, scenario := range []string{"live", "codex-approve", "codex-reject", "codex-unknown", "codex-web", "codex-group", "codex-empty", "deepseek", "deepseek-revoked", "restart-after-attachment", "restart-after-lost-im-receipt", "upgrade-legacy-attachment", "upgrade-token-retry", "upgrade-token-exhausted", "upgrade-lost-create-receipt", "upgrade-stale-epoch"} {
 		t.Run(scenario, func(t *testing.T) { sprint3Feishu(t, scenario) })
 	}
 }
 func sprint3Feishu(t *testing.T, scenario string) {
 	modelChat := strings.HasPrefix(scenario, "deepseek")
-	restart, lostReceipt := !modelChat && scenario != "live", scenario == "restart-after-lost-im-receipt"
+	codex := strings.HasPrefix(scenario, "codex-")
+	restart, lostReceipt := !codex && !modelChat && scenario != "live", scenario == "restart-after-lost-im-receipt"
 	staleEpoch := scenario == "upgrade-stale-epoch"
 	legacy := strings.HasPrefix(scenario, "upgrade-")
 	mid := "reply"
@@ -887,6 +888,36 @@ func sprint3Feishu(t *testing.T, scenario string) {
 		requireOK(t, os.WriteFile(cfg.providersEnv, []byte("DEEPSEEK_API_KEY=test-fixture"), 0600))
 	}
 	cfg.feishuConfig = &feishu.Config{AppID: "app", AppSecret: "fixture", TenantKey: "tenant", ChatID: "chat", OwnerOpenID: "human", BaseURL: mock.URL, AllowLoopbackInsecure: true}
+
+	var repo string
+	if codex {
+		cfg.feishuConfig.SurfaceMode = "owner"
+		cfg.cockpitOrigin = "https://cockpit.example.test"
+		repo = filepath.Join(t.TempDir(), "repo")
+		requireOK(t, os.Mkdir(repo, 0700))
+		hostNet, err := os.Readlink("/proc/self/ns/net")
+		requireOK(t, err)
+		script := "#!/bin/sh\nset -eu\ntest \"$PWD\" = /work\ntest \"$(readlink /proc/self/ns/net)\" != '" + hostNet + "'\ncat >/dev/null\necho complete > sandbox-result\necho isolated\n"
+		requireOK(t, os.WriteFile(filepath.Join(repo, "fixture-harness"), []byte(script), 0700))
+		for _, args := range [][]string{{"init", "-q"}, {"add", "fixture-harness"}, {"-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"}} {
+			requireOK(t, exec.Command("git", append([]string{"-C", repo}, args...)...).Run())
+		}
+		cfg.repositoryFile = filepath.Join(t.TempDir(), "repos.json")
+		bindings, err := json.Marshal(map[string]any{repo: map[string]any{"git_dir": filepath.Join(repo, ".git"), "source_space_id": "owner:personal", "min_egress_rank": 1}})
+		requireOK(t, err)
+		requireOK(t, os.WriteFile(cfg.repositoryFile, bindings, 0600))
+		if scenario == "codex-group" {
+			cfg.feishuConfig.SurfaceMode = "project_group"
+			cfg.feishuConfig.SpaceID = "external:fixture"
+		}
+		if scenario == "codex-empty" {
+			cfg.repositoryFile = ""
+		}
+		cfg.offlineHarness = "/work/fixture-harness"
+		if _, ok := vessel.DiscoverDelegatedCgroupRoot(); !ok {
+			cfg.sandboxOptions.AllowPGIDFallbackForTest = true
+		}
+	}
 	a, err := start(cfg)
 	requireOK(t, err)
 	defer func() {
@@ -947,6 +978,13 @@ func sprint3Feishu(t *testing.T, scenario string) {
 	}
 	incoming := envelope("im.message.receive_v1", "delivery", `{"sender":{"sender_type":"user","sender_id":{"open_id":"human"}},"message":{"message_id":"in","chat_id":"chat","thread_id":"thread","message_type":"text","content":"{\"text\":\"hello\"}"}}`)
 	defer releaseReply()
+	if codex {
+		command := "/codex repo inspect fixture"
+		if scenario == "codex-unknown" {
+			command = "/codex /etc inspect fixture"
+		}
+		incoming = strings.Replace(incoming, "hello", command, 1)
+	}
 	send("event", incoming)
 	take := func() string {
 		t.Helper()
@@ -978,6 +1016,133 @@ func sprint3Feishu(t *testing.T, scenario string) {
 	}
 	releaseReply()
 	run := surfaceID("run", "tenant", "app", "chat", "in")
+	if codex {
+		needsText(t, take(), "PATCH ", `streaming_mode\":false`)
+		put := take()
+		needsText(t, put, "PUT ")
+		if msg := map[string]string{"codex-unknown": "仓库未登记", "codex-group": "仅限主人会话", "codex-empty": "未登记代码仓库"}[scenario]; msg != "" {
+			needsText(t, put, msg)
+			_, err := a.kernel.GetRun(t.Context(), run)
+			if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal("unregistered repo created run", err)
+			}
+			return
+		}
+		state, err := a.kernel.GetRun(t.Context(), run)
+		requireOK(t, err)
+		cmds, err := a.kernel.StrategyCommands(t.Context(), run, 0)
+		requireOK(t, err)
+		if state.State != "waiting_gate" || len(cmds) != 1 || cmds[0].Kind != "RequestGate" {
+			t.Fatal("premature dispatch", state.State, cmds)
+		}
+		pending, err := a.kernel.PendingGateApprovals(t.Context(), run)
+		requireOK(t, err)
+		if len(pending) != 1 {
+			t.Fatal(pending)
+		}
+		item := pending[0]
+		needsText(t, put, repo, "inspect fixture", "git worktree", "批准", "驳回", "/#approvals", item.Digest[:12])
+		tree, err := a.instanceWorktree(run)
+		requireOK(t, err)
+		if _, err = os.Stat(tree); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("early worktree", err)
+		}
+		var update struct{ Card struct{ Data string } }
+		requireOK(t, json.Unmarshal([]byte(strings.TrimPrefix(put, "PUT ")), &update))
+		var final struct {
+			Body struct {
+				Elements []struct {
+					Behaviors []struct{ Value json.RawMessage }
+				}
+			}
+		}
+		requireOK(t, json.Unmarshal([]byte(update.Card.Data), &final))
+		kind := strings.TrimPrefix(scenario, "codex-")
+		if scenario == "codex-web" {
+			kind = "approve"
+		}
+		var value json.RawMessage
+		for _, e := range final.Body.Elements {
+			for _, b := range e.Behaviors {
+				if strings.Contains(string(b.Value), `"`+kind+`"`) {
+					value = b.Value
+				}
+			}
+		}
+		if !strings.Contains(string(value), item.Digest) {
+			t.Fatal("missing bound action")
+		}
+		if scenario == "codex-web" {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://unix/api/v1/approvals/"+item.ID+"/decide", strings.NewReader(fmt.Sprintf(`{"approval_id":%q,"action_digest":%q,"decision":"approve"}`, item.ID, item.Digest)))
+			requireOK(t, err)
+			resp, err := socketClient(t, filepath.Join(a.runDir, "cockpit.sock")).Do(req)
+			requireOK(t, err)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatal(resp.Status)
+			}
+		} else {
+			send("card", envelope("card.action.trigger", "command-click", fmt.Sprintf(`{"operator":{"tenant_key":"tenant","open_id":"human"},"context":{"open_message_id":"reply","open_chat_id":"chat"},"action":{"tag":"button","value":%s}}`, value)))
+		}
+		want := "succeeded"
+		if kind == "reject" {
+			want = "canceled"
+		}
+		for until := time.Now().Add(6 * time.Second); ; {
+			state, err = a.kernel.GetRun(t.Context(), run)
+			requireOK(t, err)
+			if state.State == want {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatal("terminal run", state.State)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		needsText(t, take(), "PUT ", want)
+		for until := time.Now().Add(3 * time.Second); ; {
+			var confirmed bool
+			requireOK(t, a.cockpitDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM card_runs WHERE run=? AND state='finalized' AND command_stage=2 AND pending_op IS NULL)`, run).Scan(&confirmed))
+			if confirmed {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatal("missing confirmed terminal card receipt")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if kind == "reject" {
+			if _, err = os.Stat(tree); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("rejection launched", err)
+			}
+		} else {
+			b, err := os.ReadFile(filepath.Join(tree, "sandbox-result"))
+			requireOK(t, err)
+			if string(b) != "complete\n" {
+				t.Fatal("missing sandbox output")
+			}
+			if _, err := os.Stat(filepath.Join(repo, "sandbox-result")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("modified source worktree")
+			}
+			info, err := os.Stat(filepath.Join(tree, ".git"))
+			requireOK(t, err)
+			if !info.IsDir() {
+				t.Fatal("missing independent worktree")
+			}
+			entries, err := a.kernel.ListBlackboard(t.Context(), axis.AuthenticatedIdentity("owner", "human"), state.MatterID, 3)
+			requireOK(t, err)
+			found := false
+			for _, entry := range entries {
+				if entry.Kind == "step_result" && entry.Summary == "S1 succeeded" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal(entries)
+			}
+		}
+		return
+	}
 	record, err := a.kernel.GetRun(t.Context(), run)
 	requireOK(t, err)
 	if record.MatterID != surfaceID("matter", "tenant", "app", "chat", "owner:personal", "thread") {
@@ -1380,4 +1545,40 @@ func TestSprint3NewDemoMatterExecutesCassette(t *testing.T) {
 		t.Fatal("uncleared dispatch committed", err)
 	}
 
+}
+
+// Model a daemon exit immediately after Axis commits approval, before its
+// asynchronous worker starts. Startup must settle the old lease exactly once.
+func TestApprovedStepRestartBeforeSpawn(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig(t, "prod")
+	a, err := start(cfg)
+	requireOK(t, err)
+	m := axis.Matter{ID: "interrupted-matter", SpaceID: "owner:personal", Title: "recovery fixture", Domain: "user.task", MaxEgressRank: 1}
+	checked, err := a.writable(ctx, caller{subject: "owner"}, m)
+	requireOK(t, err)
+	in := axis.StartRunInput{RunInput: axis.RunInput{ID: "interrupted-worker", MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: 1}, Plan: axis.RunPlan{Goal: "offline fixture", Single: axis.SingleAgentConfig{AdapterKind: "codex", Model: "local-gpu", RequireGate: true}}}
+	requireOK(t, a.kernel.StartMatterRun(checked, m, in))
+	cmds, err := a.kernel.StrategyCommands(ctx, in.ID, 0)
+	requireOK(t, err)
+	var gate axis.RequestGate
+	requireOK(t, json.Unmarshal(cmds[0].Arguments, &gate))
+	item := axis.GateApproval{ID: "interrupted", Run: in.ID, StepID: gate.StepID, ExpectedWriterEpoch: 1, Level: "L2", Title: "fixture", Digest: axis.ArtifactDigest("fixture"), Host: "S1", Path: "work", Rollback: "discard"}
+	requireOK(t, a.requestApproval(ctx, item))
+	requireOK(t, a.kernel.DecideGateApproval(ctx, axis.GateApprovalDecision{ID: item.ID, Digest: item.Digest, Actor: axis.AuthenticatedIdentity("owner", "human"), Decision: "approve"}, func(_ string, _ int64, apply func() error) error { return apply() }))
+	requireOK(t, a.close())
+	a, err = start(cfg)
+	requireOK(t, err)
+	defer func() { requireOK(t, a.close()) }()
+	run, err := a.kernel.GetRun(ctx, in.ID)
+	requireOK(t, err)
+	if run.State != "failed" {
+		t.Fatal(run.State)
+	}
+	path, err := a.instanceWorktree(in.ID)
+	requireOK(t, err)
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replayed approved execution", err)
+	}
+	requireOK(t, a.kernel.FailInterruptedApprovals(ctx))
 }

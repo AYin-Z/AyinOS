@@ -8,6 +8,7 @@ import (
 )
 
 type Matter struct {
+	State                                                       string
 	ID, Title, Domain, AssetDomain, SpaceID                     string
 	BudgetLimitMicrousd, TokenLimit, TokensSpent, SpentMicrousd int64
 	MaxEgressRank                                               EgressRank

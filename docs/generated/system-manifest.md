@@ -32,9 +32,9 @@ Default policy `fail_closed_deny`. Blocked hosts `memos.memtensor.cn`, `relay.*`
 
 | Envoy | Default route | Surface cap | Max egress rank | Allowed MCP tools | Default spaces |
 | --- | --- | --- | --- | --- | --- |
-| architect | local | T0_TRUSTED_API | 2 | extprod.read.health, extprod.read.logs, extprod.apply.static_bundle | owner:personal, project:*, research:* |
-| project-manager | local | T0_TRUSTED_API | 2 | extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch | owner:personal, project:*, research:* |
-| secretary | local | T0_TRUSTED_API | 2 | strata.ingest | owner:personal, project:*, research:* |
+| architect | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle | owner:personal, project:*, research:* |
+| project-manager | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch | owner:personal, project:*, research:* |
+| secretary | local | T0_TRUSTED_API | 2 | strata.search, matters.list, blackboard.read, ops.read.health, strata.ingest | owner:personal, project:*, research:* |
 | teacher | local | T0_TRUSTED_API | 2 | — | owner:personal, project:*, research:* |
 
 ## Declarative Skills
@@ -84,4 +84,4 @@ Default policy `fail_closed_deny`. Blocked hosts `memos.memtensor.cn`, `relay.*`
 | Delegate | yes |
 | DelegateSubgroup | daemon |
 
-Registry and workspace source digest (SHA-256) `dda284ab99ab6587587e2093f655bed21263d2777856845ff7d88561da029349`.
+Registry and workspace source digest (SHA-256) `2e657988f011c2746485cf2498dbb661c19c160a8ce20a9067ebfcc3104427f3`.

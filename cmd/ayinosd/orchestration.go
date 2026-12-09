@@ -460,7 +460,7 @@ func (a *application) readRepository(ctx context.Context, c caller, repo string,
 
 func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, error) {
 	var q runRequest
-	if body(r, &q) != nil || (q.Strategy != "single_agent" && q.Strategy != "supervisor_dag") {
+	if body(r, &q) != nil || q.Plan.Single.Repository != "" || (q.Strategy != "single_agent" && q.Strategy != "supervisor_dag") {
 		return nil, badRequest
 	}
 	if q.ID == "" {
@@ -850,7 +850,7 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 	return runner.Run(ctx, env, vessel.EventStream{Write: func(ctx context.Context, e vessel.ExecutionEvent) error {
 		switch e.Kind {
 		case vessel.Progress:
-			a.stream.Publish(web.StreamEvent{Type: "step.delta", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, Delta: e.DeltaText})
+			a.stream.Publish(web.StreamEvent{WriterEpoch: e.WriterEpoch, GrantEpoch: env.GrantEpoch, Type: "step.delta", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, Delta: e.DeltaText})
 		case vessel.Started:
 			if e.Process == nil {
 				return axis.ErrTransition
@@ -887,7 +887,7 @@ func (a *application) runS1Dispatch(ctx context.Context, cmd axis.CommittedComma
 				}
 				signalErr = a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "exit-" + e.LeaseID, RunID: e.RunID, StepID: e.StepID, ContextBucket: matter.SpaceID, ModelRoute: step.Model, RecordedAt: at, ProxySignalsJSON: data})
 			}
-			a.stream.Publish(web.StreamEvent{Type: "dag.node_state", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, State: string(kind)})
+			a.stream.Publish(web.StreamEvent{WriterEpoch: e.WriterEpoch, GrantEpoch: env.GrantEpoch, Type: "dag.node_state", MatterID: env.MatterID, RunID: e.RunID, StepID: e.StepID, State: string(kind)})
 			err := a.sandbox.RetireEmptyCgroup(a.sandbox.LeaseCgroupPath(e.StepID, e.LeaseID))
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil

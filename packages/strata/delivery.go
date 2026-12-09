@@ -62,7 +62,7 @@ func (s *Reader) WithActiveVersions(ctx context.Context, refs []VersionRef, clea
 			return err
 		}
 		if !active {
-			return errors.New("inactive or unavailable event version")
+			return ErrProjection
 		}
 	}
 	return deliver()

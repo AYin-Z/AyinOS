@@ -622,3 +622,41 @@ func (h *HandoffCoordinator) CommitHuman(ctx context.Context) (int64, error) {
 	h.phase = takeoverIssued
 	return epoch, nil
 }
+
+// CloneRegisteredWorktree creates an independent Git worktree at committed HEAD.
+// Pin the registered metadata directory, copy objects, and check out using only
+// the new repository's configuration. Source hooks, filters and uncommitted
+// files never participate in the checkout.
+func CloneRegisteredWorktree(ctx context.Context, repo, expected, dest string) error {
+	tree, err := openCheckpointDir(repo)
+	if err != nil {
+		return err
+	}
+	defer tree.Close()
+	meta, err := openGitDir(tree, repo)
+	if err != nil {
+		return err
+	}
+	defer meta.Close()
+	pin, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", meta.Fd()))
+	if err != nil || pin != expected {
+		return errors.New("repository metadata binding changed")
+	}
+	if err = os.Mkdir(dest, 0700); err != nil {
+		return err
+	}
+	env := []string{"PATH=/usr/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1"}
+	git := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "/usr/bin/git", args...)
+		cmd.Env = env
+		cmd.ExtraFiles = []*os.File{meta}
+		return cmd.Run()
+	}
+	if err := git("clone", "--local", "--no-hardlinks", "--dissociate", "--no-checkout", "--template=", "--", "/proc/self/fd/3", dest); err != nil {
+		return err
+	}
+	if err := git("-C", dest, "remote", "remove", "origin"); err != nil {
+		return err
+	}
+	return git("-C", dest, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", "HEAD")
+}

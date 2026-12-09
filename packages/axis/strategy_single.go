@@ -8,6 +8,7 @@ import (
 )
 
 type SingleAgentConfig struct {
+	Repository      string      `json:"repository,omitempty"`
 	AdapterKind     string      `json:"adapter_kind"`
 	Model           string      `json:"model"`
 	DestClearance   *EgressRank `json:"dest_clearance"`
@@ -71,6 +72,10 @@ func (s SingleAgentStrategy) Init(_ StrategyReadView, r RunInput) (json.RawMessa
 		c.DestClearance = &rank
 	}
 	state := singleState{RunID: r.ID, Config: c, Plan: s.Plan}
+	if c.RequireGate && c.AdapterKind != "in_process" {
+		state.StepID = strategyStepID(r.ID, 1)
+		return checkpoint(state, command("RequestGate", RequestGate{StepID: state.StepID, ID: state.StepID + "/authorize", Reason: "subprocess L2 approval"}))
+	}
 	return state.dispatch()
 }
 
@@ -144,6 +149,14 @@ func (SingleAgentStrategy) OnEvent(_ StrategyReadView, blob json.RawMessage, e S
 		var d GateDecision
 		if err := json.Unmarshal(e.Payload, &d); err != nil {
 			return nil, nil, err
+		}
+		if s.Turn == 0 && s.Config.RequireGate && s.Config.AdapterKind != "in_process" {
+			if !d.Approved {
+				s.Outcome = "canceled"
+				return checkpoint(s)
+			}
+			s.Config.RequireGate = false
+			return s.dispatch()
 		}
 		if d.Approved {
 			if s.AwaitingVerification {

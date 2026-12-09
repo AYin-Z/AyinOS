@@ -17,3 +17,5 @@
 ## v0.2 L2 门登记与决策回执
 
 本地生产方调用 `POST /api/v1/runs/{id}/approval-intents` 时，通过 `step_id` 和 `expected_writer_epoch` 指向准备摘要时的等待门。缺字段返回 400，当前门或代次不匹配返回 409。Axis 在同一事务内匹配门、推进策略并将决定、摘要、主体及应用时间保存在 `l2_approvals`。展示或应用该决定必须复核 Run 的所有输入空间。仅当所有输入与 Matter 同空间时，才向事项黑板追加 `gate_receipt`。
+
+显式代码任务在第一次子进程派发前登记 L2。摘要是字符串数组 `["codex", canonical_repo, task, step_id, decimal_writer_epoch]` 经 Go JSON 编码后的 SHA-256。Axis 在登记时核对计划、展示目标与摘要，在决定事务中验证当前门和来源授权。批准后才预留子进程租约。驳回将运行置为 canceled。中断的已批准尝试按物理退出证据结算。

@@ -23,7 +23,8 @@ Feishu and Cockpit are entry points to the same daemon. **ayin-forge** works out
 | Live | Cockpit | The static daemon embeds the React 19 SPA. Cloudflare Access protects the deployed owner entry point. |
 | Live | Feishu and DeepSeek chat | A Feishu WebSocket receives messages. DeepSeek streams replies through Sentinel into CardKit 2.0 cards. Cockpit supports streaming chat on the same backend. |
 | Live | Ring-2 RSI | Routing changes run in a canary cohort. Lens records outcomes for promotion or rollback, with a cooldown after rollback. |
-| Next · Stage A | Tool-using conversations | Multi-turn tool execution from Feishu and Cockpit, including dispatching `/codex` into S1. |
+| Live | Read-only chat tools | Feishu and Cockpit can query Strata, Matters, blackboard summaries and daemon health within the Envoy and space grants. Project groups get only scoped Strata search. Each cloud turn passes Sentinel, with a six-turn, 90-second limit. |
+| Live, repository binding required | Feishu `/codex <repo> <task>` | The owner approves a registered repository and task in Feishu or Cockpit before S1 starts on an independent Git worktree. The production unit currently has no repository bindings. Native Codex uses the local model route. |
 | Next · Stage B | Strata lake and MemOS migration | The proposed lake lives under `/srv/vol1`. Migration and cutover are pending. |
 | Dormant | Windows hands | Execution on the owner's Windows desktop remains a future node capability. |
 

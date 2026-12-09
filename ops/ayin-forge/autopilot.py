@@ -35,6 +35,8 @@ PROTECTED_PATHS = (
     "cmd/ayinosd/feishu_bridge.go",
     "cmd/ayinosd/live_llm.go",
     "cmd/ayinosd/authority.go",
+    "cmd/ayinosd/read_tools.go",
+    "cmd/ayinosd/codex.go",
     "cmd/ayinosd/runtime.go",
     "packages/vessel/token.go",
     "packages/vessel/mcp_gateway.go",

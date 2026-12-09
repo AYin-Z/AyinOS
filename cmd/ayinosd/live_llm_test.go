@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,13 +66,14 @@ func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { retu
 type chatPeer struct {
 	providerSentinel
 	server *httptest.Server
+	app    *application
 }
 
 func newChatPeer(t *testing.T, a *application, handler http.HandlerFunc) chatPeer {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return chatPeer{providerSentinel: a.sentinel, server: server}
+	return chatPeer{providerSentinel: a.sentinel, server: server, app: a}
 }
 func (p chatPeer) Client(run, provider string, rank vessel.EgressRank) *http.Client {
 	return &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
@@ -85,7 +89,16 @@ func (p chatPeer) Client(run, provider string, rank vessel.EgressRank) *http.Cli
 		local.URL.Host = dest.Host
 		local.URL.Scheme = dest.Scheme
 		local.Host = dest.Host
-		return p.server.Client().Transport.RoundTrip(local)
+		var resp *http.Response
+		err = p.app.withRunRank(r.Context(), run, func(current vessel.EgressRank) error {
+			if current > vessel.T0TrustedAPI {
+				return errLocalChat
+			}
+			var e error
+			resp, e = p.server.Client().Transport.RoundTrip(local)
+			return e
+		})
+		return resp, err
 	})}
 }
 
@@ -273,7 +286,7 @@ func TestOwnerCockpitLiveChat(t *testing.T) {
 func TestDeepSeekInterruptedStream(t *testing.T) {
 	var got string
 	for _, wire := range []string{`data: {"error":{"message":"fixture"}}`, `data: {"choices":[{"delta":{"content":"partial"}}]}`, "data: [DONE]"} {
-		_, _, err := readDeepSeekStream(strings.NewReader(wire), func(s string) { got += s })
+		_, err := readDeepSeekStream(strings.NewReader(wire), func(s string) { got += s })
 		if err == nil {
 			t.Fatal("accepted incomplete response")
 		}
@@ -311,4 +324,129 @@ func TestInterruptedChatRecovery(t *testing.T) {
 		t.Fatal("interrupted chat was not settled", run.State)
 	}
 	requireOK(t, recovered.kernel.FailInterruptedChats(ctx))
+}
+
+func TestStageAToolLoop(t *testing.T) {
+	for _, scenario := range []string{"owner", "external", "local-only", "limit"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			a, err := start(testConfig(t, "eval"))
+			requireOK(t, err)
+			defer func() { requireOK(t, a.close()) }()
+			a.providers = providerConfig{deepseekKey: "test-fixture", deepseekModel: "test-model"}
+			space, subject, rank := "owner:personal", "owner", axis.T0TrustedAPI
+			if scenario == "external" {
+				space, subject, rank = "external:test", "member", axis.T2Shareable
+				requireOK(t, a.kernel.CreateSpace(ctx, axis.Space{ID: space, Kind: "external", MaxEgressRank: rank}))
+				for _, role := range []string{"read_full", "write"} {
+					requireOK(t, a.kernel.GrantSpace(ctx, axis.SpaceGrant{GrantKey: axis.GrantKey{PrincipalID: subject, SpaceID: space, Role: role}, MaxEgressRank: rank}))
+				}
+			}
+			m := axis.Matter{ID: "fixture-thread", Title: "fixture matter", SpaceID: space, MaxEgressRank: rank, Domain: "user.task"}
+			checked, err := a.writable(ctx, caller{subject: subject}, m)
+			requireOK(t, err)
+			in := axis.StartRunInput{LiveChat: true, RunInput: axis.RunInput{ID: "conversation", MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: rank}, Plan: axis.RunPlan{Goal: "inspect", Single: axis.SingleAgentConfig{Model: deepSeekRoute, ReadOnly: true, DestClearance: &rank}}}
+			requireOK(t, a.kernel.StartMatterRun(checked, m, in))
+			if scenario == "local-only" {
+				e := fixtureEvent(8, 3)
+				e.SpaceID = space
+				requireOK(t, fixtureWriter(t, a).PutV2(ctx, e, "NEVER-SEND restricted"))
+			}
+			if scenario == "owner" {
+				requireOK(t, a.kernel.WriteBlackboard(ctx, axis.AuthenticatedIdentity(subject, "human"), axis.BlackboardEntry{RefID: "note", MatterID: m.ID, SpaceID: space, Kind: "human_override", Summary: "board fixture", EgressRank: rank}))
+			}
+			cmds, err := a.kernel.StrategyCommands(ctx, in.ID, 0)
+			requireOK(t, err)
+			step, lease, err := chatDispatch(cmds)
+			requireOK(t, err)
+			var turns atomic.Int32
+			a.sentinel = newChatPeer(t, a, func(w http.ResponseWriter, r *http.Request) {
+				turn := turns.Add(1)
+				var req struct {
+					Tools    []struct{ Function struct{ Name string } }
+					Messages []struct {
+						Role, Content string
+						Calls         []toolCall `json:"tool_calls"`
+						ID            string     `json:"tool_call_id"`
+					}
+				}
+				requireOK(t, json.NewDecoder(r.Body).Decode(&req))
+				var names []string
+				for _, tool := range req.Tools {
+					names = append(names, tool.Function.Name)
+				}
+				if scenario == "external" && !slices.Equal(names, []string{"strata_search"}) {
+					t.Error("external schema", names)
+				}
+				if scenario != "external" && len(names) != 4 {
+					t.Error("owner schema", names)
+				}
+				calls := []string{"ops_read_health", "matters_list", "blackboard_read"}
+				args := []string{"{}", "{}", `{"matter_id":"fixture-thread"}`}
+				if scenario == "external" || scenario == "local-only" {
+					calls = []string{"strata_search"}
+					args = []string{fmt.Sprintf(`{"space_id":%q,"query":"restricted"}`, space)}
+				}
+				if turn == 1 || scenario == "limit" {
+					for i, name := range calls {
+						for j, frag := range []string{args[i][:1], args[i][1:]} {
+							id, n := "", ""
+							if j == 0 {
+								id = fmt.Sprintf("c%d", i)
+								n = name
+							}
+							fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":%q,\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n", i, id, n, frag)
+						}
+					}
+					fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"total_tokens":7}}`)
+				} else {
+					if scenario == "local-only" {
+						t.Error("cloud called after quarantine")
+					}
+					at := len(req.Messages) - len(calls) - 1
+					if at < 0 || len(req.Messages[at].Calls) != len(calls) {
+						t.Error("missing assistant tool calls")
+						return
+					}
+					for i, v := range req.Messages[at+1:] {
+						if v.Role != "tool" || v.ID != fmt.Sprintf("c%d", i) || len(v.Content) > 4096 {
+							t.Error("invalid tool reply", v)
+						}
+						if scenario == "owner" {
+							needsText(t, v.Content, []string{"vm_rss_kib", "fixture matter", "board fixture"}[i])
+						}
+					}
+					fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"final "}}]}`)
+					fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":{"total_tokens":3}}`)
+				}
+				fmt.Fprintln(w, "data: [DONE]")
+			})
+			g, _ := axis.HumanGrantFrom(checked)
+			j := chatAttempt{DispatchStep: step, lease: lease, matter: m.ID, space: space, rank: rank, grant: g, run: in.ID, externalGroup: scenario == "external"}
+			var streamed strings.Builder
+			reply, err := a.executeChat(ctx, j, func(d string) { streamed.WriteString(d) })
+			state, e := a.kernel.GetRun(ctx, in.ID)
+			requireOK(t, e)
+			switch scenario {
+			case "local-only":
+				if !errors.Is(err, errLocalChat) || turns.Load() != 1 || state.TaintEgressRank != 3 || state.State != "failed" || streamed.Len() != 0 {
+					t.Fatal(err, state, turns.Load(), streamed.String())
+				}
+			case "limit":
+				if err == nil || turns.Load() != 6 || state.State != "failed" {
+					t.Fatal(err, state.State, turns.Load())
+				}
+			default:
+				requireOK(t, err)
+				if reply != "final answer" || streamed.String() != reply || turns.Load() != 2 || state.State != "succeeded" {
+					t.Fatal(reply, streamed.String(), turns.Load(), state.State)
+				}
+				sig, err := a.traces.QueryBucketSignals(ctx, space, time.Time{})
+				requireOK(t, err)
+				if len(sig) != 1 || !strings.Contains(string(sig[0].ProxySignalsJSON), `"token_estimate":10`) {
+					t.Fatal(sig)
+				}
+			}
+		})
+	}
 }

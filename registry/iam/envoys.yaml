@@ -5,19 +5,19 @@ envoys:
       surface_cap: T0_TRUSTED_API
       default_spaces: ["owner:personal", "project:*", "research:*"]
       max_egress_rank: 2
-      allowed_mcp_tools: [strata.ingest]
+      allowed_mcp_tools: [strata.search, matters.list, blackboard.read, ops.read.health, strata.ingest]
   project-manager:
     iam_projection:
       surface_cap: T0_TRUSTED_API
       default_spaces: ["owner:personal", "project:*", "research:*"]
       max_egress_rank: 2
-      allowed_mcp_tools: [extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch]
+      allowed_mcp_tools: [strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle, extprod.apply.upsert_batch]
   architect:
     iam_projection:
       surface_cap: T0_TRUSTED_API
       default_spaces: ["owner:personal", "project:*", "research:*"]
       max_egress_rank: 2
-      allowed_mcp_tools: [extprod.read.health, extprod.read.logs, extprod.apply.static_bundle]
+      allowed_mcp_tools: [strata.search, matters.list, blackboard.read, ops.read.health, extprod.read.health, extprod.read.logs, extprod.apply.static_bundle]
   teacher:
     iam_projection:
       surface_cap: T0_TRUSTED_API

@@ -32,3 +32,5 @@
 1. **Wave 0 立即可回收内存与磁盘（低风险止血）**：将临时实验进程 `basalt` 移出 `hermes-gateway` cgroup 并按需启停（~22.8 GiB）+ 清理僵尸控制面（~1.25–1.81 GiB）+ 处置未投产已停机的 `Langfuse`（**~36.1 GB NVMe**），立刻消除 15 GiB Swap 满载并拉回 `/` 磁盘安全缓冲。
 2. **中长期稳态内存预算**：新增 AyinOS 核心控制面、`ayin-strata` 与 `ayin-lens` 常驻内存严格控制在低熵级别（以百兆计，目标 `<600 MiB`），彻底避免再起 GB 级 JVM/ClickHouse 栈。
 3. **单一迁移铁律**：任何旧服务收缩或退役均按 `/srv/ops/filesystem-sop.md` 执行——先核实真实调用方、落一致性备份与回退检查点、验证替代链路后再停旧。
+
+Stage A 收纳既有 Cockpit 与飞书入口的只读取数和显式代码任务。两者共用 MCPGateway、Axis 审批事务及 Vessel 的 S1 派发。宿主健康数据由守护进程读取 procfs、文件大小与 statfs；独立的 AyinServer 状态 MCP 继续服务原调用方。迁移范围见 [M1 台账](m1-consolidation-ledger.md)。

@@ -146,21 +146,26 @@ type CardEvent struct {
 	Final *CardFinal
 }
 
+const ClearanceNotice = "云端对话已停止：当前运行的数据超出出口清关等级。"
+
 type CardFinal struct {
-	Body    string
-	Summary string // Caller-cleared for this destination.
-	Actions []CardAction
+	ClearanceDenied bool
+	CockpitURL      string
+	Body            string
+	Summary         string // Caller-cleared for this destination.
+	Actions         []CardAction
 	// ForgeURL is accepted only on a preclassified Ring-0 session.
 	ForgeURL string
 }
 
 type cardRenderer struct {
-	final     bool
-	options   CardOptions
-	publish   CardPublisher
-	streaming bool
-	created   bool
-	sequence  int
+	clearanceDenied bool
+	final           bool
+	options         CardOptions
+	publish         CardPublisher
+	streaming       bool
+	created         bool
+	sequence        int
 }
 
 func (i *Inbox) RunCard(ctx context.Context, options CardOptions, events <-chan CardEvent, publish CardPublisher) error {
@@ -291,6 +296,10 @@ func (r *cardRenderer) finish(ctx context.Context, f CardFinal, compact, clipped
 	if err := r.disable(ctx); err != nil {
 		return err
 	}
+	if f.ClearanceDenied {
+		r.clearanceDenied = true
+		return r.send(ctx, ClearanceNotice, false, false, nil)
+	}
 	if r.options.Ring0 && len(f.Actions) != 0 || !r.options.Ring0 && f.ForgeURL != "" {
 		return ErrScope
 	}
@@ -325,6 +334,12 @@ func (r *cardRenderer) finish(ctx context.Context, f CardFinal, compact, clipped
 			Tag: "button", Text: plainText(b.Kind.label()),
 			Behaviors: []cardBehavior{{Type: "callback", Value: action.value}},
 		})
+	}
+	if f.CockpitURL != "" {
+		if httpsLink(f.CockpitURL) == nil {
+			return ErrScope
+		}
+		elements = append(elements, linkElement("在 Cockpit 查看审批", f.CockpitURL))
 	}
 	return r.send(ctx, body, false, clipped, elements)
 }
@@ -364,6 +379,9 @@ func (r *cardRenderer) send(ctx context.Context, body string, streaming, clipped
 		return err
 	}
 	status := "状态已更新"
+	if r.clearanceDenied {
+		status = ClearanceNotice
+	}
 	if streaming {
 		status = "处理中"
 	}
