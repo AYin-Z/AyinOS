@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -41,8 +43,9 @@ type providerPolicy struct {
 
 // EgressPolicy is immutable after validation.
 type EgressPolicy struct {
-	providers map[string]providerPolicy
-	blocked   map[string]bool
+	defaultPolicy string
+	providers     map[string]providerPolicy
+	blocked       map[string]bool
 }
 
 func LoadEgressPolicy(path string) (*EgressPolicy, error) {
@@ -85,7 +88,7 @@ func ParseEgressPolicy(r io.Reader) (*EgressPolicy, error) {
 	top := map[string]string{}
 	ranks := map[string]string{}
 	providers := map[string]map[string]string{}
-	p := &EgressPolicy{map[string]providerPolicy{}, map[string]bool{}}
+	p := &EgressPolicy{providers: map[string]providerPolicy{}, blocked: map[string]bool{}}
 	var section, id string
 	scan := bufio.NewScanner(r)
 	for line := 1; scan.Scan(); line++ {
@@ -189,6 +192,7 @@ func ParseEgressPolicy(r io.Reader) (*EgressPolicy, error) {
 		}
 		p.providers[id] = provider
 	}
+	p.defaultPolicy = top["default_policy"]
 	return p, nil
 }
 
@@ -241,4 +245,26 @@ func (p *EgressPolicy) ProviderClearances() map[string]EgressRank {
 		out[id] = policy.MaxEgressRank
 	}
 	return out
+}
+
+// ProviderDeclaration is the public configuration of one validated route.
+type ProviderDeclaration struct {
+	Endpoint      string     `json:"endpoint"`
+	Kind          string     `json:"kind"`
+	MaxEgressRank EgressRank `json:"max_egress_rank"`
+}
+
+// EgressManifest is a detached, read-only projection of the Ring-0 registry.
+type EgressManifest struct {
+	BlockedHosts  []string                       `json:"blocked_hosts"`
+	DefaultPolicy string                         `json:"default_policy"`
+	Providers     map[string]ProviderDeclaration `json:"providers"`
+}
+
+func (p *EgressPolicy) Manifest() EgressManifest {
+	providers := make(map[string]ProviderDeclaration, len(p.providers))
+	for id, policy := range p.providers {
+		providers[id] = ProviderDeclaration{policy.endpoint, policy.kind, policy.MaxEgressRank}
+	}
+	return EgressManifest{slices.Sorted(maps.Keys(p.blocked)), p.defaultPolicy, providers}
 }

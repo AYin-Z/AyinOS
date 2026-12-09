@@ -27,6 +27,7 @@ PROTECTED_PATHS = (
     "packages/axis",
     "cmd/ayinosd/main.go",
     "cmd/ayinosd/registry.go",
+    "cmd/internal/registry",
     "cmd/ayinosd/orchestration.go",
     "packages/vessel/handoff_runner.go",
     "cmd/ayinosd/cockpit_ext.go",

@@ -19,7 +19,7 @@ except ImportError:
     sys.exit("Install jsonschema (Draft 2020-12 support) to run this gate")
 
 GO_TOKEN = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|`[^`]*`|'(?:\\.|[^'\\])*'|\w+|\S''', re.DOTALL)
-TIER_ONE_MODULES = {"axis", "strata", "lens"}
+TIER_ONE_PREFIX = "// Tier 1 (zero sibling imports): "
 EGRESS_POLICY = "registry/providers/egress-policy.yaml"
 
 
@@ -54,6 +54,11 @@ def go_imports(source: str) -> Iterator[str]:
 
 
 def check_import_boundaries(paths: list[Path]) -> None:
+    declarations = [line.removeprefix(TIER_ONE_PREFIX).split()
+                    for line in (ROOT / "go.work").read_text().splitlines() if line.startswith(TIER_ONE_PREFIX)]
+    if len(declarations) != 1 or not {"packages/axis", "packages/strata", "packages/lens"} <= set(declarations[0]):
+        raise ValueError("go.work must declare the Tier 1 import boundaries")
+    tier_one_modules = {Path(path).name for path in declarations[0]}
     failures = []
     for path in paths:
         relative = path.relative_to(ROOT)
@@ -61,14 +66,14 @@ def check_import_boundaries(paths: list[Path]) -> None:
         if path.suffix != ".go" or len(parts) < 3 or parts[0] != "packages":
             continue
         module = parts[1]
-        if module not in TIER_ONE_MODULES and module != "vessel":
+        if module not in tier_one_modules and module != "vessel":
             continue
         with path.open(encoding="utf-8", newline="") as source:
             for imported in go_imports(source.read()):
                 namespace, _, remainder = imported.partition("/")
                 target = remainder.split("/", 1)[0]
                 if namespace == "ayinos" and target and (
-                    (module in TIER_ONE_MODULES and target != module)
+                    (module in tier_one_modules and target != module)
                     or (module == "vessel" and target in {"web", "feishu"})
                 ):
                     failures.append(f"{relative}: {module} cannot import {imported}")
@@ -112,6 +117,7 @@ def check_ring0_guards() -> None:
         "packages/axis", "ring0/ayin-link",
         "cmd/ayinosd/main.go",
         "cmd/ayinosd/registry.go",
+        "cmd/internal/registry",
         "cmd/ayinosd/orchestration.go",
         "packages/vessel/handoff_runner.go",
         "cmd/ayinosd/cockpit_ext.go",
@@ -171,16 +177,31 @@ def check_schema() -> None:
         jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(json.loads(sample.read_text()))
 
 
+def go_command() -> tuple[str, dict[str, str]]:
+    go = os.environ.get("GO", "go")
+    if Path("/snap/go/current/bin/go").exists() and go == "go":
+        go = "/snap/go/current/bin/go"
+    return go, dict(os.environ, GOCACHE=os.environ.get("GOCACHE", "/tmp/ayinos-go-cache"))
+
+
+def check_generated_docs() -> None:
+    go, env = go_command()
+    rendered = subprocess.check_output(
+        [go, "run", "./cmd/ayinos", "inspect", "--repo", ".", "--export-docs", "-"],
+        env=dict(env, GOPROXY="off", GOTOOLCHAIN="local"),
+    )
+    path = Path("docs/generated/system-manifest.md")
+    if not path.is_file() or path.read_bytes() != rendered:
+        raise ValueError(f"{path} is stale or missing. Run go run ./cmd/ayinos inspect --export-docs")
+
+
 def check_conformance() -> None:
     cases = json.loads((ROOT / "tests/conformance/cases.json").read_text())
     expected = {case["id"]: case["expected"] for case in cases}
     if len(expected) != len(cases):
         raise ValueError("duplicate case IDs")
     python = json.loads(subprocess.check_output([sys.executable, "tests/conformance/runner.py"], text=True))
-    go = os.environ.get("GO", "go")
-    if Path("/snap/go/current/bin/go").exists() and go == "go":
-        go = "/snap/go/current/bin/go"
-    env = dict(os.environ, GOCACHE=os.environ.get("GOCACHE", "/tmp/ayinos-go-cache"))
+    go, env = go_command()
     actual = json.loads(subprocess.check_output([go, "run", "tests/conformance/main.go"], text=True, env=env))
     if python != expected:
         raise ValueError(f"Python mismatch: {python} != {expected}")
@@ -261,6 +282,7 @@ def main() -> int:
         ("redaction", lambda: check_redaction(paths)),
         ("links", lambda: check_links(paths)),
         ("docs", check_docs),
+        ("generated docs", check_generated_docs),
     ]
     failed = False
     for name, check in checks:

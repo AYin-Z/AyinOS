@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"ayinos/axis"
+	"ayinos/cmd/internal/registry"
 	"ayinos/lens"
 	"ayinos/vessel"
 	"ayinos/web"
@@ -73,7 +74,7 @@ func LoadProvidersEnv(path string) (providerConfig, error) {
 	return cfg, nil
 }
 
-func (a *application) chatPersona(id, prompt string) (envoy, string, error) {
+func (a *application) chatPersona(id, prompt string) (registry.Envoy, string, error) {
 	prompt = strings.TrimSpace(prompt)
 	if id == "" {
 		id = "secretary"
@@ -94,7 +95,7 @@ func (a *application) chatPersona(id, prompt string) (envoy, string, error) {
 			return e, prompt, nil
 		}
 	}
-	return envoy{}, "", badRequest
+	return registry.Envoy{}, "", badRequest
 }
 
 type chatMessage struct {

@@ -4,35 +4,39 @@
 
 ## [Unreleased]
 
+### 2026-12-09
+
+- **`2026-12-09 12:43:57 +08:00`** Stage C 新增离线 `ayinos inspect`，从 Go 工作区、注册表、Cockpit 路由及 systemd 单元编译 JSON 和 Markdown。第九项仓库门禁逐字节核对[系统清单](docs/generated/system-manifest.md)。[项目交接](docs/project/status.md)仅保留当前运行面与下一阶段。
+
 ### 2026-12-08
 
-- **`2026-12-08 22:18:52 +08:00`** v0.2.1 接通飞书及 Cockpit 的 Sentinel 流式聊天、Axis 黑板与步骤结算、Lens 计量，并支持部署源与 Access 所有者会话。[工程交接](docs/project/status.md#v021-实时聊天与-cockpit-会话)
+- **`2026-12-08 22:18:52 +08:00`** v0.2.1 接通飞书及 Cockpit 的 Sentinel 流式聊天、Axis 黑板与步骤结算、Lens 计量，并支持部署源与 Access 所有者会话。[工程交接](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v021-实时聊天与-cockpit-会话)
 
-- **`2026-12-08 21:25:57 +08:00`** Sprint 4 支持 systemd 用户级 cgroup v2 委托及显式租约根。Axis 预留、S1 原子入组与恢复使用同一根，真实内核已验证清空及回收。[模板与验收](docs/project/status.md#sprint-4-s1-cgroup-v2)
+- **`2026-12-08 21:25:57 +08:00`** Sprint 4 支持 systemd 用户级 cgroup v2 委托及显式租约根。Axis 预留、S1 原子入组与恢复使用同一根，真实内核已验证清空及回收。[模板与验收](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#sprint-4-s1-cgroup-v2)
 
-- **`2026-12-08 20:56:09 +08:00`** 修复旧版飞书 L2 卡片恢复。获取令牌失败计入三次恢复预算，创建结果不明时停止重发。[第四轮回归验收](docs/project/status.md#sprint-3-第四轮飞书恢复验收)
+- **`2026-12-08 20:56:09 +08:00`** 修复旧版飞书 L2 卡片恢复。获取令牌失败计入三次恢复预算，创建结果不明时停止重发。[第四轮回归验收](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#sprint-3-第四轮飞书恢复验收)
 
-- **`2026-12-08 20:32:34 +08:00`** Sprint 3 第二轮加固关闭九项 P1，补齐跨连接灰度裁决、步骤与审批绑定、跨空间回执、飞书拒绝及卡片重启恢复、Forge 传输保护和 Demo 清关回归。[验收与交接](docs/project/status.md#v02-sprint-3-hardening-pass-2)
+- **`2026-12-08 20:32:34 +08:00`** Sprint 3 第二轮加固关闭九项 P1，补齐跨连接灰度裁决、步骤与审批绑定、跨空间回执、飞书拒绝及卡片重启恢复、Forge 传输保护和 Demo 清关回归。[验收与交接](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-3-hardening-pass-2)
 
-- **`2026-12-08 20:06:04 +08:00`** 修复 Sprint 3 首轮审计的 8 项 P1 及 P2-5/6/7，覆盖 Ring-2 灰度遥测与回滚、派发清关与持久熔断、飞书任务重放与 CardKit、Axis 审批事务和 Forge 保护路径。[验证与交接](docs/project/status.md#v02-sprint-3-hardening)
+- **`2026-12-08 20:06:04 +08:00`** 修复 Sprint 3 首轮审计的 8 项 P1 及 P2-5/6/7，覆盖 Ring-2 灰度遥测与回滚、派发清关与持久熔断、飞书任务重放与 CardKit、Axis 审批事务和 Forge 保护路径。[验证与交接](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-3-hardening)
 
-- **`2026-12-08 19:39:10 +08:00`** 装配 Cockpit 同源读接口、实时 WS/SSE、持久 L2 审批、飞书卡片与 Ring-2 策略路由、冷却及回滚。新增隔离端到端验收与三个 Forge 保护路径。[交接记录](docs/project/status.md#v02-sprint-3c-integration)
+- **`2026-12-08 19:39:10 +08:00`** 装配 Cockpit 同源读接口、实时 WS/SSE、持久 L2 审批、飞书卡片与 Ring-2 策略路由、冷却及回滚。新增隔离端到端验收与三个 Forge 保护路径。[交接记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-3c-integration)
 
-- **`2026-12-08 18:41:39 +08:00`** adopt 登记表新增必填的 `git_dir`，重启时核对 Git 元数据目录。策略步骤在租约激活前失败时也可原子释放预留租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
+- **`2026-12-08 18:41:39 +08:00`** adopt 登记表新增必填的 `git_dir`，重启时核对 Git 元数据目录。策略步骤在租约激活前失败时也可原子释放预留租约。[验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-2c-assembly)
 
-- **`2026-12-08 18:37:57 +08:00`** 修正 `30c853d` 复审余项。adopt 绑定 Git 元数据目录，S1 在建组前崩溃后可恢复，idle 超时后原子提交失败事件并释放租约。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
+- **`2026-12-08 18:37:57 +08:00`** 修正 `30c853d` 复审余项。adopt 绑定 Git 元数据目录，S1 在建组前崩溃后可恢复，idle 超时后原子提交失败事件并释放租约。[验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-2c-assembly)
 
-- **`2026-12-08 18:21:12 +08:00`** 修复 `ceb437b` 的 12 项 Sprint 2 审查发现。人工接管等待 S1 退出，仓库接纳使用服务端来源授权，Ring-0 投影从首帧生效。离线 eval 运行器消费策略命令并回写步骤结果。[修复及验收](docs/project/status.md#v02-sprint-2c-assembly)
+- **`2026-12-08 18:21:12 +08:00`** 修复 `ceb437b` 的 12 项 Sprint 2 审查发现。人工接管等待 S1 退出，仓库接纳使用服务端来源授权，Ring-0 投影从首帧生效。离线 eval 运行器消费策略命令并回写步骤结果。[修复及验收](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-2c-assembly)
 
-- **`2026-12-08 18:02:38 +08:00`** 完成 v0.2 Sprint 2C 本地装配。Forge 保护 Envoy IAM 投影；Cockpit 与同 UID 的 CLI 经独立监听器启动编排、接管、接纳脏树、交接检查点和级联取消。新增真实双 socket 与 Bubblewrap 验收。[验收记录](docs/project/status.md#v02-sprint-2c-assembly)
+- **`2026-12-08 18:02:38 +08:00`** 完成 v0.2 Sprint 2C 本地装配。Forge 保护 Envoy IAM 投影；Cockpit 与同 UID 的 CLI 经独立监听器启动编排、接管、接纳脏树、交接检查点和级联取消。新增真实双 socket 与 Bubblewrap 验收。[验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-2c-assembly)
 
-- **`2026-12-08 17:11:44 +08:00`** 收口 `6da029c` 的三项余项。守护进程在监听及撤权提交前确认同次开机的遗留子进程 cgroup 已清空；PTY 在每帧交付时复核写租约与授权代次；Forge 看板与人工 CLI 显式绑定候选、目标基线和最终树三个 SHA。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
+- **`2026-12-08 17:11:44 +08:00`** 收口 `6da029c` 的三项余项。守护进程在监听及撤权提交前确认同次开机的遗留子进程 cgroup 已清空；PTY 在每帧交付时复核写租约与授权代次；Forge 看板与人工 CLI 显式绑定候选、目标基线和最终树三个 SHA。[验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-1c-assembly)
 
-- **`2026-12-08 17:00:18 +08:00`** 收口 `8fff29a` 审查余项。S1 要求 cgroup 清空证明，所有非公开秩均关闭通用出口。恢复 PTY 观察者读票，Forge 可核验显式批准三元组。私有盲评使用只读快照与内存遥测，demo 支持离线回放。Go 门禁默认强制执行可用的 Bubblewrap。[验收记录](docs/project/status.md#v02-sprint-1c-assembly)
+- **`2026-12-08 17:00:18 +08:00`** 收口 `8fff29a` 审查余项。S1 要求 cgroup 清空证明，所有非公开秩均关闭通用出口。恢复 PTY 观察者读票，Forge 可核验显式批准三元组。私有盲评使用只读快照与内存遥测，demo 支持离线回放。Go 门禁默认强制执行可用的 Bubblewrap。[验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-1c-assembly)
 
-- **`2026-12-08 16:47:30 +08:00`** 修复 Sprint 1 审查的交付、S1 撤权与出口、预览隔离、PTY 租约、SQLite、实例恢复、Sentinel、Forge 审批及生产动词契约。加入实际 Bubblewrap 严格门禁与并发回归。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)
+- **`2026-12-08 16:47:30 +08:00`** 修复 Sprint 1 审查的交付、S1 撤权与出口、预览隔离、PTY 租约、SQLite、实例恢复、Sentinel、Forge 审批及生产动词契约。加入实际 Bubblewrap 严格门禁与并发回归。[装配记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-1c-assembly)
 
-- **`2026-12-08 16:24:06 +08:00`**：Sprint 1C 装配纯 Go 守护进程与 CLI、实时 grant epoch 和 S1 撤权围栏、双源 Web 骨架及经授权的 Strata MCP 检索。Forge 扩展策略加载器与 Sentinel 的审批保护。[装配记录](docs/project/status.md#v02-sprint-1c-assembly)
+- **`2026-12-08 16:24:06 +08:00`**：Sprint 1C 装配纯 Go 守护进程与 CLI、实时 grant epoch 和 S1 撤权围栏、双源 Web 骨架及经授权的 Strata MCP 检索。Forge 扩展策略加载器与 Sentinel 的审批保护。[装配记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-1c-assembly)
 - **`2026-12-08 15:52:46 +08:00`**：落地 v0.2 Sprint 1A Foundation。八个 Go 模块统一使用纯 Go SQLite 与根工作区。新增 Ring-0 [出境策略](registry/providers/egress-policy.yaml)，扩展 Forge 候选审批保护路径，加入 SQLite、导入边界和 Ring-0 静态门禁。
 - **`2026-12-08 10:19:56 +08:00`**：吸收用户对 `RFC-0003` 的批注与 `strata` 追问，将 Phase 1.5 详细架构冻结扩充至 6 篇 RFC——① 升级 [RFC-0003](docs/rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md) 至 v2（新增 **Tier S0–S3 分层沙箱架构**[`bwrap`+`cgroups v2` / 无网 Rootless 容器 / 无 LLM Ops Surface]、新增人↔参谋双向接管解耦 `ayinos run/attach/adopt`、校准 `AyinLink` 全能智能路由定位、锁定 Streamable HTTP MCP Gateway 与热切前对账规则）；② 起草 [RFC-0004](docs/rfc/RFC-0004-ayinlink-ring0-and-cross-node.md)（基于实盘 `AyinLink@ea83406` 固化国内直连/海外智能/SG 严格池/校网 aTrust 聚合定位、向上 4 原语契约与双 Windows 独立施工蓝图）；③ 在 [docs/rfc/README.md](docs/rfc/README.md) 正式增设 **`RFC-0006`（`ayin-strata` 采集→处理→入库→消费全链路详细设计）**。
 - **`2026-12-08 10:04:33 +08:00`**（`f0cb3b1`）：吸收用户对 `RFC-0001`/`RFC-0002` 的首轮批注与 ARTEX 纳新实战压测——① 升级 [RFC-0001](docs/rfc/RFC-0001-control-plane-scheduler-and-dispatch.md) 至 v2（确立“多常驻 Envoy 参谋层 + 重工作直操层”双轨共脊交互、强制下层直操 `human.direct_action` / `human.worktree_delta` 上行回流防意图割裂、三段式活性超时与 PSI 动态压力水位）；② 升级 [RFC-0002](docs/rfc/RFC-0002-multi-orchestration-and-self-evolution.md) 至 v2（补齐黑板架构位置图与 Tier-1 人类直操覆盖、新增 Astra 周期性系统级事故复盘机制、锁定失败实时推/成功每日进化日报与独立落盘）；③ 起草 [RFC-0003](docs/rfc/RFC-0003-five-layer-decoupling-handoff-and-onboarding.md)（五层正交解耦、Sentinel + 统一本机 MCP Gateway + 单源 Skill/Envoy 物化、双轨热切状态机，及外部功能性 Agent 双向桥接与供应链纳新/二开 4 步管线）。

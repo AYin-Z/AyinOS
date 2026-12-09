@@ -1,5 +1,6 @@
 go 1.25.0
 
+// Tier 1 (zero sibling imports): packages/axis packages/lens packages/strata
 use (
 	./adapters/feishu
 	./cmd

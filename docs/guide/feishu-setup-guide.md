@@ -1,9 +1,9 @@
 # 飞书测试租户与 v0.2 工程接入前置单
 
 > **基线来源**：[飞书开放平台能力调研（2025–2026）](../architecture/feishu-platform-capabilities-2026.md) 与当前仓库 [adapters/feishu/inbox.go](../../adapters/feishu/inbox.go)。
-> **当前验收范围**：消息双层去重、WebSocket 长连接、CardKit 流式更新及其重启恢复、话题路由、L2 按钮与回执均已在隔离实例通过回环测试。凭据使用独立测试应用，实租户联调仍待验收。含未知结果的更新需要消息读取权限来核对原卡，核对成功后才继续投递。多 Envoy 出站 token 调度仍待建设。[Sprint 3 验收记录](../project/status.md#v02-sprint-3-hardening-pass-2)
+> **Sprint 3 验收范围**：消息双层去重、WebSocket 长连接、CardKit 流式更新及其重启恢复、话题路由、L2 按钮与回执均已在隔离实例通过回环测试。凭据使用独立测试应用，当时实租户联调仍待验收。当前运行状态见[项目交接](../project/status.md)。含未知结果的更新需要消息读取权限来核对原卡，核对成功后才继续投递。多 Envoy 出站 token 调度仍待建设。[Sprint 3 验收记录](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#v02-sprint-3-hardening-pass-2)
 
-从 `c4c494f` 升级时，等待 L2 审批的旧卡可在原话题补发审批按钮。获取租户令牌失败后，守护进程会在三次恢复预算内重试。创建结果不明或预算耗尽时，`cockpit.db` 中的旧卡记录进入 `abandoned`。[旧卡恢复验收](../project/status.md#sprint-3-第四轮飞书恢复验收)
+从 `c4c494f` 升级时，等待 L2 审批的旧卡可在原话题补发审批按钮。获取租户令牌失败后，守护进程会在三次恢复预算内重试。创建结果不明或预算耗尽时，`cockpit.db` 中的旧卡记录进入 `abandoned`。[旧卡恢复验收](https://github.com/AYin-Z/AyinOS/blob/a7a4776bb6c5f18f5384f6d9a6eba2c35ea09f3b/docs/project/status.md#sprint-3-第四轮飞书恢复验收)
 
 ---
 

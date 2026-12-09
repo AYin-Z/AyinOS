@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/cmd/internal/registry"
 	"ayinos/vessel"
 )
 
@@ -86,7 +87,7 @@ func TestSprint2Assembly(t *testing.T) {
 			requireOK(t, json.Unmarshal(b, out))
 		}
 	}
-	var catalog registry
+	var catalog registry.Catalog
 	request("GET", "envoys", "", 200, &catalog)
 	var names []string
 	for _, e := range catalog.Envoys {
@@ -96,7 +97,7 @@ func TestSprint2Assembly(t *testing.T) {
 		}
 	}
 	secretary := catalog.Envoys[2]
-	if slices.Contains(secretary.Persona.PreferredSkills, "lazy-memory-harvest") || !slices.Contains(secretary.Skipped, skillSkip{"lazy-memory-harvest", "egress_floor_exceeds_max_egress_rank"}) {
+	if slices.Contains(secretary.Persona.PreferredSkills, "lazy-memory-harvest") || !slices.Contains(secretary.Skipped, registry.SkillSkip{ID: "lazy-memory-harvest", Reason: "egress_floor_exceeds_max_egress_rank"}) {
 		t.Fatal(secretary)
 	}
 	if !slices.Equal(names, []string{"architect", "project-manager", "secretary", "teacher"}) || len(catalog.Envoys[3].IAM.Tools) != 0 || len(catalog.Envoys[0].IAM.Tools) == 0 {

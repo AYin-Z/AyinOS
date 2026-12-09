@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"ayinos/axis"
+	"ayinos/cmd/internal/registry"
 	"ayinos/lens"
 	"ayinos/strata"
 	"ayinos/vessel"
@@ -39,7 +40,7 @@ type application struct {
 	evolutionLogDir      string
 	kernel               *axis.Kernel
 	offlineHarness       string
-	registry             registry
+	registry             registry.Catalog
 	packs                axis.DefaultContextPackAssembler
 	control              controlLock
 	user                 *strata.Reader
