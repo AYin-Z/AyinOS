@@ -147,16 +147,34 @@ func (a PiHarnessAdapter) run(ctx context.Context, prompt string) (string, int, 
 	}
 	reply, tokens, readErr := readPiEvents(out, step)
 	if readErr != nil {
-		readErr = errors.Join(readErr, cmd.Cancel())
+		return "", tokens, errors.Join(readErr, cmd.Cancel(), cmd.Wait(), ctx.Err())
 	}
-	return reply, tokens, errors.Join(readErr, cmd.Wait(), ctx.Err())
+	// agent_end completes the protocol. Give Pi time to exit normally, then
+	// reap the private namespace even if an extension keeps its loop alive.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		return reply, tokens, errors.Join(err, ctx.Err())
+	case <-time.After(250 * time.Millisecond):
+		killErr := init.Kill()
+		waitErr := <-exited
+		var exitErr *exec.ExitError
+		if killErr == nil && errors.As(waitErr, &exitErr) && (exitErr.ExitCode() == 128+int(syscall.SIGKILL) || exitErr.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL) {
+			waitErr = nil
+		}
+		if errors.Is(killErr, os.ErrProcessDone) {
+			killErr = nil
+		}
+		return reply, tokens, errors.Join(killErr, waitErr, ctx.Err())
+	}
 }
 
 func readPiEvents(r io.Reader, step PiStep) (string, int, error) {
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 8192), 8<<20)
 	var reply strings.Builder
-	var stopped, ended bool
+	var stopped bool
 	tokens := 0
 	for scan.Scan() {
 		var event struct {
@@ -195,14 +213,14 @@ func readPiEvents(r io.Reader, step PiStep) (string, int, error) {
 				}
 			}
 		case "agent_end":
-			ended = true
+			if !stopped {
+				return "", tokens, errors.New("incomplete Pi conversation")
+			}
+			return reply.String(), tokens, nil
 		}
 	}
 	if err := scan.Err(); err != nil {
 		return "", tokens, err
 	}
-	if !ended || !stopped {
-		return "", tokens, errors.New("incomplete Pi conversation")
-	}
-	return reply.String(), tokens, nil
+	return "", tokens, errors.New("incomplete Pi conversation")
 }

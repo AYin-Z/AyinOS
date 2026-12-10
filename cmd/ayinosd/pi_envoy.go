@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -65,6 +66,11 @@ func (a *application) chatAdapterKind() string {
 }
 
 func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy registry.Envoy, messages []any, token vessel.ScopedToken, onDelta func(string)) (reply string, tokens int, err error) {
+	defer func() {
+		if err != nil {
+			log.Printf("Pi step failed run=%q step=%q: %v", j.run, j.ID, err)
+		}
+	}()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	select {
@@ -101,18 +107,22 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 		case "/mcp":
 			a.mcp.ServeHTTP(w, r)
 		case "/v1/chat/completions":
+			reject := func(status int, cause error) {
+				log.Printf("Pi chat/completions run=%q HTTP %d: %v", j.run, status, cause)
+				w.WriteHeader(status)
+			}
 			if turns.Add(1) > 6 {
 				if j.evidence.localOnly.Load() {
 					denied.Store(true)
-					w.WriteHeader(403)
+					reject(403, errLocalChat)
 					return
 				}
-				w.WriteHeader(429)
+				reject(429, errors.New("turn limit reached"))
 				return
 			}
 			body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 			if e != nil {
-				w.WriteHeader(413)
+				reject(413, e)
 				return
 			}
 			var envelope struct {
@@ -123,8 +133,12 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 				Model  string
 				Stream bool
 			}
-			if json.Unmarshal(body, &envelope) != nil || envelope.Model != a.providers.deepseekModel || !envelope.Stream {
-				w.WriteHeader(400)
+			if e := json.Unmarshal(body, &envelope); e != nil {
+				reject(400, e)
+				return
+			}
+			if envelope.Model != a.providers.deepseekModel || !envelope.Stream {
+				reject(400, errors.New("invalid model or streaming mode"))
 				return
 			}
 			// Reject startup with a missing bridge or an unexpected native tool.
@@ -132,18 +146,18 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 			for _, tool := range envelope.Tools {
 				name := tool.Function.Name
 				if !wireNames[name] || names[name] || tool.Type != "function" {
-					w.WriteHeader(403)
+					reject(403, errors.New("unexpected tool declaration"))
 					return
 				}
 				names[name] = true
 			}
 			if len(names) != len(token.AllowedTools) {
-				w.WriteHeader(403)
+				reject(403, errors.New("incomplete tool list"))
 				return
 			}
 			req, e := http.NewRequestWithContext(r.Context(), "POST", a.deepSeekEndpoint+"/v1/chat/completions", bytes.NewReader(body))
 			if e != nil {
-				w.WriteHeader(500)
+				reject(500, e)
 				return
 			}
 			req.Header.Set("Content-Type", "application/json")
@@ -153,6 +167,7 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			resp, e := client.Do(req)
 			if e != nil {
+				log.Printf("Pi chat/completions run=%q: %v", j.run, e)
 				if errors.Is(e, errLocalChat) {
 					denied.Store(true)
 				}
@@ -161,6 +176,7 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != 200 {
+				log.Printf("Pi chat/completions run=%q upstream HTTP %d", j.run, resp.StatusCode)
 				http.Error(w, "upstream unavailable", 502)
 				return
 			}
@@ -171,13 +187,18 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 				n, e := resp.Body.Read(buf)
 				if n > 0 {
 					if _, we := w.Write(buf[:n]); we != nil {
+						log.Printf("Pi stream write run=%q: %v", j.run, we)
 						return
 					}
-					if writer.Flush() != nil {
+					if e := writer.Flush(); e != nil {
+						log.Printf("Pi stream flush run=%q: %v", j.run, e)
 						return
 					}
 				}
 				if e != nil {
+					if !errors.Is(e, io.EOF) {
+						log.Printf("Pi upstream stream run=%q: %v", j.run, e)
+					}
 					return
 				}
 			}
@@ -186,7 +207,7 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 		}
 	})
 	serve := func(l net.Listener, h http.Handler) func() {
-		srv := &http.Server{Handler: h, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
+		srv := &http.Server{Handler: h, BaseContext: func(net.Listener) context.Context { return ctx }, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 0, MaxHeaderBytes: 16 << 10}
 		done := make(chan struct{})
 		var serveErr error
 		go func() { defer close(done); serveErr = srv.Serve(l) }()
@@ -239,6 +260,9 @@ func (a *application) runPiEnvoy(parent context.Context, j chatAttempt, envoy re
 	}
 	var system strings.Builder
 	fmt.Fprintf(&system, "%s\n%s\n当前时间 %s\n", envoy.Persona.RolePrompt, envoy.Persona.ResponseStyle, time.Now().Local().Format(time.RFC3339))
+	if _, ok := token.AllowedTools["strata.search"]; ok {
+		fmt.Fprintf(&system, "当前空间 %s。涉及用户身份或过往信息时，先用 strata_search 在当前空间检索，再依据返回的记录简要回答。\n", j.space)
+	}
 	if _, ok := token.AllowedTools["axis.spawn_run"]; ok {
 		var names []string
 		for path, src := range a.repositories {

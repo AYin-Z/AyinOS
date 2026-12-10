@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"ayinos/axis"
 	"ayinos/strata"
@@ -144,7 +146,9 @@ func (a *application) issueToken(ctx context.Context, provider string, scope ves
 }
 
 func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw json.RawMessage) (vessel.ToolResult, error) {
+	started := time.Now()
 	var args struct {
+		Limit int    `json:"limit"`
 		Space string `json:"space_id"`
 		Query string `json:"query"`
 	}
@@ -176,9 +180,15 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 	if cap < vessel.T2Shareable {
 		return vessel.ToolResult{}, axis.ErrAccessDenied
 	}
-	// The local coordinator may discover a restricted match. Quarantine the
-	// authorized owner attempt before a result can enter the cloud transcript.
-	if j, live := ctx.Value(chatAttemptKey{}).(chatAttempt); live && !j.externalGroup && j.grant.Actor == axis.AuthenticatedIdentity("owner", "human") && j.space == args.Space && j.run == scope.RunID {
+	if args.Limit <= 0 {
+		args.Limit = 8
+	}
+	records, err := a.user.QueryActive(ctx, strata.QueryFilter{SpaceIDs: []string{args.Space}, MaxEgressRank: int(cap), Query: args.Query, Limit: min(args.Limit, 15)})
+	if err != nil {
+		return vessel.ToolResult{}, err
+	}
+	// Probe for restricted matches only when there is no cleared answer.
+	if j, live := ctx.Value(chatAttemptKey{}).(chatAttempt); len(records) == 0 && live && !j.externalGroup && j.grant.Actor == axis.AuthenticatedIdentity("owner", "human") && j.space == args.Space && j.run == scope.RunID {
 		local, err := a.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: "owner", SpaceID: j.space, Role: "read_full"}, axis.T0LocalOnly)
 		if err != nil {
 			return vessel.ToolResult{}, err
@@ -201,32 +211,54 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 			}
 		}
 	}
-	records, err := a.user.QueryActive(ctx, strata.QueryFilter{SpaceIDs: []string{args.Space}, MaxEgressRank: int(cap), Query: args.Query, Limit: 100})
-	if err != nil {
-		return vessel.ToolResult{}, err
-	}
 	type hit struct {
 		strata.VersionRef
 		Text string `json:"text"`
 	}
-	hits := make([]hit, 0, len(records))
+	var body bytes.Buffer
+	body.WriteByte('[')
+	// Account for JSON string escaping in the MCP text block and its envelope.
+	remaining := 8*1024 - 128
 	result := vessel.ToolResult{SpaceID: args.Space}
 	refs := make([]strata.VersionRef, 0, len(records))
 	for _, row := range records {
 		e := row.Envelope
 		ref := strata.VersionRef{SpaceID: e.SpaceID, EventID: e.EventID, SourceKey: e.Source.Key, Version: e.Source.Version}
+		snippet := row.Text
+		if utf8.RuneCountInString(snippet) > 400 {
+			snippet = string([]rune(snippet)[:399]) + "…"
+		}
+		rawHit, err := json.Marshal(hit{ref, snippet})
+		if err != nil {
+			return vessel.ToolResult{}, err
+		}
+		quoted, err := json.Marshal(string(rawHit))
+		if err != nil {
+			return vessel.ToolResult{}, err
+		}
+		if len(quoted) > remaining {
+			if len(refs) == 0 {
+				return vessel.ToolResult{}, errors.New("search hit exceeds result budget")
+			}
+			break
+		}
+		remaining -= len(quoted)
+		if len(refs) > 0 {
+			body.WriteByte(',')
+		}
+		body.Write(rawHit)
 		refs = append(refs, ref)
-		hits = append(hits, hit{ref, row.Text})
 		result.EgressRank = max(result.EgressRank, vessel.EgressRank(row.Envelope.EgressRank))
 	}
-	if len(hits) > 0 {
+	body.WriteByte(']')
+	if len(refs) > 0 {
 		// Commit provenance and run taint before any result can reach a worker
 		// or be used to generate a preview.
 		if err := a.kernel.RecordRunInput(ctx, scope.RunID, args.Space, axis.EgressRank(result.EgressRank)); err != nil {
 			return vessel.ToolResult{}, err
 		}
 	}
-	body, err := json.Marshal(hits)
+
 	result.WithActive = func(ctx context.Context, clearance int, send func() error) error {
 		// MCP invokes this inside the Axis delivery fence. A later input
 		// may have raised this run above the destination of the captured token.
@@ -240,8 +272,11 @@ func (a *application) search(ctx context.Context, scope vessel.TokenScope, raw j
 		evidence.refs = append(evidence.refs, refs...)
 		evidence.mu.Unlock()
 	}
-	result.Text = string(body)
-	return result, err
+	result.Text = body.String()
+	if _, live := ctx.Value(chatAttemptKey{}).(chatAttempt); live {
+		log.Printf("strata.search run=%q hits=%d max_hit_rank=%d bytes=%d elapsed=%s", scope.RunID, len(refs), result.EgressRank, body.Len(), time.Since(started))
+	}
+	return result, nil
 }
 
 // Browser cookies carry opaque registry capabilities provisioned by the

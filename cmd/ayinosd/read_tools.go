@@ -19,7 +19,7 @@ import (
 func (a *application) readTools() map[string]vessel.MCPTool {
 	empty := json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 	return map[string]vessel.MCPTool{
-		"strata.search":   {Description: "Search active records in the current space", InputSchema: json.RawMessage(`{"type":"object","properties":{"space_id":{"type":"string"},"query":{"type":"string"}},"required":["space_id"],"additionalProperties":false}`), Call: a.search},
+		"strata.search":   {Description: "Search active records in the current space", InputSchema: json.RawMessage(`{"type":"object","properties":{"space_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":8,"maximum":15}},"required":["space_id"],"additionalProperties":false}`), Call: a.search},
 		"matters.list":    {Description: "List visible matters in the current space", InputSchema: empty, Call: a.listToolMatters},
 		"blackboard.read": {Description: "Read recent cleared matter summaries", InputSchema: json.RawMessage(`{"type":"object","properties":{"matter_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["matter_id"],"additionalProperties":false}`), Call: a.readToolBoard},
 		"ops.read.health": {Description: "Read daemon resource and Lens counts", InputSchema: empty, Call: a.readToolHealth},

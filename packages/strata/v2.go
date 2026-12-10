@@ -173,21 +173,30 @@ func (s *Reader) visitActive(ctx context.Context, filter QueryFilter, visit func
 
 func activeQuery(filter QueryFilter, spaces string) (string, []any) {
 	statement := ` FROM events e LEFT JOIN event_meta m ON m.space=e.space AND m.id=e.id`
-	args := []any{spaces, EgressLocalOnly, filter.MaxEgressRank}
-	if filter.Query != "" {
-		statement += ` JOIN search f ON f.space=e.space AND f.id=e.id`
+	var args []any
+	if len(filter.SpaceIDs) == 1 && filter.Query != "" {
+		// SQLite can walk the matching primary keys in event order and stop
+		// at LIMIT without loading and sorting every matching envelope.
+		statement += ` WHERE e.space=? AND e.id IN (SELECT id FROM search WHERE space=? AND search MATCH ?)`
+		args = []any{filter.SpaceIDs[0], filter.SpaceIDs[0], filter.Query}
+	} else {
+		if filter.Query != "" {
+			statement += ` JOIN search f ON f.space=e.space AND f.id=e.id`
+		}
+		statement += ` WHERE e.space IN (SELECT value FROM json_each(?))`
+		args = []any{spaces}
+		if filter.Query != "" {
+			statement += ` AND search MATCH ?`
+			args = append(args, filter.Query)
+		}
 	}
-	statement += ` WHERE e.space IN (SELECT value FROM json_each(?)) AND coalesce(m.egress_rank,?)<=?
-		AND (m.id IS NOT NULL OR json_extract(CAST(e.body AS TEXT),'$.schema_version')='1.0')` + activeEvent
+	statement += ` AND coalesce(m.egress_rank,?)<=?
+        AND (m.id IS NOT NULL OR json_extract(CAST(e.body AS TEXT),'$.schema_version')='1.0')` + activeEvent
+	args = append(args, EgressLocalOnly, filter.MaxEgressRank)
 	if filter.EventID != "" {
 		statement += " AND e.id=?"
 		args = append(args, filter.EventID)
 	}
-	if filter.Query != "" {
-		statement += ` AND search MATCH ?`
-		args = append(args, filter.Query)
-	}
-
 	return statement, args
 }
 

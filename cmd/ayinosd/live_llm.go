@@ -454,7 +454,7 @@ func (a *application) executeChat(ctx context.Context, j chatAttempt, cardDelta 
 		}
 		state = "failed"
 		if e := a.kernel.SettleStrategyStep(end, j.run, j.ID, j.lease, 1, axis.StepFailed); e != nil && !(errors.Is(e, axis.ErrTransition) && errors.Is(err, errLocalChat)) {
-			return "", errors.Join(err, e)
+			err = errors.Join(err, e)
 		}
 	}
 	a.publishChatOutcome(end, j, start, tokens, state)
@@ -477,7 +477,7 @@ func (a *application) publishChatOutcome(ctx context.Context, j chatAttempt, sta
 	if e := a.traces.RecordStepSignal(ctx, lens.StepSignal{SignalID: "chat-" + j.lease, RunID: j.run, StepID: j.ID, ContextBucket: j.space, ModelRoute: deepSeekRoute, ProxySignalsJSON: signals, RecordedAt: a.kernel.DomainClock().Now()}); e != nil {
 		log.Print("failed to record live chat telemetry")
 	}
-	if j.AdapterKind == "pi" {
+	if j.AdapterKind == "pi" && state != "failed" {
 		snapshot, err := a.kernel.GetRun(ctx, j.run)
 		if err != nil {
 			return

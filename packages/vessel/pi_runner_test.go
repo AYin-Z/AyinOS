@@ -80,3 +80,23 @@ setInterval(()=>{},60000);
 		t.Fatal("orphan holds fixture lock", err)
 	}
 }
+
+func TestPiAgentEndReapsLingeringProcess(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "fixture")
+	script := `#!/bin/sh
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":7}}}'
+echo '{"type":"agent_end"}'
+exec sleep 120
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	a := PiHarnessAdapter{Binary: bin, Step: PiStep{Directory: t.TempDir(), Endpoint: "http://127.0.0.1:12345", Model: "fixture"}}
+	reply, tokens, err := a.run(ctx, "fixture")
+	if err != nil || reply != "done" || tokens != 7 {
+		t.Fatal(reply, tokens, err)
+	}
+}

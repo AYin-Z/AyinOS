@@ -91,6 +91,16 @@ func (f *liveFeishu) subject(openID string) string {
 	}
 	return surfaceID("feishu", f.config.TenantKey, f.config.AppID, openID)
 }
+func (f *liveFeishu) chatRank(c caller) axis.EgressRank {
+	if f.config.SurfaceMode == "project_group" {
+		return axis.T2Shareable
+	}
+	if c.subject == "owner" && f.app.providers.deepseekKey != "" {
+		return axis.T0TrustedAPI
+	}
+	return axis.T1OwnerCloud
+}
+
 func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) error {
 	a := f.app
 	if msg.SenderOpenID == "" {
@@ -99,17 +109,25 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 	if command, args := splitCommand(msg.Text); command == "/codex" {
 		return f.codexCommand(ctx, msg, args)
 	}
-	rank := axis.T1OwnerCloud
-	if f.config.SurfaceMode == "project_group" {
-		rank = axis.T2Shareable
-	}
 	c := caller{subject: f.subject(msg.SenderOpenID)}
+	rank := f.chatRank(c)
 	title := humanSnippet(msg.Text, 36)
 	if title == "" {
 		title = untitledMatter
 	}
 	m := axis.Matter{ID: surfaceID("matter", msg.Tenant, msg.App, msg.ChatID, msg.SpaceID, msg.ThreadKey), Title: title, SpaceID: msg.SpaceID, Domain: "user.task", MaxEgressRank: rank}
 	run := surfaceID("run", msg.Tenant, msg.App, msg.ChatID, msg.MessageID)
+	existing, lookupErr := a.kernel.GetMatter(ctx, m.ID)
+	if lookupErr == nil {
+		if existing.SpaceID != m.SpaceID || existing.MaxEgressRank > rank {
+			return axis.ErrAccessDenied
+		}
+		// A prior thread retains its original privacy ceiling.
+		rank = existing.MaxEgressRank
+		m = existing
+	} else if !errors.Is(lookupErr, sql.ErrNoRows) {
+		return lookupErr
+	}
 	checked, err := a.writable(ctx, c, m)
 	if err != nil {
 		return err
@@ -139,14 +157,9 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 			return feishu.ErrConflict
 		}
 	case errors.Is(err, sql.ErrNoRows):
-		existing, err := a.kernel.GetMatter(ctx, m.ID)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
+		if errors.Is(lookupErr, sql.ErrNoRows) {
 			err = a.kernel.StartMatterRun(checked, m, input)
-		case err == nil:
-			if existing.SpaceID != m.SpaceID || existing.MaxEgressRank != rank {
-				return axis.ErrAccessDenied
-			}
+		} else {
 			err = a.kernel.StartOrchestratedRun(checked, input)
 		}
 		if err != nil {
@@ -187,7 +200,7 @@ func (f *liveFeishu) message(ctx context.Context, msg feishu.InboundMessage) err
 		if chat != nil {
 			a.serving.Go(func() {
 				if _, err := a.executeChat(f.lifetime, *chat, nil); err != nil {
-					log.Print("Feishu live chat stopped")
+					log.Printf("Feishu live chat stopped run=%q: %v", run, err)
 				}
 			})
 		}
@@ -527,7 +540,8 @@ func (f *liveFeishu) approve(ctx context.Context, event feishu.ApprovalAction) e
 		c := caller{subject: f.subject(event.Actor)}
 		return f.app.decideL2(ctx, c, axis.GateApprovalDecision{ID: event.ApprovalID, Digest: event.ActionDigest, Decision: string(event.Kind), DeliveryID: surfaceID("approval-event", event.Tenant, event.App, event.EventID)}, func(run string, epoch int64, apply func() error) error {
 			var bound int64
-			err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT epoch FROM card_runs WHERE tenant=? AND app=? AND message=? AND run=?", event.Tenant, event.App, event.MessageID, run).Scan(&bound)
+			var cardRank axis.EgressRank
+			err := f.app.cockpitDB.QueryRowContext(ctx, "SELECT epoch,coalesce(rank,1) FROM card_runs WHERE tenant=? AND app=? AND message=? AND run=?", event.Tenant, event.App, event.MessageID, run).Scan(&bound, &cardRank)
 			if errors.Is(err, sql.ErrNoRows) {
 				return axis.ErrAccessDenied
 			}
@@ -541,7 +555,7 @@ func (f *liveFeishu) approve(ctx context.Context, event feishu.ApprovalAction) e
 			if space == "" {
 				space = "owner:personal"
 			}
-			ok, err := f.allowDelivery(ctx, run, space, c, axis.T1OwnerCloud, bound)
+			ok, err := f.allowDelivery(ctx, run, space, c, min(cardRank, f.chatRank(c)), bound)
 			if err != nil {
 				return err
 			}
@@ -553,9 +567,10 @@ func (f *liveFeishu) approve(ctx context.Context, event feishu.ApprovalAction) e
 	}
 	return f.app.kernel.WithGrantEpoch(ctx, func(epoch int64) error {
 		var bound int64
+		var cardRank axis.EgressRank
 		var run string
-		err := f.app.cockpitDB.QueryRowContext(ctx, `SELECT c.run,c.epoch FROM card_runs c JOIN approvals a ON a.run=c.run
-			WHERE c.tenant=? AND c.app=? AND c.message=? AND a.id=? AND a.digest=?`, event.Tenant, event.App, event.MessageID, event.ApprovalID, event.ActionDigest).Scan(&run, &bound)
+		err := f.app.cockpitDB.QueryRowContext(ctx, `SELECT c.run,c.epoch,coalesce(c.rank,1) FROM card_runs c JOIN approvals a ON a.run=c.run
+			WHERE c.tenant=? AND c.app=? AND c.message=? AND a.id=? AND a.digest=?`, event.Tenant, event.App, event.MessageID, event.ApprovalID, event.ActionDigest).Scan(&run, &bound, &cardRank)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -567,7 +582,7 @@ func (f *liveFeishu) approve(ctx context.Context, event feishu.ApprovalAction) e
 			space = "owner:personal"
 		}
 		c := caller{subject: f.subject(event.Actor)}
-		ok, err := f.allowDelivery(ctx, run, space, c, axis.T1OwnerCloud, bound)
+		ok, err := f.allowDelivery(ctx, run, space, c, min(cardRank, f.chatRank(c)), bound)
 		if err != nil {
 			return err
 		}

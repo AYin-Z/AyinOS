@@ -290,6 +290,43 @@ func fixtureEvent(n int, rank int) strata.EnvelopeV2 {
 
 const fixtureSearch = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strata.search","arguments":{"space_id":"fixture"}}}`
 
+func TestSearchResultBounds(t *testing.T) {
+	a, s := fixtureRun(t)
+	ctx := t.Context()
+	epoch, err := a.kernel.EvaluateSpaceACL(ctx, axis.GrantKey{PrincipalID: "owner", SpaceID: "fixture", Role: "read_full"}, 2)
+	requireOK(t, err)
+	s.GrantEpoch = epoch.GrantEpoch
+	store := fixtureWriter(t, a)
+	for i := 1; i <= 18; i++ {
+		requireOK(t, store.PutV2(ctx, fixtureEvent(i, 2), "short"))
+		requireOK(t, store.PutV2(ctx, fixtureEvent(20+i, 2), "long "+strings.Repeat("中<\"🐈", 150)))
+	}
+	for _, tc := range []struct {
+		args string
+		want int
+	}{
+		{`{"space_id":"fixture","query":"short"}`, 8},
+		{`{"space_id":"fixture","query":"short","limit":2}`, 2},
+		{`{"space_id":"fixture","query":"short","limit":500}`, 15},
+		{`{"space_id":"fixture","query":"long","limit":15}`, 0},
+	} {
+		out, err := a.search(ctx, s, json.RawMessage(tc.args))
+		requireOK(t, err)
+		wire, err := json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": out.Text}}})
+		requireOK(t, err)
+		var hits []struct{ Text string }
+		requireOK(t, json.Unmarshal([]byte(out.Text), &hits))
+		if len(wire) > 8192 || len(hits) == 0 || tc.want != 0 && len(hits) != tc.want {
+			t.Fatal(tc, len(wire), len(hits))
+		}
+		for _, h := range hits {
+			if tc.want == 0 && (len([]rune(h.Text)) != 400 || !strings.HasSuffix(h.Text, "…")) {
+				t.Fatal("incorrect truncation")
+			}
+		}
+	}
+}
+
 func TestDeliveryVersionRace(t *testing.T) {
 	for _, op := range []string{"correct", "revoke"} {
 		t.Run(op, func(t *testing.T) {

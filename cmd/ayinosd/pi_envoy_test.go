@@ -142,6 +142,9 @@ func TestRealPiEnvoy(t *testing.T) {
 						t.Logf("tool output %s", last.Content)
 						t.Error("local-only data crossed Sentinel")
 					}
+					if !strings.Contains(string(last.Content), "cleared-match") || strings.Contains(string(last.Content), "never-send") {
+						t.Error("incorrect mixed-rank tool result")
+					}
 					write(map[string]any{"content": "done"}, "stop")
 				default:
 					t.Error("unexpected provider turn")
@@ -160,16 +163,21 @@ func TestRealPiEnvoy(t *testing.T) {
 			requireOK(t, err)
 			defer func() { requireOK(t, a.close()) }()
 			a.providers = providerConfig{"fixture-upstream", "fixture-model"}
-			rank := axis.T1OwnerCloud
+			rank := axis.T0TrustedAPI
 			m := axis.Matter{ID: "pi-matter", Title: "fixture", SpaceID: "owner:personal", MaxEgressRank: rank, Domain: "user.task"}
 			checked, err := a.writable(ctx, caller{subject: "owner"}, m)
 			requireOK(t, err)
 			in := axis.StartRunInput{LiveChat: true, RunInput: axis.RunInput{ID: "pi-chat", MatterID: m.ID, Strategy: "single_agent", TaintEgressRank: rank}, Plan: axis.RunPlan{Goal: "inspect fixture", Single: axis.SingleAgentConfig{AdapterKind: "pi", Model: deepSeekRoute, ReadOnly: true, DestClearance: &rank}}}
 			requireOK(t, a.kernel.StartMatterRun(checked, m, in))
-			if restricted {
+			{
 				e := fixtureEvent(8, 3)
 				e.SpaceID = m.SpaceID
 				requireOK(t, fixtureWriter(t, a).PutV2(ctx, e, "restricted never-send"))
+			}
+			if !restricted {
+				e := fixtureEvent(9, 2)
+				e.SpaceID = m.SpaceID
+				requireOK(t, fixtureWriter(t, a).PutV2(ctx, e, "restricted cleared-match"))
 			}
 			cmds, err := a.kernel.StrategyCommands(ctx, in.ID, 0)
 			requireOK(t, err)
@@ -234,11 +242,15 @@ func TestRealPiEnvoy(t *testing.T) {
 			if _, e := os.Stat(stepDir); !errors.Is(e, os.ErrNotExist) {
 				t.Fatal("step directory survived")
 			}
-			var pending, delta bool
+			var pending, delta, failed bool
 			for len(events) > 0 {
 				event := <-events
+				failed = failed || event.Type == "dag.node_state" && event.StepID == j.ID && event.State == "failed"
 				pending = pending || event.Type == "approval.pending"
 				delta = delta || event.Type == "step.delta" && event.Delta == "checking"
+			}
+			if failed != restricted {
+				t.Fatal("unexpected failed event", failed)
 			}
 			if !pending || !delta {
 				t.Fatalf("cockpit pending=%t delta=%t", pending, delta)

@@ -622,7 +622,7 @@ func (a *application) startMatter(r *http.Request, c caller, adopt bool) (any, e
 		j := chatAttempt{DispatchStep: step, lease: lease, run: q.ID, matter: m.ID, space: m.SpaceID, envoy: q.Envoy, rank: min(rank, step.DestClearance), grant: grant}
 		a.serving.Go(func() {
 			if _, err := a.executeChat(a.lifetime, j, nil); err != nil {
-				log.Print("Cockpit live chat stopped")
+				log.Printf("Cockpit live chat stopped run=%q: %v", j.run, err)
 			}
 		})
 	}
